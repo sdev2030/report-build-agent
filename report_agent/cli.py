@@ -1,4 +1,10 @@
-"""Command-line interface: `python -m report_agent "<topic>" [options]`."""
+"""Command-line interface: `python -m report_agent "<topic>" [options]`.
+
+Examples:
+    python -m report_agent "State of solid-state batteries in 2025"
+    python -m report_agent "fusion energy" --sections 6 --no-html
+    python -m report_agent "quantum computing" --interactive   # pause for review
+"""
 
 from __future__ import annotations
 
@@ -9,13 +15,23 @@ from . import __version__
 from .config import Settings
 from .graph import build_report_graph
 
-_PHASES = {
+_PHASES_NON_INTERACTIVE = {
     "research": "[1/6] RESEARCH - ReAct agent with web tools",
     "plan_outline": "[2/6] OUTLINE",
     "write_section": "[3/6] SECTIONS (written in parallel)",
     "synthesize_summary": "[4/6] EXECUTIVE SUMMARY",
     "compile_report": "[5/6] COMPILE & WRITE FILES",
     "persist_report": "[6/6] PERSIST (database)",
+}
+
+_PHASES_INTERACTIVE = {
+    "research": "[1/7] RESEARCH   - ReAct agent with web tools",
+    "plan_outline": "[2/7] OUTLINE    - planning section structure",
+    "write_section": "[3/7] SECTIONS   - writing sections (parallel)",
+    "human_review": "[4/7] REVIEW     - human review (interactive)",
+    "synthesize_summary": "[5/7] SUMMARY    - writing executive summary",
+    "compile_report": "[6/7] COMPILE    - assembling final report",
+    "persist_report": "[7/7] PERSIST    - saving to database",
 }
 
 
@@ -48,13 +64,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="recursion limit for the ReAct research agent",
     )
     p.add_argument("--no-html", action="store_true", help="skip HTML rendering")
+    p.add_argument(
+        "--interactive",
+        action="store_true",
+        help="pause after drafting for human review before final compile",
+    )
     p.add_argument("--quiet", action="store_true", help="suppress progress output")
     return p
 
 
-def _announce(node: str, update: dict, quiet: bool) -> None:
+def _announce(node: str, update: dict, quiet: bool, interactive: bool = False) -> None:
     if quiet:
         return
+    phases = _PHASES_INTERACTIVE if interactive else _PHASES_NON_INTERACTIVE
     if node == "research":
         brief = update.get("research_brief") or ""
         sources = update.get("sources") or []
@@ -68,7 +90,66 @@ def _announce(node: str, update: dict, quiet: bool) -> None:
         if rid is not None:
             print(f"  done: stored in database (report id {rid})")
     else:
-        print(_PHASES.get(node, f"[..] {node}"))
+        print(phases.get(node, f"[..] {node}"))
+
+
+def _interactive_review(sections: list[dict], cfg: dict, graph) -> None:
+    """Prompt the user to review drafted sections before final compilation.
+
+    Runs inside the worker thread after the graph has been interrupted at the
+    ``human_review`` node.  Resumes the graph with a ``Command(resume=...)``.
+    """
+    from langgraph.types import Command
+
+    print(f"\n{'=' * 60}")
+    print(f"  HUMAN REVIEW — {len(sections)} sections drafted")
+    print(f"{'=' * 60}")
+    for i, sec in enumerate(sections):
+        body_preview = (sec.get("body") or "")[:300].replace("\n", " ")
+        print(f"\n--- Section {i + 1}: {sec.get('heading', '?')} ---")
+        print(f"  {body_preview}{'...' if len(sec.get('body', '')) > 300 else ''}")
+
+    print(f"\n{'=' * 60}")
+    print("  [a] Approve and continue")
+    print("  [e] Edit a section (enter index, then paste replacement)")
+    print("  [q] Cancel")
+    print(f"{'=' * 60}")
+
+    while True:
+        choice = input("Decision [a/e/q]: ").strip().lower()
+        if choice in ("a", "approve", ""):
+            graph.invoke(Command(resume={"action": "approve"}), cfg)
+            return
+        if choice in ("q", "quit", "cancel"):
+            print("Aborted: review rejected, pipeline stopped.")
+            graph.invoke(Command(resume={"action": "reject"}), cfg)
+            return
+        if choice in ("e", "edit"):
+            idx_input = input("Section index (0-based) to edit: ").strip()
+            try:
+                idx = int(idx_input)
+            except ValueError:
+                print("Invalid index, try again.")
+                continue
+            print(f"Paste replacement text for section {idx} (blank line to finish):")
+            lines: list[str] = []
+            while True:
+                line = input()
+                if line.strip() == "":
+                    break
+                lines.append(line)
+            new_body = "\n".join(lines).strip()
+            graph.invoke(
+                Command(
+                    resume={
+                        "action": "edit",
+                        "sections": [{"index": idx, "body": new_body}] if new_body else [],
+                    }
+                ),
+                cfg,
+            )
+            return
+        print("Invalid choice. Enter a, e, or q.")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -94,18 +175,28 @@ def main(argv: list[str] | None = None) -> int:
     if args.no_html:
         settings.also_html = False
 
-    graph = build_report_graph(settings)
+    interactive = args.interactive or settings.interactive_review
+    graph = build_report_graph(settings, interactive=interactive)
 
     if not args.quiet:
+        phases = _PHASES_INTERACTIVE if interactive else _PHASES_NON_INTERACTIVE
         print(f"Report Agent v{__version__} | model {settings.model} @ {settings.base_url}")
         print(f"Topic: {args.topic}")
-        print(_PHASES["research"], flush=True)
+        print(phases["research"], flush=True)
 
     cfg = {"configurable": {"thread_id": "cli"}}
     try:
         for chunk in graph.stream({"topic": args.topic}, cfg, stream_mode="updates"):
+            if "__interrupt__" in chunk:
+                interrupt_val = chunk["__interrupt__"][0].value
+                _interactive_review(interrupt_val.get("sections") or [], cfg, graph)
+                # After resume, continue streaming the remaining nodes
+                for chunk2 in graph.stream(None, cfg, stream_mode="updates"):
+                    for node, update in chunk2.items():
+                        _announce(node, update, args.quiet, interactive)
+                break
             for node, update in chunk.items():
-                _announce(node, update, args.quiet)
+                _announce(node, update, args.quiet, interactive)
     except KeyboardInterrupt:
         print("\nInterrupted - no report written.", file=sys.stderr)
         return 130
@@ -121,6 +212,7 @@ def main(argv: list[str] | None = None) -> int:
 
     paths = final.get("output_paths") or []
     report_id = final.get("report_id")
+    usage = final.get("usage") or {}
     if not args.quiet:
         print()
         if paths:
@@ -131,6 +223,12 @@ def main(argv: list[str] | None = None) -> int:
             print("No report file was produced - check the notes above.", file=sys.stderr)
         if report_id is not None:
             print(f"Persisted as report id {report_id} in {settings.db_path}")
+        if usage.get("total_tokens"):
+            print(
+                f"\nToken usage: {usage['prompt_tokens']:,} prompt + "
+                f"{usage['completion_tokens']:,} completion = "
+                f"{usage['total_tokens']:,} total"
+            )
     return 0 if paths else 1
 
 

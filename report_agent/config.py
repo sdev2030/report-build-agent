@@ -69,6 +69,14 @@ class Settings:
     # which corrupts structured output — so thinking is OFF by default.
     enable_thinking: bool = field(default_factory=lambda: _env_bool("LLM_ENABLE_THINKING", False))
 
+    # --- multi-provider fallback (optional secondary endpoint) -------------
+    # If set, a connection-level failure on the primary endpoint transparently
+    # retries the call against this secondary endpoint. Leave base_url empty to
+    # disable fallback entirely.
+    fallback_base_url: str = field(default_factory=lambda: _env("LLM_FALLBACK_BASE_URL", ""))
+    fallback_model: str = field(default_factory=lambda: _env("LLM_FALLBACK_MODEL", ""))
+    fallback_api_key: str = field(default_factory=lambda: _env("LLM_FALLBACK_API_KEY", ""))
+
     # --- research (ReAct stage) -------------------------------------------
     max_research_steps: int = field(
         default_factory=lambda: _env_int("RESEARCH_MAX_STEPS", 32)
@@ -102,9 +110,22 @@ class Settings:
         default_factory=lambda: _env_int("SECTION_MAX_PARALLEL", 0)
     )
 
+    # --- per-section critic / retry (optional quality gate) -----------------
+    # When enabled, each written section is scored by a cheap LLM critic and,
+    # if the score is below `critic_min_score`, rewritten once with the
+    # critique attached. Off by default so it does not add latency/cost.
+    critic_enabled: bool = field(default_factory=lambda: _env_bool("REPORT_ENABLE_CRITIC", False))
+    critic_min_score: float = field(default_factory=lambda: _env_float("CRITIC_MIN_SCORE", 0.5))
+    critic_max_tokens: int = field(default_factory=lambda: _env_int("CRITIC_MAX_TOKENS", 512))
+
     # --- output ------------------------------------------------------------
     out_dir: str = field(default_factory=lambda: _env("REPORT_OUT_DIR", "reports"))
     also_html: bool = field(default_factory=lambda: _env_bool("REPORT_HTML", True))
+
+    # --- human-in-the-loop review (interactive mode) ---------------------
+    # When True the pipeline pauses after section writing for human review
+    # before synthesising the summary and compiling the final report.
+    interactive_review: bool = field(default_factory=lambda: _env_bool("REPORT_INTERACTIVE_REVIEW", False))
 
     # --- persistence ---------------------------------------------------------
     # SQLite database for persisted reports. Empty string disables persistence.

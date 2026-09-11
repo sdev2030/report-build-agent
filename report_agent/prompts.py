@@ -185,6 +185,51 @@ and avoid inventing statistics or citations.
 
 
 # ---------------------------------------------------------------------------
+# Section critic stage (optional quality gate on written sections)
+# ---------------------------------------------------------------------------
+
+CRITIC_SYSTEM = (
+    "You are a meticulous report reviewer. You score a draft section against "
+    "its specification and output strict JSON only — no prose, no markdown "
+    "fences, no commentary."
+)
+
+
+def critic_prompt(
+    spec: dict, body: str, word_min: int, word_max: int
+) -> str:
+    key_points = "\n".join(
+        f"- {p}" for p in (spec.get("key_points") or ["(no key points listed)"])
+    )
+    return f"""\
+Critique this report section against its specification.
+
+Section heading: {spec.get('heading', '')}
+Section objective: {spec.get('objective', '')}
+Key points that must be covered:
+{key_points}
+
+Word budget: {word_min}-{word_max} words.
+
+Draft section body:
+---
+{body}
+---
+
+Score it from 0 to 10 on:
+- Coverage: how many of the key points are actually addressed.
+- Groundedness: claims are specific and (where the brief provided sources) cited [S#]; no invented statistics.
+- Length: within or near the word budget, no filler padding.
+
+Return ONLY valid JSON:
+{{
+  "score": <number 0-10>,
+  "issues": ["<short, specific problem 1>", "<problem 2>"],
+  "suggestions": "<one or two concrete instructions to fix the weakest issues>"
+}}"""
+
+
+# ---------------------------------------------------------------------------
 # Executive summary stage
 # ---------------------------------------------------------------------------
 

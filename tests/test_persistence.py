@@ -184,6 +184,6 @@ def test_schema_file_matches_fallback(db, tmp_path):
             "id", "topic", "title", "filename_md", "filename_html", "md_path",
             "html_path", "markdown", "html", "outline", "sections", "sources",
             "errors", "section_count", "source_count", "word_count", "status",
-            "created_at",
+            "created_at", "token_usage",
         }
         assert cols == expected

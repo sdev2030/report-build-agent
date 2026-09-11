@@ -25,11 +25,12 @@ from functools import partial
 from langgraph.checkpoint.memory import MemorySaver
 
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Send
+from langgraph.types import Command, Send, interrupt
 
 from .config import Settings
 from .nodes import (
     compile_report_node,
+    human_review_node,
     persist_report_node,
     plan_outline_node,
     research_node,
@@ -87,8 +88,14 @@ def route_after_outline(state: ReportState, settings: Settings):
     return sends
 
 
-def build_report_graph(settings: Settings):
-    """Compile the report-generation graph for the given settings."""
+def build_report_graph(settings: Settings, *, interactive: bool = False):
+    """Compile the report-generation graph for the given settings.
+
+    When *interactive* is True the graph pauses after section-writing (before
+    ``synthesize_summary``) so a human can review / edit the drafts before the
+    final summary and compilation run.  The caller is responsible for
+    resuming via ``graph.invoke(Command(resume=...), config)``.
+    """
     graph = StateGraph(ReportState)
     graph.add_node("research", partial(research_node, settings=settings))
     graph.add_node("plan_outline", partial(plan_outline_node, settings=settings))
@@ -113,7 +120,15 @@ def build_report_graph(settings: Settings):
         partial(route_after_outline, settings=settings),
         ["write_section", "synthesize_summary"],
     )
-    graph.add_edge("write_section", "synthesize_summary")
+    if interactive:
+        graph.add_node(
+            "human_review", partial(human_review_node, settings=settings)
+        )
+        graph.add_edge("write_section", "human_review")
+        graph.add_edge("human_review", "synthesize_summary")
+    else:
+        graph.add_edge("write_section", "synthesize_summary")
+
     graph.add_edge("synthesize_summary", "compile_report")
     graph.add_edge("compile_report", "persist_report")
     graph.add_edge("persist_report", END)

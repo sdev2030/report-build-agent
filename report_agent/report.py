@@ -112,6 +112,14 @@ def render_markdown(state: ReportState, settings: Settings) -> str:
         "---",
         f"*Report generated automatically by the Report Generation Agent on {now:%B %d, %Y}.*",
     ]
+    usage = state.get("usage") or {}
+    total_tokens = usage.get("total_tokens", 0)
+    if total_tokens > 0:
+        lines.append(
+            f"*LLM usage: {usage.get('prompt_tokens', 0):,} prompt + "
+            f"{usage.get('completion_tokens', 0):,} completion = "
+            f"{total_tokens:,} total tokens*"
+        )
     return "\n".join(lines)
 
 

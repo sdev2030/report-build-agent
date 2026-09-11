@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS reports (
     section_count   INTEGER NOT NULL DEFAULT 0,
     source_count    INTEGER NOT NULL DEFAULT 0,
     word_count      INTEGER NOT NULL DEFAULT 0,
+    token_usage     TEXT    NOT NULL DEFAULT '{}',
     status          TEXT    NOT NULL DEFAULT 'completed',
     created_at      TEXT    NOT NULL
 );
@@ -71,11 +72,12 @@ _SUMMARY_COLUMNS = (
     "section_count",
     "source_count",
     "word_count",
+    "token_usage",
     "status",
     "created_at",
 )
 
-_JSON_COLUMNS = ("outline", "sections", "sources", "errors")
+_JSON_COLUMNS = ("outline", "sections", "sources", "errors", "token_usage")
 
 # Per-path lock serializing the initialization phase (journal-mode switch +
 # schema DDL) so many fresh connections can't deadlock on a new DB file.
@@ -119,6 +121,7 @@ def _parse_json(text: str, default: Any) -> Any:
         return default
 
 
+
 class ReportStore:
     """Thin, thread-safe wrapper over the ``reports`` SQLite table."""
 
@@ -139,6 +142,14 @@ class ReportStore:
             self._conn.execute("PRAGMA busy_timeout = 30000")
             self._conn.executescript(_load_schema())
             self._conn.commit()
+            # Lightweight migration for DBs created before token_usage existed.
+            try:
+                self._conn.execute(
+                    "ALTER TABLE reports ADD COLUMN token_usage TEXT NOT NULL DEFAULT '{}'"
+                )
+                self._conn.commit()
+            except sqlite3.OperationalError:
+                pass  # column already exists
 
     # -- writes -------------------------------------------------------------
 
@@ -160,6 +171,7 @@ class ReportStore:
             "section_count": int(record.get("section_count") or 0),
             "source_count": int(record.get("source_count") or 0),
             "word_count": int(record.get("word_count") or 0),
+            "token_usage": _json_text(record.get("token_usage") or {}),
             "status": str(record.get("status") or "completed"),
             "created_at": str(record.get("created_at") or ""),
         }

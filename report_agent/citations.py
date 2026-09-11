@@ -1,4 +1,4 @@
-"""Source registry: deduplicates web sources and assigns stable `[S#]` ids.
+"""Source registry and citation validation.
 
 The research tools register every source they surface; the ReAct agent sees
 the ids in tool observations and reuses them as inline citations in the brief.
@@ -7,6 +7,7 @@ The registry is cleared at the start of each report run.
 
 from __future__ import annotations
 
+import re
 import threading
 
 from .state import Source
@@ -54,3 +55,42 @@ class SourceRegistry:
 
 # Single process-wide registry; `research_node` clears it at the start of a run.
 SOURCE_REGISTRY = SourceRegistry()
+
+
+# ---------------------------------------------------------------------------
+# Citation validation (deterministic, no LLM)
+# ---------------------------------------------------------------------------
+
+_CITATION_RE = re.compile(r"\[S(\d+)\]")
+
+
+def validate_citations(sections: list[dict], sources: list[dict]) -> list[str]:
+    """Check that every ``[S#]`` in section bodies resolves to a known source.
+
+    Returns a list of human-readable issue strings (empty = clean).
+    - Orphan citation: ``[S#]`` references an id not in *sources* → error.
+    - Missing citations: a section body has zero ``[S#]`` markers → warning.
+    """
+    issues: list[str] = []
+    valid_ids = {s.get("id") for s in (sources or [])}
+
+    for i, sec in enumerate(sections or []):
+        body = sec.get("body") or ""
+        heading = sec.get("heading", f"Section {i + 1}")
+        found_ids = {int(m) for m in _CITATION_RE.findall(body)}
+
+        # Orphan citations (referenced but not in registry)
+        orphans = found_ids - valid_ids
+        if orphans:
+            ids_str = ", ".join(f"[S{n}]" for n in sorted(orphans))
+            issues.append(
+                f"error: section '{heading}' cites {ids_str} which do not exist in the source list"
+            )
+
+        # Missing citations (warning, not fatal)
+        if not found_ids and body.strip():
+            issues.append(
+                f"warning: section '{heading}' contains no [S#] citations"
+            )
+
+    return issues

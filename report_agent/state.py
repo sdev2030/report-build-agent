@@ -1,18 +1,43 @@
 """Typed state shared across the report-generation graph.
 
-`sections`, `output_paths`, and `errors` use append-only reducers
-(`operator.add`) so that nodes can emit partial updates safely — the property
-the parallel section writer (LangGraph `Send` fan-out) relies on.
-
-Sections are written in parallel, so completion order is nondeterministic:
-each `SectionDraft` carries its outline `index` and consumers order sections
-via `report.order_sections` (a stable sort on `index`).
+`sections` uses an index-aware merge reducer so that parallel `Send` fan-out
+tasks each contribute one section (appended), while a HITL resume can replace
+sections in-place by index.  `output_paths` and `errors` use append-only
+reducers (`operator.add`).
 """
 
 from __future__ import annotations
 
 import operator
 from typing import Annotated, Any, TypedDict
+
+
+def _merge_sections(existing: list, incoming: list) -> list:
+    """Merge sections by their `index` key.
+
+    - During parallel fan-out each task contributes a section with a unique
+      index → they accumulate.
+    - During HITL resume the full list is sent back; entries with a matching
+      index **replace** the existing entry, new indices are appended.
+    """
+    if not incoming:
+        return existing or []
+    if not existing:
+        return list(incoming)
+    by_index: dict[int, dict] = {s.get("index", i): s for i, s in enumerate(existing)}
+    for s in incoming:
+        idx = s.get("index")
+        key = idx if isinstance(idx, int) else len(by_index)
+        by_index[key] = s
+    return [by_index[k] for k in sorted(by_index)]
+
+
+def _merge_usage(left: dict, right: dict) -> dict:
+    """Reducer that sums token-usage counters across parallel tasks."""
+    merged = dict(left or {})
+    for key, val in (right or {}).items():
+        merged[key] = merged.get(key, 0) + int(val or 0)
+    return merged
 
 
 class Source(TypedDict, total=False):
@@ -60,8 +85,8 @@ class ReportState(TypedDict, total=False):
     sources: list[Source]
     # outline stage
     outline: Outline
-    # writing stage (append-only; filled by parallel Send fan-out)
-    sections: Annotated[list[SectionDraft], operator.add]
+    # writing stage (index-merged; filled by parallel Send fan-out)
+    sections: Annotated[list[SectionDraft], _merge_sections]
     # compilation
     summary: str
     report_markdown: str
@@ -69,3 +94,7 @@ class ReportState(TypedDict, total=False):
     report_id: int  # database row id once persisted (absent when disabled)
     # diagnostics (append-only)
     errors: Annotated[list[str], operator.add]
+    # cumulative LLM token usage across all nodes/tasks
+    usage: Annotated[dict, _merge_usage]
+    # human-in-the-loop: notes/edits supplied on resume after an interrupt
+    review_feedback: str

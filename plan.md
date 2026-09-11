@@ -241,6 +241,135 @@ enough to land without a redesign of the pipeline.
 - **Token/cost accounting** — sum per-node usage from LLM responses into a
   DB column; surface total tokens + wall time in the UI report card.
 
+## 9. Pipeline Quality — Implementation Plan (v0.3.0)
+
+Implementation order: **2 → 1 → 4 → 5 → 3** (simplest first, biggest last).
+
+### 9.1 Citation validator (deterministic, no LLM)
+
+**Goal:** After all sections are written, a pure-Python pass checks every
+`[S#]` token in section bodies against the source registry. Orphan citations
+(referenced id not in registry) and sections with zero citations produce
+entries in `state["errors"]` (surfaced in the report footer).
+
+**Changes:**
+
+| File | Change |
+|------|--------|
+| `report_agent/citations.py` | Add `validate_citations(sections, sources) -> list[str]` — regex-extracts `[S#]` tokens, checks membership in `{s["id"] for s in sources}`, returns issue strings. |
+| `report_agent/nodes.py` | In `compile_report_node`, call `validate_citations(sections, sources)` and extend `errors` before rendering. |
+| `tests/test_citations.py` (new) | Unit tests: valid refs pass; orphan `[S99]` flagged; zero-citation section warns; empty sources → all flagged. |
+
+### 9.2 Per-section critic/retry
+
+**Goal:** After each section is drafted, a cheap LLM call scores it against
+the spec (coverage of key points, citation density, word budget). If the
+score is below a threshold, the section is retried once with the critique
+appended to the prompt.
+
+**Changes:**
+
+| File | Change |
+|------|--------|
+| `report_agent/prompts.py` | Add `CRITIC_SYSTEM` constant and `critic_prompt(spec, body, word_min, word_max)` builder. Critic returns JSON: `{"score": 0–10, "issues": [...], "suggestions": "..."}`. |
+| `report_agent/config.py` | Add `critic_enabled: bool` (env `REPORT_ENABLE_CRITIC`, default `False`), `critic_min_score: float` (default `0.5`), `critic_max_tokens: int` (default 512). |
+| `report_agent/nodes.py` | In `write_section_node`: after the initial LLM call, if `settings.critic_enabled`, call the critic. Parse score via `extract_json`. If score < threshold, append critique to the original prompt and retry once. Record outcome in `errors`. |
+| `tests/test_critic.py` (new) | Mock LLM: low-score response → assert retry was attempted (two LLM calls). High-score → no retry. Critic failure → no retry, original body kept. |
+
+**Design notes:**
+- Critic runs *inside* `write_section_node` (no graph topology change).
+  Each parallel task independently criticizes + retries.
+- Critic LLM call uses `temperature=0` for determinism.
+- Max one retry (no loops). On critic failure, keep original body.
+
+### 9.3 Multi-provider fallback
+
+**Goal:** If the primary LLM endpoint is unreachable or returns a
+connection-level error, transparently fall back to a secondary endpoint
+(e.g. OpenRouter). Failover is per-call, not sticky.
+
+**Changes:**
+
+| File | Change |
+|------|--------|
+| `report_agent/config.py` | Add `fallback_base_url`, `fallback_model`, `fallback_api_key` fields (env: `LLM_FALLBACK_BASE_URL`, `LLM_FALLBACK_MODEL`, `LLM_FALLBACK_API_KEY`). Empty URL disables fallback. |
+| `report_agent/llm.py` | Add `get_llm_with_fallback(settings, **kw)` that tries primary; on `openai.APIConnectionError` / `openai.APITimeoutError` retries via fallback endpoint. Logs which provider served the call. If fallback is not configured, re-raises. |
+| `report_agent/nodes.py` | Replace `get_llm(...)` calls with `get_llm_with_fallback(...)` (4 call-sites: research, outline, section, summary). |
+| `.env.example` | Document the three new env vars. |
+| `tests/test_llm_fallback.py` (new) | Mock: primary raises `APIConnectionError` → assert fallback client used. Fallback not configured → error propagates. Both healthy → primary used. |
+
+### 9.4 Token / cost accounting
+
+**Goal:** Track prompt/completion tokens per LLM call, accumulate totals per
+run, persist in the DB, and display in the report footer + UI.
+
+**Changes:**
+
+| File | Change |
+|------|--------|
+| `report_agent/state.py` | Add `usage: Annotated[dict, _merge_usage]` where `_merge_usage` sums int values across parallel writes. |
+| `report_agent/nodes.py` | After each LLM response, extract `response.usage_metadata` (or `response.usage`), add to `state["usage"]`. For the research agent, accumulate across streamed chunks. |
+| `report_agent/persistence.py` | Add `token_usage TEXT NOT NULL DEFAULT '{}'` to `_FALLBACK_SCHEMA`. In `ReportStore.__init__`, run `ALTER TABLE reports ADD COLUMN token_usage TEXT DEFAULT '{}'` inside try/except (idempotent for existing DBs). Add to `save_report` cols and `get_report` parse. |
+| `schema.sql` | Add `token_usage TEXT NOT NULL DEFAULT '{}'` to the `CREATE TABLE reports` DDL. |
+| `report_agent/report.py` | In `render_markdown`, add footer line: `*Tokens: {prompt} in / {completion} out · Wall time: {elapsed}s*`. |
+| `report_agent/nodes.py` (`persist_report_node`) | Serialize `state["usage"]` into the record's `token_usage` JSON column. |
+| `app.py` | `ReportDetail` model: add `token_usage: dict`. `_worker`: accumulate usage from stream chunks. |
+| `index.html` | Report detail: display token counts + wall time. Task progress: show live token count. |
+| `tests/test_usage.py` (new) | Unit test: `_merge_usage` reducer sums correctly. `render_markdown` includes token footer when usage present. |
+
+### 9.5 Human-in-the-loop review
+
+**Goal:** Pause the pipeline after section writing (before
+`synthesize_summary`) so a human can review / edit the section drafts.
+On approval, the pipeline resumes to summary + compile + persist.
+
+**Changes:**
+
+| File | Change |
+|------|--------|
+| `report_agent/graph.py` | `build_report_graph(settings, interrupt_before=None)`: pass `interrupt_before` to `graph.compile()`. Default `None` (no pause) preserves existing behaviour. |
+| `report_agent/state.py` | Add `review_feedback: str` to `ReportState` (carries human notes into the pipeline on resume). |
+| `report_agent/nodes.py` | Add `apply_review_node(state, settings)`: no-op passthrough that logs `state["review_feedback"]` if present. Inserted as an edge between the fan-out join and `synthesize_summary` when HITL is active. |
+| `report_agent/cli.py` | Add `--interactive` flag. When set, build graph with `interrupt_before=["synthesize_summary"]`. After the stream ends in an interrupt: print sections, prompt `[a]pprove / [e]dit / [q]uit`. On approve → `graph.invoke(None, cfg)`. On edit → open a temp file, let user edit, parse modified sections back into state via `graph.update_state(cfg, {...})`, then resume. |
+| `app.py` | `TaskState.status` gains `"awaiting_review"`. New endpoints: `POST /api/tasks/{id}/approve` (resume graph), `POST /api/tasks/{id}/reject` (cancel + mark failed). The compiled graph + MemorySaver is stored in `app.state.graphs[task_id]` so it survives between the interrupt and the resume call. Worker thread releases the semaphore on interrupt and re-acquires on resume. |
+| `index.html` | When task status is `awaiting_review`: show a review panel with editable section textareas + "Approve & Finish" / "Reject" buttons. On approve, POST to the resume endpoint and resume polling. |
+| `tests/test_hitl.py` (new) | Test: graph with `interrupt_before` pauses at the right node. Resuming with updated state produces a completed report. Reject path marks task failed. |
+
+**Design notes:**
+- **Checkpointer lifetime:** The compiled graph (with its `MemorySaver`) is
+  stored in `app.state.graphs[task_id]` for the duration of the task. The
+  in-memory checkpointer means the review state is lost on server restart —
+  acceptable for v1. A SQLite-backed checkpointer is a follow-up (§8.1
+  "Persistent task queue").
+- **Concurrency:** While a task is in `awaiting_review`, it does not hold
+  the run semaphore (released after the interrupt). The semaphore is
+  re-acquired on resume.
+- **CLI path:** Simpler — single process, `input()` prompts. No semaphore
+  concern.
+
+### 9.6 Migration / backward-compat notes
+
+- New `token_usage` column: handled by `ALTER TABLE … ADD COLUMN` in
+  `ReportStore.__init__` (wrapped in try/except). Existing DBs without the
+  column get it on first open after upgrade.
+- `critic_enabled` defaults to `False` — no behaviour change until the user
+  opts in via `REPORT_ENABLE_CRITIC=true`.
+- `interrupt_before` defaults to `None` — existing CLI/API calls are
+  unaffected unless `--interactive` / the API review flow is explicitly used.
+- Multi-provider fallback is inactive unless `LLM_FALLBACK_BASE_URL` is set.
+
+### 9.7 Test plan
+
+| New test file | Coverage |
+|---|---|
+| `tests/test_citations.py` | `validate_citations`: valid, orphan, missing, empty-sources. |
+| `tests/test_critic.py` | Critic scores low → retry; high → pass; critic LLM error → no retry. |
+| `tests/test_llm_fallback.py` | Primary down → fallback used; fallback unset → raise; both up → primary. |
+| `tests/test_usage.py` | `_merge_usage` reducer; `render_markdown` includes token footer. |
+| `tests/test_hitl.py` | Interrupt fires at correct node; resume completes; reject cancels. |
+
+All existing 27 tests must still pass after each item is landed.
+
 ### 8.3 Ops & testing
 
 - **e2e smoke test** — an optional `pytest.mark.e2e` test that runs the real

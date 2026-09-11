@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS reports (
     section_count   INTEGER NOT NULL DEFAULT 0,
     source_count    INTEGER NOT NULL DEFAULT 0,
     word_count      INTEGER NOT NULL DEFAULT 0,
+    token_usage     TEXT    NOT NULL DEFAULT '{}',
     status          TEXT    NOT NULL DEFAULT 'completed',
     created_at      TEXT    NOT NULL
 );

@@ -35,6 +35,7 @@ from typing import Literal
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse
+from langgraph.types import Command
 from pydantic import BaseModel, Field
 
 from report_agent import Settings, __version__, build_report_graph
@@ -65,12 +66,13 @@ class ReportRequest(BaseModel):
     topic: str = Field(..., min_length=3, max_length=500, description="Topic to research and report on")
     sections: int | None = Field(None, ge=3, le=8, description="Target section count (default from config)")
     out_dir: str | None = Field(None, max_length=256, description="Override output directory for this run")
+    interactive: bool = Field(False, description="Pause after drafting for human review before final compile")
 
 
 class TaskState(BaseModel):
     task_id: str
     topic: str
-    status: str  # queued | running | completed | failed
+    status: str  # queued | running | awaiting_review | completed | failed
     created_at: str
     started_at: str | None = None
     finished_at: str | None = None
@@ -80,6 +82,22 @@ class TaskState(BaseModel):
     log: list[str] = Field(default_factory=list)
     report_id: int | None = None
     error: str | None = None
+    review_payload: dict | None = None
+    token_usage: dict = Field(
+        default_factory=lambda: {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        }
+    )
+
+
+class ReviewDecision(BaseModel):
+    action: str = Field("approve", description="'approve' to continue, 'reject' to cancel")
+    feedback: str = Field("", description="Optional reviewer notes")
+    sections: list[dict] | None = Field(
+        None, description="Optional section edits: [{index, body}]"
+    )
 
 
 class ReportSummary(BaseModel):
@@ -134,8 +152,23 @@ def _task_response(task: dict) -> dict:
     return TaskState(**{**task, "log": list(task["log"])}).model_dump()
 
 
+def _accumulate_usage(task: dict, update: dict) -> None:
+    """Fold a node's token-usage dict into the task's running total."""
+    usage = update.get("usage")
+    if not isinstance(usage, dict):
+        return
+    total = task["token_usage"]
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        total[key] += int(usage.get(key) or 0)
+
+
 def _worker(
-    app: FastAPI, task_id: str, topic: str, sections: int | None, out_dir: str | None
+    app: FastAPI,
+    task_id: str,
+    topic: str,
+    sections: int | None,
+    out_dir: str | None,
+    interactive: bool = False,
 ) -> None:
     """Run one full pipeline in a background thread and track progress."""
     state = app.state
@@ -159,11 +192,20 @@ def _worker(
                 min(run_settings.max_sections, sections),
             )
 
-        graph = build_report_graph(run_settings)
+        graph = build_report_graph(run_settings, interactive=interactive)
         cfg = {"configurable": {"thread_id": f"api-{task_id}"}}
+        with state.tasks_lock:
+            state.graphs[task_id] = (graph, cfg)
         try:
             for chunk in graph.stream({"topic": topic}, cfg, stream_mode="updates"):
+                if "__interrupt__" in chunk:
+                    interrupt_val = chunk["__interrupt__"][0].value
+                    task["status"] = "awaiting_review"
+                    task["review_payload"] = interrupt_val
+                    _log(task, "paused: awaiting human review of drafted sections")
+                    return  # semaphore released in finally; graph kept in state.graphs
                 for node, update in chunk.items():
+                    _accumulate_usage(task, update)
                     task["phase"] = PHASES.get(node, node)
                     if node == "research":
                         _log(
@@ -242,6 +284,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.tasks_lock = threading.Lock()
     app.state.runs_semaphore = threading.Semaphore(max(1, settings.max_concurrent_runs))
     app.state.active_runs = 0
+    app.state.graphs: dict[str, tuple] = {}
 
     # -- UI ------------------------------------------------------------------
 
@@ -296,7 +339,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.tasks[task_id] = _new_task(task_id, req.topic)
         threading.Thread(
             target=_worker,
-            args=(app, task_id, req.topic, req.sections, req.out_dir),
+            args=(app, task_id, req.topic, req.sections, req.out_dir, req.interactive),
             daemon=True,
         ).start()
         return {"task_id": task_id, "status": "queued", "topic": req.topic}
@@ -349,7 +392,58 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "sections": row.get("sections") or [],
             "sources": row.get("sources") or [],
             "errors": row.get("errors") or [],
+            "token_usage": row.get("token_usage") or {},
         }
+
+    @app.post("/api/tasks/{task_id}/review")
+    def review_task(task_id: str, body: ReviewDecision) -> dict:
+        """Resume an interactive report task after human review."""
+        with app.state.tasks_lock:
+            task = app.state.tasks.get(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="Unknown task_id")
+        if task["status"] != "awaiting_review":
+            raise HTTPException(status_code=409, detail=f"Task is not awaiting review (status={task['status']})")
+        entry = app.state.graphs.get(task_id)
+        if entry is None:
+            raise HTTPException(status_code=409, detail="Graph state not available")
+        graph, cfg = entry
+
+        decision: dict = {"action": body.action, "feedback": body.feedback}
+        if body.action == "reject":
+            task["status"] = "failed"
+            task["error"] = "Rejected by reviewer"
+            task["finished_at"] = _now()
+            _log(task, "rejected by reviewer")
+            del app.state.graphs[task_id]
+            return {"status": "rejected", "task_id": task_id}
+
+        if body.sections:
+            decision["sections"] = body.sections
+
+        try:
+            graph.invoke(Command(resume=decision), cfg)
+        except Exception as exc:  # noqa: BLE001
+            task["status"] = "failed"
+            task["error"] = f"{type(exc).__name__}: {exc}"
+            task["finished_at"] = _now()
+            _log(task, f"FAILED during resume: {task['error']}")
+            del app.state.graphs[task_id]
+            raise HTTPException(status_code=500, detail=str(exc))
+
+        # Update task with final state
+        try:
+            final_state = graph.get_state(cfg).values
+            task["report_id"] = final_state.get("report_id")
+            if final_state.get("usage"):
+                task["token_usage"] = final_state["usage"]
+        except Exception:  # noqa: BLE001
+            pass
+        task["status"] = "completed"
+        task["finished_at"] = _now()
+        _log(task, f"review approved, pipeline resumed by {body.action}")
+        del app.state.graphs[task_id]
+        return _task_response(task)
 
     @app.get("/api/reports/{report_id}/download")
     def download_report(report_id: int, format: Literal["md", "html"] = "md") -> object:

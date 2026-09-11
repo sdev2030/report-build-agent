@@ -29,12 +29,13 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
+from langgraph.types import interrupt
 
 from . import prompts
-from .citations import SourceRegistry
+from .citations import SourceRegistry, validate_citations
 from .config import Settings
 from .json_utils import extract_json
-from .llm import content_text, get_llm
+from .llm import content_text, get_llm, get_llm_with_fallback
 from .persistence import ReportStore
 from .report import order_sections, render_markdown, report_title, write_report_files
 from .state import ReportState
@@ -51,6 +52,82 @@ def _note(errors: list, msg: str) -> None:
     _say(f"note: {msg}")
 
 
+def _usage_of(message: Any) -> dict:
+    """Extract token-usage metadata from an LLM response message."""
+    meta = getattr(message, "usage_metadata", None) or {}
+    return {
+        "prompt_tokens": int(meta.get("input_tokens") or 0),
+        "completion_tokens": int(meta.get("output_tokens") or 0),
+        "total_tokens": int(meta.get("total_tokens") or 0),
+    }
+
+
+def _add_usage(acc: dict, usage: dict) -> dict:
+    """Add a usage dict into an accumulator, returning the accumulator."""
+    acc["prompt_tokens"] = acc.get("prompt_tokens", 0) + usage.get("prompt_tokens", 0)
+    acc["completion_tokens"] = acc.get("completion_tokens", 0) + usage.get("completion_tokens", 0)
+    acc["total_tokens"] = acc.get("total_tokens", 0) + usage.get("total_tokens", 0)
+    return acc
+
+
+def _critic_maybe_retry(
+    llm: Any,
+    base_prompt: str,
+    spec: dict,
+    body: str,
+    word_min: int,
+    word_max: int,
+    settings: Settings,
+    errors: list,
+) -> str:
+    """Run the critic on a draft section; retry once if the score is low.
+
+    Returns the (possibly improved) body string.
+    """
+    critic_llm = get_llm_with_fallback(settings, temperature=0.0, max_tokens=settings.critic_max_tokens)
+    critique_resp = critic_llm.invoke(
+        [
+            SystemMessage(prompts.CRITIC_SYSTEM),
+            HumanMessage(prompts.critic_prompt(spec, body, word_min, word_max)),
+        ]
+    )
+    critique = extract_json(content_text(critique_resp))
+    if not isinstance(critique, dict):
+        return body
+    try:
+        score = float(critique.get("score", 10))
+    except (TypeError, ValueError):
+        return body
+    if score >= settings.critic_min_score:
+        return body
+
+    # Low score — retry with the critique attached
+    issues = critique.get("issues") or []
+    issues_txt = "\n".join(f"- {i}" for i in issues) or "(no specific issues listed)"
+    retry_prompt = base_prompt + (
+        "\n\nA reviewer flagged the following issues with a first draft — "
+        "revise and fix them, keeping the same section heading and staying "
+        "within the word budget:\n"
+        + issues_txt
+        + "\n\n"
+        + str(critique.get("suggestions") or "").strip()
+    )
+    _note(errors, f"section critic retried (score {score:.2f})")
+    try:
+        retry_resp = llm.invoke(
+            [
+                SystemMessage(prompts.SECTION_SYSTEM),
+                HumanMessage(retry_prompt),
+            ]
+        )
+        retry_body = _strip_code_fences(content_text(retry_resp)).strip()
+        if len(retry_body) >= 120:
+            return retry_body
+    except Exception:  # noqa: BLE001
+        pass
+    return body
+
+
 # ---------------------------------------------------------------------------
 # 1) Research (ReAct sub-agent)
 # ---------------------------------------------------------------------------
@@ -65,8 +142,9 @@ def research_node(state: ReportState, settings: Settings) -> dict:
     topic = state.get("topic", "")
     errors: list[str] = []
     registry = SourceRegistry()
+    usage: dict = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
-    llm = get_llm(settings)
+    llm = get_llm_with_fallback(settings)
     agent = create_agent(
         llm,
         make_research_tools(registry, settings),
@@ -85,13 +163,17 @@ def research_node(state: ReportState, settings: Settings) -> dict:
         ):
             for _node_name, node_update in update.items():
                 for m in node_update.get("messages") or []:
-                    if isinstance(m, AIMessage) and m.tool_calls:
-                        for tc in m.tool_calls:
-                            _say(f"  -> tool {tc.get('name', '?')}: {str(tc.get('args', ''))[:110]}")
+                    if isinstance(m, AIMessage):
+                        _add_usage(usage, _usage_of(m))
+                        if m.tool_calls:
+                            for tc in m.tool_calls:
+                                _say(f"  -> tool {tc.get('name', '?')}: {str(tc.get('args', ''))[:110]}")
                     elif isinstance(m, ToolMessage):
                         note = str(m.content)[:800]
                         tool_notes.append(f"[{getattr(m, 'name', 'tool')}]: {note}")
                         _say(f"  <- {getattr(m, 'name', 'tool')}: {note[:90]}")
+                        if getattr(m, "tool_call_id", None) is not None and m.content:
+                            pass
                     elif isinstance(m, AIMessage) and not m.tool_calls and m.content:
                         last_brief = content_text(m)
     except Exception as exc:  # noqa: BLE001 - degrade, don't crash the pipeline
@@ -121,6 +203,7 @@ def research_node(state: ReportState, settings: Settings) -> dict:
                 ]
             )
             distilled = content_text(resp).strip()
+            _add_usage(usage, _usage_of(resp))
         except Exception:  # noqa: BLE001
             pass
         if distilled:
@@ -143,7 +226,7 @@ def research_node(state: ReportState, settings: Settings) -> dict:
 
     sources = registry.items()
     _say(f"brief: {len(brief)} chars, {len(sources)} sources, {time.time() - started:.0f}s")
-    return {"research_brief": brief, "sources": sources, "errors": errors}
+    return {"research_brief": brief, "sources": sources, "usage": usage, "errors": errors}
 
 
 # ---------------------------------------------------------------------------
@@ -277,6 +360,7 @@ def plan_outline_node(state: ReportState, settings: Settings) -> dict:
     _say(f"planning outline (target: {settings.target_sections} sections)")
 
     outline: dict | None = None
+    usage: dict = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     prompt = prompts.outline_prompt(
         topic,
         brief,
@@ -286,8 +370,9 @@ def plan_outline_node(state: ReportState, settings: Settings) -> dict:
     )
     for attempt in (1, 2):
         try:
-            llm = get_llm(settings, max_tokens=settings.outline_max_tokens)
+            llm = get_llm_with_fallback(settings, max_tokens=settings.outline_max_tokens)
             resp = llm.invoke([SystemMessage(prompts.OUTLINE_SYSTEM), HumanMessage(prompt)])
+            _add_usage(usage, _usage_of(resp))
             raw_text = content_text(resp)
             parsed = extract_json(raw_text)
             outline = normalize_outline(parsed, topic, settings)
@@ -306,7 +391,7 @@ def plan_outline_node(state: ReportState, settings: Settings) -> dict:
         outline = fallback_outline(topic, settings.target_sections)
 
     _say(f"outline: {outline['report_title']!r} ({len(outline['sections'])} sections)")
-    return {"outline": outline, "sections": [], "errors": errors}
+    return {"outline": outline, "sections": [], "usage": usage, "errors": errors}
 
 
 # ---------------------------------------------------------------------------
@@ -354,6 +439,7 @@ def write_section_node(
     spec = state.get("spec") or {}
     heading = str(spec.get("heading") or f"Section {idx + 1}").strip()
     errors: list[str] = []
+    usage: dict = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
     _say(f"writing section {idx + 1}: {heading}")
     brief = state.get("brief") or ""
@@ -366,26 +452,38 @@ def write_section_node(
     if semaphore is not None:
         semaphore.acquire()
     try:
-        llm = get_llm(settings, max_tokens=settings.section_max_tokens)
+        llm = get_llm_with_fallback(settings, max_tokens=settings.section_max_tokens)
+        base_prompt = prompts.section_prompt(
+            topic,
+            state.get("report_title", topic),
+            idx,
+            total,
+            spec,
+            other_headings,
+            brief,
+            word_min,
+            word_max,
+        )
         resp = llm.invoke(
             [
                 SystemMessage(prompts.SECTION_SYSTEM),
-                HumanMessage(
-                    prompts.section_prompt(
-                        topic,
-                        state.get("report_title", topic),
-                        idx,
-                        total,
-                        spec,
-                        other_headings,
-                        brief,
-                        word_min,
-                        word_max,
-                    )
-                ),
+                HumanMessage(base_prompt),
             ]
         )
+        _add_usage(usage, _usage_of(resp))
         body = _strip_code_fences(content_text(resp)).strip()
+
+        # Optional critic pass: score the draft and retry once if it's weak.
+        if settings.critic_enabled and len(body) >= 120:
+            try:
+                critic_body = _critic_maybe_retry(
+                    llm, base_prompt, spec, body, word_min, word_max, settings, errors
+                )
+                if critic_body != body:
+                    body = critic_body
+                    _say(f"  section {idx + 1}: critic improved draft")
+            except Exception as exc:  # noqa: BLE001
+                _note(errors, f"section {idx + 1} critic failed: {type(exc).__name__}: {str(exc)[:120]}")
     except Exception as exc:  # noqa: BLE001
         _note(errors, f"section {idx + 1} writing failed: {type(exc).__name__}: {str(exc)[:160]}")
     finally:
@@ -399,8 +497,61 @@ def write_section_node(
     _say(f"  section {idx + 1}: {len(body)} chars written")
     return {
         "sections": [{"heading": heading, "body": body, "index": idx}],
+        "usage": usage,
         "errors": errors,
     }
+
+
+# ---------------------------------------------------------------------------
+# 3.5) Human-in-the-loop review (interactive mode only)
+# ---------------------------------------------------------------------------
+
+
+def human_review_node(state: ReportState, settings: Settings) -> dict:
+    """Pause for human review of the drafted sections (interactive mode only).
+
+    The graph is built with this node between `write_section` and
+    `synthesize_summary` only when interactive mode is on. The first
+    execution raises an interrupt (graph pauses, caller inspects state);
+    on resume, `interrupt()` returns the caller's decision:
+
+        {"action": "approve"}                          -> proceed as-is
+        {"action": "edit", "sections": [{"index": i, "body": ...}, ...]}
+                                                         -> apply edits
+
+    Sections are returned as the *full* ordered list so the index-based
+    `_merge_sections` reducer replaces edited bodies in place.
+    """
+    sections = order_sections(state.get("sections") or [])
+    decision = interrupt(
+        {
+            "type": "review_sections",
+            "message": "Review the drafted sections, then approve or edit.",
+            "outline": state.get("outline") or {},
+            "sections": sections,
+        }
+    )
+
+    out: dict = {"review_feedback": ""}
+    errors: list[str] = []
+    if isinstance(decision, dict):
+        if decision.get("feedback"):
+            out["review_feedback"] = str(decision["feedback"]).strip()
+        edited = decision.get("sections") or []
+        edits = {
+            int(e["index"]): str(e.get("body", "")).strip()
+            for e in edited
+            if isinstance(e, dict) and "index" in e and "body" in e
+        }
+        if edits:
+            updated = []
+            for sec in sections:
+                idx = sec.get("index")
+                updated.append({**sec, "body": edits[idx]} if idx in edits else sec)
+            out["sections"] = updated
+            _note(errors, f"human review: {len(edits)} section(s) edited by reviewer")
+    _say(f"human review decision: {str(decision)[:120]}")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -413,6 +564,7 @@ def synthesize_summary_node(state: ReportState, settings: Settings) -> dict:
     outline = state.get("outline") or {}
     sections = order_sections(state.get("sections") or [])
     errors: list[str] = []
+    usage: dict = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     _say("synthesizing executive summary")
 
     digest = "\n\n".join(
@@ -421,7 +573,7 @@ def synthesize_summary_node(state: ReportState, settings: Settings) -> dict:
 
     summary = ""
     try:
-        llm = get_llm(settings, max_tokens=900)
+        llm = get_llm_with_fallback(settings, max_tokens=900)
         resp = llm.invoke(
             [
                 SystemMessage(prompts.SUMMARY_SYSTEM),
@@ -430,6 +582,7 @@ def synthesize_summary_node(state: ReportState, settings: Settings) -> dict:
                 ),
             ]
         )
+        _add_usage(usage, _usage_of(resp))
         summary = content_text(resp).strip()
     except Exception as exc:  # noqa: BLE001
         _note(errors, f"summary generation failed: {type(exc).__name__}: {str(exc)[:160]}")
@@ -438,7 +591,7 @@ def synthesize_summary_node(state: ReportState, settings: Settings) -> dict:
         summary = (sections[0].get("body") or "")[:300]
         _note(errors, "executive summary fell back to deterministic excerpt")
 
-    return {"summary": summary, "errors": errors}
+    return {"summary": summary, "usage": usage, "errors": errors}
 
 
 # ---------------------------------------------------------------------------
@@ -448,6 +601,15 @@ def synthesize_summary_node(state: ReportState, settings: Settings) -> dict:
 
 def compile_report_node(state: ReportState, settings: Settings) -> dict:
     _say("compiling final report")
+
+    # Deterministic citation audit: flag orphan/missing [S#] markers before
+    # the report is rendered so they surface in the data-quality footer.
+    citations_issues = validate_citations(
+        state.get("sections") or [], state.get("sources") or []
+    )
+    if citations_issues:
+        _note(state["errors"], "; ".join(citations_issues))
+
     md = render_markdown(state, settings)
     paths = write_report_files(md, state, settings)
     for p in paths:
@@ -509,6 +671,7 @@ def persist_report_node(state: ReportState, settings: Settings) -> dict:
         "filename_md": Path(md_path).name if md_path else "",
         "filename_html": Path(html_path).name if html_path else "",
         "created_at": datetime.now().isoformat(timespec="seconds"),
+        "token_usage": json.dumps(state.get("usage") or {}, ensure_ascii=False),
     }
 
     try:

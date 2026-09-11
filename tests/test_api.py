@@ -20,7 +20,7 @@ from report_agent.persistence import ReportStore
 
 
 def _fake_worker_factory(fail: bool = False):
-    def fake_worker(app, task_id: str, topic: str, sections, out_dir):
+    def fake_worker(app, task_id: str, topic: str, sections, out_dir, interactive: bool = False):
         task = app.state.tasks[task_id]
         task["status"] = "running"
         task["started_at"] = "now"
@@ -291,7 +291,7 @@ def test_real_worker_builds_settings_overrides(tmp_path, monkeypatch):
     """The *real* worker must honor request overrides (sections/out_dir/db)."""
     seen = {}
 
-    def capture_worker(app, task_id, topic, sections, out_dir):
+    def capture_worker(app, task_id, topic, sections, out_dir, interactive=False):
         seen["sections"] = sections
         seen["out_dir"] = out_dir
         seen["db"] = app.state.settings.db_path
