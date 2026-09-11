@@ -119,20 +119,23 @@ report_agent/
 app.py                 # FastAPI server (create_app factory, background workers, /review endpoint)
 index.html             # single-page web UI (no external dependencies)
 schema.sql             # reports table (applied idempotently on first use)
-tests/                 # pytest suite (persistence + API, hermetic)
+tests/                 # 71 hermetic tests: persistence, API, citations, critic, fallback, usage, HITL
 ```
 
 ## Testing
 
 ```bash
-.venv/bin/python -m pytest tests/ -q     # 27 tests, no LLM / network needed
+.venv/bin/python -m pytest tests/ -q     # 71 tests, no LLM / network needed
 ```
 
 Covers `ReportStore` (roundtrip, paging, delete, concurrency, schema incl.
-`token_usage`) and the API (task lifecycle with a fake worker, validation,
-429 queue limit, library CRUD, download fallbacks, token-usage in responses).
+`token_usage`), the API (task lifecycle with a fake worker, validation, 429
+queue limit, library CRUD, download fallbacks, token-usage in responses), plus
+the v0.3.0 pipeline-quality features: citation validation, critic retry logic,
+LLM multi-provider fallback, the `usage` reducer, and HITL (graph structure,
+`human_review_node` decisions, `_merge_sections` resume semantics).
 
-All 27 tests are hermetic — no LLM or network calls are made.
+All 71 tests are hermetic — no LLM or network calls are made.
 
 ## Environment
 

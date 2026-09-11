@@ -31,6 +31,7 @@ button.danger{background:transparent;color:var(--err);border:1px solid var(--err
 .badge.running{color:var(--warn);border-color:var(--warn)}
 .badge.completed{color:var(--ok);border-color:var(--ok)}
 .badge.failed{color:var(--err);border-color:var(--err)}
+.badge.awaiting_review{color:var(--acc);border-color:var(--acc)}
 .steps{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}
 .step{font-size:12px;padding:3px 9px;border-radius:6px;background:var(--panel2);color:var(--mut);border:1px solid var(--line)}
 .step.on{color:var(--txt);border-color:var(--acc)}
@@ -50,6 +51,16 @@ td .acts button{padding:3px 9px;font-size:12px}
 #viewBox pre{white-space:pre-wrap;font:13px/1.55 ui-monospace,Consolas,monospace;background:#0b0f18;
 border:1px solid var(--line);border-radius:8px;padding:14px;max-height:60vh;overflow:auto}
 .mut{color:var(--mut);font-size:12px}
+label.check{display:flex;gap:8px;align-items:center;margin-top:12px;font-size:13px;color:var(--txt);cursor:pointer}
+label.check input{width:auto}
+#reviewBox{margin:0;padding:0;max-width:900px;max-height:90vh}
+#reviewBox .inner{padding:24px;background:var(--panel)}
+#reviewBox h3{margin:0 0 4px}
+#reviewBox .meta{color:var(--mut);font-size:13px;margin-bottom:14px}
+#reviewSecs .rsec{margin-bottom:12px}
+#reviewSecs label{display:block;font-size:13px;color:var(--mut);margin-bottom:4px}
+#reviewSecs textarea{width:100%;min-height:120px;padding:9px 10px;border:1px solid var(--line);
+border-radius:8px;background:var(--panel2);color:var(--txt);font:13px/1.5 ui-monospace,Consolas,monospace;resize:vertical}
 </style>
 </head>
 <body>
@@ -72,6 +83,7 @@ border:1px solid var(--line);border-radius:8px;padding:14px;max-height:60vh;over
       <option>3</option><option>4</option><option selected>5</option>
       <option>6</option><option>7</option><option>8</option>
     </select>
+    <label class="check" for="interactive"><input type="checkbox" id="interactive"> Pause for human review after drafting</label>
     <div class="row">
       <button id="go">Generate</button>
       <span class="badge" id="st">idle</span>
@@ -98,10 +110,24 @@ border:1px solid var(--line);border-radius:8px;padding:14px;max-height:60vh;over
   <div class="row"><button class="ghost" onclick="this.closest('dialog').close()">close</button></div>
 </div></dialog>
 
+<dialog id="reviewBox"><div class="inner">
+  <h3>Review Sections</h3>
+  <div class="meta" id="reviewMsg"></div>
+  <div id="reviewSecs"></div>
+  <label for="reviewFeedback">Reviewer notes (optional)</label>
+  <input type="text" id="reviewFeedback" placeholder="Optional feedback for the pipeline" style="margin-top:4px">
+  <div class="row">
+    <button id="approveBtn">Approve &amp; Finish</button>
+    <button class="danger" id="rejectBtn">Reject</button>
+    <button class="ghost" onclick="this.closest('dialog').close()">Cancel</button>
+  </div>
+</div></dialog>
+
 <script>
 const $=id=>document.getElementById(id);
-const PHASES=["research","outline","sections","summary","compile","persist"];
-let taskId=null,timer=null;
+const PHASES_BASE=["research","outline","sections","summary","compile","persist"];
+const PHASES_INTER=["research","outline","sections","review","summary","compile","persist"];
+let taskId=null,timer=null,runInteractive=false,reviewSections=[];
 
 async function j(url,opts){const r=await fetch(url,opts);
   if(!r.ok){let d="";try{d=(await r.json()).detail||""}catch(e){}
@@ -115,8 +141,9 @@ async function health(){
   }catch(e){$("dot").className="dot bad";$("ver").textContent="offline"}}
 
 function paintSteps(phase){
-  const i=PHASES.indexOf(phase);
-  $("steps").innerHTML=PHASES.map((p,k)=>
+  const P=runInteractive?PHASES_INTER:PHASES_BASE;
+  const i=P.indexOf(phase);
+  $("steps").innerHTML=P.map((p,k)=>
     `<span class="step ${k<i?"done":k===i?"on":""}">${p}</span>`).join("")}
 
 async function poll(){
@@ -128,6 +155,10 @@ async function poll(){
     if(t.sections_total)$("prog").textContent=t.sections_done+"/"+t.sections_total+" sections";
     $("log").textContent=(t.log||[]).slice(-30).join("\n");
     $("err").textContent=t.error||"";
+    if(t.status==="awaiting_review"){
+      if(!$("reviewBox").open)openReview(t);
+      return;
+    }
     if(t.status==="completed"||t.status==="failed"){
       clearInterval(timer);timer=null;
       if(t.status==="completed"){loadLibrary();$("prog").textContent="done"}}
@@ -136,8 +167,9 @@ async function poll(){
 async function start(){
   const topic=$("topic").value.trim();
   if(topic.length<3){$("err").textContent="topic must be at least 3 chars";return}
-  $("err").textContent="";taskId=null;$("log").textContent="";paintSteps(null);
+  $("err").textContent="";taskId=null;$("log").textContent="";runInteractive=$("interactive").checked;paintSteps(null);
   const body={topic};if($("secs").value)body.sections=+$("secs").value;
+  if(runInteractive)body.interactive=true;
   try{
     const r=await j("/api/reports",{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify(body)});
@@ -174,10 +206,56 @@ async function del(id){
   try{await fetch("/api/reports/"+id,{method:"DELETE"});loadLibrary()}
   catch(e){alert("delete failed: "+e.message)}}
 
+function openReview(t){
+  const payload=t.review_payload||{};
+  const secs=payload.sections||[];
+  reviewSections=secs;
+  $("reviewMsg").textContent=payload.message||"Review the drafted sections, then approve or edit.";
+  $("reviewSecs").innerHTML=secs.map(s=>`
+    <div class="rsec">
+      <label>Section ${(s.index!=null?s.index+1:"?")} — ${esc(s.heading||"")}</label>
+      <textarea data-idx="${s.index}" rows="6">${esc(s.body||"")}</textarea>
+    </div>`).join("")||'<div class="mut">No sections to review.</div>';
+  $("reviewFeedback").value="";
+  $("reviewBox").showModal();
+}
+
+async function submitReview(decision){
+  try{
+    const r=await j("/api/tasks/"+taskId+"/review",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(decision)});
+    $("reviewBox").close();
+    if(r.status==="rejected"||r.status==="failed"){
+      $("st").textContent=r.status;$("st").className="badge failed";
+      $("log").textContent=(r.log||[]).slice(-30).join("\n");
+    }else{
+      $("st").textContent="completed";$("st").className="badge completed";
+      $("prog").textContent="done";loadLibrary();
+    }
+    clearInterval(timer);timer=null;
+  }catch(e){$("err").textContent="review failed: "+e.message}
+}
+
+function approveReview(){
+  const edits=[];
+  $("reviewSecs").querySelectorAll("textarea").forEach(ta=>{
+    const idx=+ta.dataset.idx,val=ta.value;
+    const orig=(reviewSections.find(s=>s.index===idx)||{}).body||"";
+    if(val!==orig)edits.push({index:idx,body:val});
+  });
+  submitReview({action:"approve",feedback:$("reviewFeedback").value.trim(),sections:edits});
+}
+
+function rejectReview(){
+  if(!confirm("Reject and cancel this report?"))return;
+  submitReview({action:"reject",feedback:$("reviewFeedback").value.trim()});
+}
+
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c]))}
 
 $("go").onclick=start;
 $("topic").addEventListener("keydown",e=>{if(e.key==="Enter")start()});
+$("approveBtn").onclick=approveReview;
+$("rejectBtn").onclick=rejectReview;
 health();loadLibrary();setInterval(health,15000);
 </script>
 </body>

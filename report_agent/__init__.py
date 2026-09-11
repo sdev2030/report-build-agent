@@ -7,7 +7,7 @@ API). Finished reports are persisted to SQLite and can be served through a
 FastAPI server (see ``app.py`` at the project root).
 """
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 from .config import Settings
 from .graph import build_report_graph

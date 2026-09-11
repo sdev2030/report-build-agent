@@ -1,9 +1,9 @@
 # Report Generation Agent — Design Plan
 
-> **Status (v0.2.0):** core pipeline built and hardened. Completed extensions:
-> parallel section writing (`Send` fan-out), SQLite persistence (`persist_report` node +
-> `ReportStore`), FastAPI server + web UI (`app.py` / `index.html`), Docker packaging,
-> and a pytest suite (27 tests, `tests/`). See §4 (extension table) and §8 (backlog).
+> **Status (v0.3.0):** All pipeline-quality features implemented: per-section critic/retry,
+> deterministic citation audit, human-in-the-loop review (CLI `--interactive` +
+> API `POST /api/tasks/{id}/review`), multi-provider LLM fallback, and
+> token/cost accounting. 71-test suite. See §8 (backlog) for remaining ideas.
 
 ## 1. Goal
 
@@ -47,7 +47,7 @@ Two layers:
 │                                     ├► write_section #k ─┤  fan-out  │
 │                                     └► …                ─┤  (x N,    │
 │                                        all N tasks done ►┤  parallel) │
-│  ─► synthesize_summary ─► compile_report ─► persist_report ─► END    │
+│  ─► [human_review?] ─► synthesize_summary ─► compile_report ─► persist_report ─► END  │
 └────────────────────────────────────────────────────────────────────────┘
         │
         ▼  (inside the research node)
@@ -76,16 +76,26 @@ semaphore; outline order restored at render time via
 `report.order_sections`), and a best-effort **`persist_report`** node stores
 the finished report in SQLite before `END`.
 
+As of **v0.3.0** an optional **`human_review`** node (LangGraph `interrupt()`)
+sits between the fan-out join and `synthesize_summary` when the graph is
+built with `interactive=True` (CLI `--interactive`, API `interactive: true`,
+or `REPORT_INTERACTIVE_REVIEW=true`). It pauses the run with the full
+drafted-section list; the caller resumes via `Command(resume=...)` with
+`approve`, `edit` (index-keyed section bodies), or `reject`. The graph is
+always compiled with a `MemorySaver` checkpointer, so interrupt/resume works
+in both the CLI and the API server.
+
 ### 3.1 Pipeline nodes
 
 | Node | Kind | Input (state) | Output (state) | Notes |
 |---|---|---|---|---|
-| `research` | ReAct sub-agent (LLM + tools) | `topic` | `research_brief`, `sources`, `errors` | Up to `max_research_steps` graph steps. Streaming tool-call/observation log to console. Graceful degradation: if the agent is cut off at the step limit, its collected tool results are distilled into a brief by one extra (tool-less) LLM call; if web is unavailable, the brief falls back to the model's internal knowledge. Gaps are recorded in `errors`. |
+| `research` | ReAct sub-agent (LLM + tools) | `topic` | `research_brief`, `sources`, `errors` | Up to `max_research_steps` graph steps. Streaming tool-call/observation log to console. Graceful degradation: if the agent is cut off at the step limit, its collected tool results are distilled into a brief by one extra (tool-less) LLM call; if web is unavailable, the brief falls back to the model's internal knowledge. Gaps are recorded in `errors`; per-call token usage is accumulated in `usage` (v0.3.0). |
 | `plan_outline` | LLM (strict JSON) + validator | `topic`, `research_brief` | `outline`, `sections=[]` (channel init) | Robust JSON extraction (fences, brace-balancing, trailing-comma repair); section count clamped to `min/max_sections`. On total parse failure, a deterministic fallback outline (6 canonical sections) is used. |
-| `write_section` | LLM, **N parallel instances** (`Send` fan-out) | Send payload per task: `spec`, `other_headings`, truncated brief, word limits | appends `{heading, body, index}` to `sections` (append-only reducer) | One LLM call per section; all N tasks run **concurrently** (capped by `SECTION_MAX_PARALLEL`). Writer sees: section spec, all other headings (continuity), truncated research brief (token budget). 350–600 words, inline `[S#]` citations. Completion order is nondeterministic — each section carries its outline `index`, `report.order_sections` restores outline order at render time. |
+| `write_section` | LLM, **N parallel instances** (`Send` fan-out) | Send payload per task: `spec`, `other_headings`, truncated brief, word limits | appends `{heading, body, index}` to `sections` (append-only reducer) | One LLM call per section; all N tasks run **concurrently** (capped by `SECTION_MAX_PARALLEL`). Writer sees: section spec, all other headings (continuity), truncated research brief (token budget). 350–600 words, inline `[S#]` citations. Completion order is nondeterministic — each section carries its outline `index`, `report.order_sections` restores outline order at render time. Optional **critic** pass (v0.3.0, off by default) scores each draft and rewrites it once when below `critic_min_score`. |
+| `human_review` *(optional, v0.3.0)* | `interrupt()` pause | `sections`, `outline` | `sections` (edited), `review_feedback` | Present only when `interactive=True`. First execution pauses the graph with the ordered section drafts; on resume the decision (`approve` / `edit` / `reject`) is applied — edits replace section bodies in place via the `_merge_sections` reducer. |
 | `synthesize_summary` | LLM | `sections` (truncated digest) | `summary` | 150–250 word executive summary. Deterministic fallback if the LLM fails. |
-| `compile_report` | Deterministic | everything | `report_markdown`, `output_paths` | Renders the final document: title, metadata block, executive summary, TOC with anchor links, numbered sections, references list, data-quality notes, footer. Writes `.md` (+ optional `.html` via the `markdown` lib). |
-| `persist_report` | Deterministic + SQLite | everything | `report_id` | Inserts the finished report (md/html bodies, outline/sections/sources/errors as JSON, counts) into `reports.db` via `persistence.ReportStore`. Best-effort: failures are recorded in `errors`, never fatal. Disabled when `REPORT_DB_PATH` is empty. |
+| `compile_report` | Deterministic | everything | `report_markdown`, `output_paths` | Runs the deterministic **citation audit** (`validate_citations`, v0.3.0 — orphan/missing `[S#]` markers go to `errors`), then renders the final document: title, metadata block, executive summary, TOC with anchor links, numbered sections, references list, data-quality notes, token-usage footer. Writes `.md` (+ optional `.html` via the `markdown` lib). |
+| `persist_report` | Deterministic + SQLite | everything | `report_id` | Inserts the finished report (md/html bodies, outline/sections/sources/errors as JSON, counts) into `reports.db` via `persistence.ReportStore`. Best-effort: failures are recorded in `errors`, never fatal. Disabled when `REPORT_DB_PATH` is empty. Stores cumulative `token_usage` (v0.3.0). |
 
 ### 3.2 ReAct research tools
 
@@ -106,17 +116,21 @@ class ReportState(TypedDict, total=False):
     research_brief: str                      # ReAct agent's final brief
     sources: list[Source]                    # [{id, title, url, snippet}]
     outline: dict                            # {report_title, sections: [{heading, objective, key_points}]}
-    sections: Annotated[list, operator.add]  # append-only drafts [{heading, body, index}] — filled by parallel Send fan-out
+    sections: Annotated[list, _merge_sections]  # parallel fan-out appends; HITL resume replaces by `index`
     summary: str
     report_markdown: str
     output_paths: Annotated[list, operator.add]
     report_id: int                           # DB row id once persisted (absent when disabled)
     errors: Annotated[list, operator.add]    # data-quality notes, surfaced in the report footer
+    usage: Annotated[dict, _merge_usage]     # cumulative prompt/completion/total tokens (v0.3.0)
+    review_feedback: str                     # human notes supplied on HITL resume (v0.3.0)
 ```
 
-Append-only reducers (`operator.add`) make `sections`/`errors`/`output_paths`
-safe under retries and parallelism — `sections` is in fact written by the
-**parallel `Send` fan-out** (v0.2.0), which this reducer design anticipated.
+The index-aware `_merge_sections` reducer makes `sections` safe under both
+parallelism (fan-out tasks append distinct `index` values) and HITL resume
+(a full ordered list is merged back, replacing bodies by `index`).
+`_merge_usage` sums token counters across parallel writes. `errors`/
+`output_paths` use append-only `operator.add` reducers, safe under retries.
 
 ## 4. Module layout
 
@@ -125,25 +139,25 @@ report_agent/
 ├── __init__.py          # public exports: build_report_graph, Settings
 ├── __main__.py          # python -m report_agent …
 ├── config.py            # Settings dataclass; .env / env-var driven
-├── llm.py               # ChatOpenAI factory pointed at the local SGLang server
-├── state.py             # ReportState + Source/Outline types
-├── prompts.py           # every prompt template (research, outline, section, summary)
+├── llm.py               # ChatOpenAI factory + get_llm_with_fallback (multi-provider failover)
+├── state.py             # ReportState (index-aware sections reducer, usage reducer, review_feedback)
+├── prompts.py           # every prompt template (research, outline, section, critic, summary)
 ├── json_utils.py        # robust JSON extraction (fences / brace balance / repair)
-├── citations.py         # SourceRegistry — dedup + stable [S#] ids
+├── citations.py         # SourceRegistry + validate_citations (deterministic [S#] audit)
 ├── tools/
 │   ├── __init__.py
 │   └── research.py      # web_search, web_fetch ReAct tools + html→text
-├── nodes.py             # the six pipeline node functions
-├── graph.py             # build_report_graph(): nodes + Send fan-out + persist edge
+├── nodes.py             # pipeline nodes incl. human_review, critic retry, usage tracking
+├── graph.py             # build_report_graph(settings, interactive=False): Send fan-out + optional human_review
 ├── persistence.py       # ReportStore — SQLite WAL, thread-safe (schema from schema.sql)
 ├── report.py            # markdown/html rendering + file persistence
-└── cli.py               # argparse CLI with live progress output
+└── cli.py               # argparse CLI (incl. --interactive review, token-usage printout)
 
 # project root — added in v0.2.0
 app.py                   # FastAPI server: task API, background worker threads, static UI
 index.html               # web UI (vanilla JS + hand-written CSS; no CDN deps, works offline)
 schema.sql               # `reports` table DDL (single source of truth; embedded fallback in persistence.py)
-tests/                   # pytest: test_persistence.py (11), test_api.py (16)
+tests/                   # pytest suite (71 tests): persistence, API, citations, critic, fallback, usage, HITL
 Dockerfile, docker-compose.yml   # containerized API server (network_mode: host)
 ```
 
@@ -152,12 +166,14 @@ Dockerfile, docker-compose.yml   # containerized API server (network_mode: host)
 | Enhancement | Where | Status |
 |---|---|---|
 | Swap/add research tools (news API, local corpora, RAG) | `tools/research.py` + register in `nodes.research_node` | ⏳ backlog |
-| Add a stage (e.g. per-section critic/retry) | new node in `nodes.py` + edge in `graph.py` | ⏳ backlog |
 | Parallel section writing | `graph.route_after_outline` → one `Send` per section + `SECTION_MAX_PARALLEL` semaphore | ✅ **done in v0.2.0** (order restored via `report.order_sections`) |
-| Human-in-the-loop review | `interrupt_before=[...]` on the compiled graph | ⏳ ready to wire (graph already compiled with `MemorySaver` checkpointer) |
+| Per-section critic/retry | inside `nodes.write_section_node` + `prompts.CRITIC_SYSTEM` + `config.critic_*` | ✅ **done in v0.3.0** (score + one retry, off by default via `REPORT_ENABLE_CRITIC`) |
+| Citation validator | `citations.validate_citations` called from `compile_report_node` | ✅ **done in v0.3.0** (deterministic `[S#]` audit → data-quality footer) |
+| Human-in-the-loop review | `human_review` node + `interrupt()` (`interactive=True`), CLI `--interactive`, API `POST /api/tasks/{id}/review`, UI review panel | ✅ **done in v0.3.0** |
 | API exposure / Web UI | `app.py` + `index.html`; graph is dependency-injectable via `build_report_graph(settings)` | ✅ **done in v0.2.0** (POST `/api/reports`, task polling, report library, downloads, delete; Docker) |
 | Persistence of reports | `schema.sql` + `persistence.ReportStore` + `persist_report` graph node | ✅ **done in v0.2.0** (WAL mode, path-keyed init lock, 30 s busy timeout) |
-| Different provider | `llm.py` + `config.py` only | ⏳ backlog |
+| Multi-provider fallback | `llm.get_llm_with_fallback` + `config.fallback_*` | ✅ **done in v0.3.0** (per-call failover on connection errors) |
+| Token/cost accounting | `usage` state reducer + `token_usage` DB column + footer/UI display | ✅ **done in v0.3.0** |
 
 ## 5. Robustness strategy
 
@@ -227,6 +243,9 @@ enough to land without a redesign of the pipeline.
 
 ### 8.2 Pipeline quality
 
+> ✅ **All five items below shipped in v0.3.0** — see §9 for the implementation
+> details (as-built notes there where the design evolved during implementation).
+
 - **Per-section critic/retry** — a cheap LLM critic scores each drafted body
   against its spec (coverage, citations, word budget); one retry with the
   critique attached. New node between the fan-out and `synthesize_summary`.
@@ -241,7 +260,18 @@ enough to land without a redesign of the pipeline.
 - **Token/cost accounting** — sum per-node usage from LLM responses into a
   DB column; surface total tokens + wall time in the UI report card.
 
-## 9. Pipeline Quality — Implementation Plan (v0.3.0)
+## 9. Pipeline Quality — Implementation Plan (v0.3.0) ✅ Shipped
+
+> **Status: all five items implemented; 71-test suite green.**
+> As-built notes where the design evolved during implementation:
+> - §9.5 HITL: instead of `interrupt_before=["synthesize_summary"]`, we added
+>   a dedicated `human_review` node that calls `interrupt()` itself, wired in
+>   only when `interactive=True` (cleaner graph topology, no conditional
+>   compile-time edges). The API exposes a single `POST /api/tasks/{id}/review`
+>   endpoint (approve / reject / edit in one body) rather than separate
+>   `/approve` + `/reject` routes.
+> - §9.4: the token footer in `render_markdown` shows token counts (wall time
+>   display is a §8.3 follow-up).
 
 Implementation order: **2 → 1 → 4 → 5 → 3** (simplest first, biggest last).
 
@@ -368,7 +398,8 @@ On approval, the pipeline resumes to summary + compile + persist.
 | `tests/test_usage.py` | `_merge_usage` reducer; `render_markdown` includes token footer. |
 | `tests/test_hitl.py` | Interrupt fires at correct node; resume completes; reject cancels. |
 
-All existing 27 tests must still pass after each item is landed.
+All existing tests must still pass after each item is landed (v0.3.0: 71 tests
+hermetic + green).
 
 ### 8.3 Ops & testing
 

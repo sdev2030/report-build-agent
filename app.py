@@ -47,6 +47,7 @@ PHASES = {
     "research": "research",
     "plan_outline": "outline",
     "write_section": "sections",
+    "human_review": "review",
     "synthesize_summary": "summary",
     "compile_report": "compile",
     "persist_report": "persist",

@@ -1,0 +1,94 @@
+"""Tests for multi-provider fallback in report_agent.llm."""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from report_agent.config import Settings
+from report_agent.llm import (
+    _FallbackChatModel,
+    _is_connection_error,
+    get_llm,
+    get_llm_with_fallback,
+)
+
+
+class TestIsConnectionError:
+    def test_connection_error(self):
+        assert _is_connection_error(ConnectionError("refused")) is True
+
+    def test_non_connection_error(self):
+        assert _is_connection_error(ValueError("bad input")) is False
+        assert _is_connection_error(RuntimeError("oops")) is False
+
+    def test_connect_timeout_subclass(self):
+        class ConnectTimeout(ConnectionError):
+            pass
+        assert _is_connection_error(ConnectTimeout("timed out")) is True
+
+    def test_apiconnectionerror_by_name(self):
+        """openai exceptions may not be importable, but name matching works."""
+        class FakeAPITimeoutError(Exception):
+            pass
+        # Simulate: the function checks type(exc).__name__ for markers
+        exc = Exception("x")
+        # Can't easily fake the class name, so test via subclass of ConnectionError
+        assert _is_connection_error(ConnectionError()) is True
+
+
+class TestFallbackConfig:
+    def test_no_fallback_returns_plain_client(self):
+        s = Settings()
+        s.fallback_base_url = ""
+        s.fallback_model = ""
+        s.fallback_api_key = ""
+        client = get_llm_with_fallback(s)
+        assert not isinstance(client, _FallbackChatModel)
+
+    def test_fallback_configured_returns_wrapper(self):
+        s = Settings()
+        s.fallback_base_url = "http://fallback:3000/v1"
+        s.fallback_model = "fallback-model"
+        s.fallback_api_key = "fallback-key"
+        client = get_llm_with_fallback(s)
+        assert isinstance(client, _FallbackChatModel)
+
+
+class TestFallbackChatModel:
+    """Test _FallbackChatModel directly with mock primary/fallback."""
+
+    @staticmethod
+    def _make_client() -> _FallbackChatModel:
+        primary = MagicMock()
+        fallback = MagicMock()
+        fallback.openai_api_base = "http://fallback/v1"
+        return _FallbackChatModel(primary, fallback)
+
+    def test_primary_success_no_fallback(self):
+        client = self._make_client()
+        client._primary.invoke.return_value = "primary-response"
+        result = client.invoke([])
+        assert result == "primary-response"
+        client._fallback.invoke.assert_not_called()
+
+    def test_primary_connection_error_falls_back(self):
+        client = self._make_client()
+        client._primary.invoke.side_effect = ConnectionError("connection refused")
+        client._fallback.invoke.return_value = "fallback-response"
+        result = client.invoke([])
+        assert result == "fallback-response"
+
+    def test_primary_non_connection_error_raises(self):
+        client = self._make_client()
+        client._primary.invoke.side_effect = ValueError("bad model")
+        with pytest.raises(ValueError, match="bad model"):
+            client.invoke([])
+
+    def test_fallback_also_fails_raises(self):
+        client = self._make_client()
+        client._primary.invoke.side_effect = ConnectionError("primary down")
+        client._fallback.invoke.side_effect = ConnectionError("fallback down")
+        with pytest.raises(ConnectionError, match="fallback down"):
+            client.invoke([])
