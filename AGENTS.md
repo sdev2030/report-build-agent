@@ -1,0 +1,51 @@
+# Active Parallel Multi-Agent Roster
+
+## Agent 1: Scrum Master & Orchestrator
+* **Role:** Product manager and workflow dispatcher.
+* **Task:** Breaks down user requests into parallel engineering tasks. Collects parallel agent outputs and combines them into the project.
+
+## Agent 2: Database Engineer
+* **Role:** Data persistence expert.
+* **Task:** Works in parallel. Natively designs and modifies database schemas or migrations (`schema.sql`).
+
+## Agent 3: Backend Engineer
+* **Role:** Business logic specialist.
+* **Task:** Works in parallel. Writes and refactors API routes and backend services in `app.py`.
+
+## Agent 4: UI/UX Frontend Engineer
+* **Role:** Interface designer.
+* **Task:** Works in parallel. Crafts modern HTML5/Tailwind layouts and JavaScript interactions in `index.html`.
+
+## Agent 5: QA & DevOps Auditor
+* **Role:** Quality gatekeeper.
+* **Task:** Executes terminal tests (`black`, `flake8`, `docker compose`) only *after* all parallel agents have submitted their file updates.
+
+# Learned Context (report-agent build, 2026-09-08)
+
+## Environment facts (verified against the live endpoint)
+- Local SGLang: `http://localhost:30000/v1`, model `RadixArk/Qwen3.8-27B-NVFP4`, key `sglang`, tool-call parser `qwen3_coder`.
+- **Thinking leak:** this deployment puts Qwen3 chain-of-thought into `content` (raw `reasoning_content` stays empty), which corrupts structured output. Suppressed via `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` in `report_agent/llm.py`, controlled by `LLM_ENABLE_THINKING` (default off). If the model is re-served, probe first with raw curl (see skill `sglang-qwen3-integration`).
+- Qwen3 issues 2–3 parallel tool calls per ReAct turn; `recursion_limit` counts super-steps (2/turn), so `32` ≈ 16 turns ≈ 30–40 tool calls. Research agent converges in ~15 turns when the prompt says "hard stop at 14 tool calls".
+- Timing (thinking off): short chat ~5–15 s; research ~2–5 min; full 3-section e2e ~10–25 min.
+
+## Gotchas discovered during build (do not relearn)
+- Use `langchain.agents.create_agent` (NOT the deprecated `create_react_agent`).
+- langchain-core 1.6+: `@tool` takes the tool name **positionally** — `@tool("web_search", description=...)`. `@tool(name=...)` raises `TypeError: tool() got an unexpected keyword argument 'name'` (bit us in the API e2e on 2026-09-09).
+- `graph.get_state(config)` raises on a graph compiled without a checkpointer → compile with `checkpointer=MemorySaver()` (from `langgraph.checkpoint.memory`) so the CLI can read final state (`output_paths`).
+- CLI: `sys.stdout.reconfigure(line_buffering=True)` in `main()`, else piped/teed progress lines arrive out of order.
+- Research tools (`web_search`/`web_fetch`) never raise; they return structured failure text — paywalls and bot-detection happen regularly.
+- `normalize_outline` returns `{"report_title", "sections": [{heading, objective, key_points}]}` and pads/truncates to `min/max_sections`; `fallback_outline` caps at 6 sections.
+- Research cut-off rescue: if the agent stops without a final brief, `research_node` distills the collected tool notes into a brief via one tool-less LLM call (`prompts.DISTILL_SYSTEM`), falling back to raw concatenation. This fired for real in the API e2e (2026-09-09, quantum-computing topic): server log shows `!! research agent error: Recursion limit of 32 reached` but the brief was complete (4.5k chars) and the report finished fine. For research-heavy topics, raising `RESEARCH_MAX_STEPS` to ~48 avoids the rescue.
+- DB `md_path`/`html_path` are stored **relative to the server's cwd** (out_dir default `reports/`). `app.py` resolves them against `Path.cwd()`; run the server from the project root (Docker sets cwd=/app + absolute out_dir, so it's fine there).
+- The local 27B model has a small per-response output token limit: large single-file writes (>~15KB) get truncated and the tool call silently fails. Keep `index.html` compact (8.7KB, hand-rolled CSS, no Tailwind CDN); if it must grow, split into `index.html` + `static/*.js` and mount `StaticFiles` in `app.py`.
+- HTML rendering bug (fixed 2026-09-09): old `_inject_heading_ids` emitted `<h2> id="…">…</2>></h2>` (space after the opening tag + `open_tag[2:]` typo), which made `id=` render visibly inside titles and left every heading without an anchor, so all TOC links were dead; references were also emitted as bare URLs (not clickable). Fixed: headings get real `id` attributes (GitHub-style, with `-1`/`-2` dedupe suffixes), references render as `[Title](url)` via `_md_link` (escapes `[`/`]` in titles, wraps `<url>` when URL has `()`/whitespace), and the HTML `<title>` is set to the report title. When verifying rendered output: assert every TOC `#anchor` resolves to an `id`, and that `</2>` / `> id=` do not occur.
+
+## Running & testing
+- E2E (CLI): `.venv/bin/python -m report_agent "topic" [--sections 3 --out DIR]` (run in foreground with timeout ~2400 + `tee` log; background jobs die with the tool process group).
+- E2E (API): start `uvicorn app:app --port 8010` in the background *inside one* foreground bash call, `POST /api/reports` (3 sections), poll `GET /api/tasks/{id}` every 10s, verify DB row + files + content signatures, then kill the server. Budget ~7 min for 3 sections (2026-09-09 run: 6.3 min, report id=1 in `reports.db`).
+- Test suite: `.venv/bin/python -m pytest tests/ -q` — 27 tests, hermetic (fake worker patched into `app._worker`, tmp DB/out_dir).
+- Docker: `docker compose build && docker compose up -d` — LLM reached via `host.docker.internal:30000` (`extra_hosts: host-gateway`); reports+db persisted in `./reports`.
+- Cheap sanity: import package, test `extract_json`, `fallback_outline` (n=3..8), `normalize_outline` contract, `html_to_text`, `Settings` + `get_llm` thinking flag, `build_report_graph(s)`, and `make_research_tools(registry, settings)` (positional-name `@tool`) — all must pass before any e2e run. Also cheap-check the renderer: `_md_link` escaping, `_inject_heading_ids` (valid `id` attrs, dedupe suffixes, no `</2>`), and that `markdown_to_html` output's TOC `#anchor`s all resolve to ids.
+- `flake8`/`black` are NOT installed in `.venv`; `python -m py_compile` is the available static gate.
+- Output lands in `reports/` (or `--out`): `<timestamp>-<slug>.md` (+ `.html` unless `--no-html`). Every run also inserts a row into `reports.db` (SQLite, WAL); the FastAPI library (`app.py` + `index.html`) reads the same files/DB.
+- Web UI: single-file `index.html` (hand-rolled CSS, no CDN — works offline), served at `GET /`. Concurrency: `REPORT_MAX_CONCURRENT_RUNS` (default 2) semaphore + `REPORT_MAX_QUEUED_RUNS` (default 8) queue → `429` beyond that.

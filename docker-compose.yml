@@ -1,0 +1,27 @@
+services:
+  report-agent:
+    build: .
+    image: report-agent:latest
+    container_name: report-agent
+    ports:
+      - "8000:8000"
+    environment:
+      # The local SGLang server runs on the HOST's localhost:30000;
+      # reach it from the container via host.docker.internal.
+      LLM_BASE_URL: http://host.docker.internal:30000/v1
+      LLM_MODEL: RadixArk/Qwen3.8-27B-NVFP4
+      LLM_API_KEY: sglang
+      REPORT_OUT_DIR: /app/reports
+      REPORT_DB_PATH: /app/reports/reports.db
+      API_HOST: 0.0.0.0
+      API_PORT: "8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./reports:/app/reports
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/api/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3

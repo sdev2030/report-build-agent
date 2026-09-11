@@ -1,0 +1,120 @@
+"""Graph wiring: build the report-generation LangGraph pipeline.
+
+    START -> research -> plan_outline --fan-out--> write_section (x N, parallel
+            Send tasks) -> synthesize_summary -> compile_report ->
+            persist_report -> END
+
+`research` internally runs a ReAct sub-agent (LLM + web tools). Section
+writing is parallel: `route_after_outline` returns one `Send` task per
+outline section; all tasks run concurrently (capped by an optional
+`threading.Semaphore`), each task merges its section into the shared
+`sections` channel via the `operator.add` reducer, and the downstream edge
+to `synthesize_summary` fires exactly once after every task completes.
+Outline order is restored at render time via `report.order_sections`
+(each section carries its outline `index`).
+
+An optional `persist_report` node stores the finished report in SQLite
+(best effort; failures are recorded in `state["errors"]`, never fatal).
+"""
+
+from __future__ import annotations
+
+import threading
+from functools import partial
+
+from langgraph.checkpoint.memory import MemorySaver
+
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Send
+
+from .config import Settings
+from .nodes import (
+    compile_report_node,
+    persist_report_node,
+    plan_outline_node,
+    research_node,
+    synthesize_summary_node,
+    write_section_node,
+)
+from .state import ReportState
+
+
+def section_semaphore(settings: Settings) -> threading.Semaphore | None:
+    """Concurrency cap for parallel section writes; None = unbounded."""
+    cap = settings.section_max_parallel
+    if isinstance(cap, int) and cap > 0:
+        return threading.Semaphore(cap)
+    return None
+
+
+def route_after_outline(state: ReportState, settings: Settings):
+    """Fan out one `Send` task per outline section (parallel section writing).
+
+    Each task's payload carries everything `write_section_node` needs, so the
+    tasks are independent and can run in any order / concurrently. If the
+    outline has no sections (should not happen — the planner always pads to
+    the minimum) we skip straight to the summary.
+    """
+    outline = state.get("outline") or {}
+    sections = outline.get("sections") or []
+    if not sections:
+        return "synthesize_summary"
+
+    topic = state.get("topic", "")
+    title = outline.get("report_title") or topic
+    brief = (state.get("research_brief") or "")[: settings.brief_char_budget]
+    word_min, word_max = settings.section_words
+    headings = [str(s.get("heading") or "") for s in sections]
+
+    sends = []
+    for i, spec in enumerate(sections):
+        sends.append(
+            Send(
+                "write_section",
+                {
+                    "topic": topic,
+                    "report_title": title,
+                    "idx": i,
+                    "total": len(sections),
+                    "spec": dict(spec),
+                    "other_headings": [h for j, h in enumerate(headings) if j != i],
+                    "brief": brief,
+                    "word_min": word_min,
+                    "word_max": word_max,
+                },
+            )
+        )
+    return sends
+
+
+def build_report_graph(settings: Settings):
+    """Compile the report-generation graph for the given settings."""
+    graph = StateGraph(ReportState)
+    graph.add_node("research", partial(research_node, settings=settings))
+    graph.add_node("plan_outline", partial(plan_outline_node, settings=settings))
+    graph.add_node(
+        "write_section",
+        partial(
+            write_section_node,
+            settings=settings,
+            semaphore=section_semaphore(settings),
+        ),
+    )
+    graph.add_node(
+        "synthesize_summary", partial(synthesize_summary_node, settings=settings)
+    )
+    graph.add_node("compile_report", partial(compile_report_node, settings=settings))
+    graph.add_node("persist_report", partial(persist_report_node, settings=settings))
+
+    graph.add_edge(START, "research")
+    graph.add_edge("research", "plan_outline")
+    graph.add_conditional_edges(
+        "plan_outline",
+        partial(route_after_outline, settings=settings),
+        ["write_section", "synthesize_summary"],
+    )
+    graph.add_edge("write_section", "synthesize_summary")
+    graph.add_edge("synthesize_summary", "compile_report")
+    graph.add_edge("compile_report", "persist_report")
+    graph.add_edge("persist_report", END)
+    return graph.compile(checkpointer=MemorySaver())

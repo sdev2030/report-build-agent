@@ -1,0 +1,121 @@
+"""Runtime configuration for the report generation agent.
+
+All values can be overridden via environment variables (or a local `.env`
+file, see `.env.example`). Keep new knobs here — no module should hardcode
+endpoint addresses or model ids.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+try:  # optional at import time; harmless if missing
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:  # pragma: no cover
+    pass
+
+DEFAULT_BASE_URL = "http://localhost:30000/v1"
+DEFAULT_MODEL = "RadixArk/Qwen3.8-27B-NVFP4"
+
+
+def _env(name: str, default: str) -> str:
+    return os.environ.get(name, default)
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+@dataclass
+class Settings:
+    """Tunables for model access, research, the pipeline, and output."""
+
+    # --- model / endpoint -------------------------------------------------
+    base_url: str = field(default_factory=lambda: _env("LLM_BASE_URL", DEFAULT_BASE_URL))
+    model: str = field(default_factory=lambda: _env("LLM_MODEL", DEFAULT_MODEL))
+    api_key: str = field(default_factory=lambda: _env("LLM_API_KEY", "sglang"))
+    temperature: float = field(default_factory=lambda: _env_float("LLM_TEMPERATURE", 0.2))
+    max_tokens: int = field(default_factory=lambda: _env_int("LLM_MAX_TOKENS", 4096))
+    outline_max_tokens: int = field(
+        default_factory=lambda: _env_int("LLM_OUTLINE_MAX_TOKENS", 2048)
+    )
+    section_max_tokens: int = field(
+        default_factory=lambda: _env_int("LLM_SECTION_MAX_TOKENS", 2600)
+    )
+    llm_timeout_s: int = field(default_factory=lambda: _env_int("LLM_TIMEOUT_S", 300))
+    llm_max_retries: int = field(default_factory=lambda: _env_int("LLM_MAX_RETRIES", 2))
+    # Qwen3-family models default to "thinking mode". On this SGLang deployment
+    # the thinking text leaks into `content` (reasoning_content stays empty),
+    # which corrupts structured output — so thinking is OFF by default.
+    enable_thinking: bool = field(default_factory=lambda: _env_bool("LLM_ENABLE_THINKING", False))
+
+    # --- research (ReAct stage) -------------------------------------------
+    max_research_steps: int = field(
+        default_factory=lambda: _env_int("RESEARCH_MAX_STEPS", 32)
+    )
+    web_search_results: int = field(
+        default_factory=lambda: _env_int("WEB_SEARCH_RESULTS", 5)
+    )
+    web_search_timeout_s: int = field(
+        default_factory=lambda: _env_int("WEB_SEARCH_TIMEOUT_S", 30)
+    )
+    web_fetch_max_chars: int = field(
+        default_factory=lambda: _env_int("WEB_FETCH_MAX_CHARS", 4000)
+    )
+    web_fetch_timeout_s: int = field(
+        default_factory=lambda: _env_int("WEB_FETCH_TIMEOUT_S", 30)
+    )
+
+    # --- pipeline ----------------------------------------------------------
+    target_sections: int = field(
+        default_factory=lambda: _env_int("REPORT_TARGET_SECTIONS", 5)
+    )
+    min_sections: int = field(default_factory=lambda: _env_int("REPORT_MIN_SECTIONS", 3))
+    max_sections: int = field(default_factory=lambda: _env_int("REPORT_MAX_SECTIONS", 8))
+    brief_char_budget: int = field(
+        default_factory=lambda: _env_int("BRIEF_CHAR_BUDGET", 4500)
+    )
+    section_words: tuple[int, int] = (350, 600)
+    # Concurrency cap for parallel section writing (Send fan-out). 0 = one
+    # in-flight LLM call per section (fully parallel).
+    section_max_parallel: int = field(
+        default_factory=lambda: _env_int("SECTION_MAX_PARALLEL", 0)
+    )
+
+    # --- output ------------------------------------------------------------
+    out_dir: str = field(default_factory=lambda: _env("REPORT_OUT_DIR", "reports"))
+    also_html: bool = field(default_factory=lambda: _env_bool("REPORT_HTML", True))
+
+    # --- persistence ---------------------------------------------------------
+    # SQLite database for persisted reports. Empty string disables persistence.
+    db_path: str = field(default_factory=lambda: _env("REPORT_DB_PATH", "reports.db"))
+
+    # --- API server (app.py) -------------------------------------------------
+    # Cap on simultaneous pipeline runs; extra requests queue up to
+    # max_queued_runs before being rejected with HTTP 429.
+    max_concurrent_runs: int = field(
+        default_factory=lambda: _env_int("REPORT_MAX_CONCURRENT_RUNS", 2)
+    )
+    max_queued_runs: int = field(
+        default_factory=lambda: _env_int("REPORT_MAX_QUEUED_RUNS", 8)
+    )

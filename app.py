@@ -1,0 +1,400 @@
+"""FastAPI server exposing the report-generation pipeline.
+
+Run:
+    .venv/bin/python app.py            # or: uvicorn app:app --port 8000
+    API_HOST / API_PORT env vars control bind address (defaults: 127.0.0.1:8000)
+
+Endpoints:
+    GET    /                          web UI (index.html)
+    GET    /api/health                service + pipeline status
+    POST   /api/reports               start a report (202 + task_id)
+    GET    /api/tasks/{task_id}       task lifecycle / progress
+    GET    /api/reports               persisted report library
+    GET    /api/reports/{id}          full report (markdown, html, sections…)
+    GET    /api/reports/{id}/download download .md or .html (?format=md|html)
+    DELETE /api/reports/{id}          remove a report (row + files)
+
+Each run gets its own Settings, LangGraph graph, per-run SourceRegistry and
+SQLite connection, so concurrent runs never share mutable state. Concurrency
+is capped by `REPORT_MAX_CONCURRENT_RUNS` (run semaphore); extra requests
+queue up to `REPORT_MAX_QUEUED_RUNS` before being rejected with HTTP 429.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+import uuid
+from collections import deque
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Literal
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, PlainTextResponse
+from pydantic import BaseModel, Field
+
+from report_agent import Settings, __version__, build_report_graph
+from report_agent.persistence import ReportStore
+
+_INDEX_HTML = Path(__file__).resolve().parent / "index.html"
+
+PHASES = {
+    "research": "research",
+    "plan_outline": "outline",
+    "write_section": "sections",
+    "synthesize_summary": "summary",
+    "compile_report": "compile",
+    "persist_report": "persist",
+}
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+# ---------------------------------------------------------------------------
+# Models
+# ---------------------------------------------------------------------------
+
+
+class ReportRequest(BaseModel):
+    topic: str = Field(..., min_length=3, max_length=500, description="Topic to research and report on")
+    sections: int | None = Field(None, ge=3, le=8, description="Target section count (default from config)")
+    out_dir: str | None = Field(None, max_length=256, description="Override output directory for this run")
+
+
+class TaskState(BaseModel):
+    task_id: str
+    topic: str
+    status: str  # queued | running | completed | failed
+    created_at: str
+    started_at: str | None = None
+    finished_at: str | None = None
+    phase: str | None = None
+    sections_done: int = 0
+    sections_total: int = 0
+    log: list[str] = Field(default_factory=list)
+    report_id: int | None = None
+    error: str | None = None
+
+
+class ReportSummary(BaseModel):
+    id: int
+    topic: str
+    title: str
+    section_count: int
+    source_count: int
+    word_count: int
+    status: str
+    created_at: str
+    md_path: str = ""
+    html_path: str = ""
+
+
+class ReportDetail(ReportSummary):
+    markdown: str = ""
+    html: str = ""
+    outline: dict = Field(default_factory=dict)
+    sections: list = Field(default_factory=list)
+    sources: list = Field(default_factory=list)
+    errors: list = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Task registry
+# ---------------------------------------------------------------------------
+
+
+def _new_task(task_id: str, topic: str) -> dict:
+    return {
+        "task_id": task_id,
+        "topic": topic,
+        "status": "queued",
+        "created_at": _now(),
+        "started_at": None,
+        "finished_at": None,
+        "phase": None,
+        "sections_done": 0,
+        "sections_total": 0,
+        "log": deque(maxlen=200),
+        "report_id": None,
+        "error": None,
+    }
+
+
+def _log(task: dict, line: str) -> None:
+    task["log"].append(f"[{datetime.now().strftime('%H:%M:%S')}] {line}")
+
+
+def _task_response(task: dict) -> dict:
+    return TaskState(**{**task, "log": list(task["log"])}).model_dump()
+
+
+def _worker(
+    app: FastAPI, task_id: str, topic: str, sections: int | None, out_dir: str | None
+) -> None:
+    """Run one full pipeline in a background thread and track progress."""
+    state = app.state
+    task = state.tasks[task_id]
+    semaphore: threading.Semaphore = state.runs_semaphore
+
+    semaphore.acquire()
+    try:
+        with state.tasks_lock:
+            state.active_runs += 1
+        task["status"] = "running"
+        task["started_at"] = _now()
+        _log(task, "pipeline started")
+
+        run_settings = Settings()
+        run_settings.db_path = state.settings.db_path
+        run_settings.out_dir = out_dir or state.settings.out_dir
+        if sections is not None:
+            run_settings.target_sections = max(
+                run_settings.min_sections,
+                min(run_settings.max_sections, sections),
+            )
+
+        graph = build_report_graph(run_settings)
+        cfg = {"configurable": {"thread_id": f"api-{task_id}"}}
+        try:
+            for chunk in graph.stream({"topic": topic}, cfg, stream_mode="updates"):
+                for node, update in chunk.items():
+                    task["phase"] = PHASES.get(node, node)
+                    if node == "research":
+                        _log(
+                            task,
+                            f"research complete: {len(update.get('research_brief') or '')} chars, "
+                            f"{len(update.get('sources') or [])} sources",
+                        )
+                    elif node == "plan_outline":
+                        outline = update.get("outline") or {}
+                        task["sections_total"] = len(outline.get("sections") or [])
+                        _log(
+                            task,
+                            f"outline: {outline.get('report_title', '')} "
+                            f"({task['sections_total']} sections)",
+                        )
+                    elif node == "write_section":
+                        secs = update.get("sections") or []
+                        task["sections_done"] += len(secs)
+                        if secs:
+                            heading = secs[0].get("heading", "")
+                            _log(task, f"section done: {heading}")
+                    elif node == "persist_report":
+                        task["report_id"] = update.get("report_id")
+                        if task["report_id"] is not None:
+                            _log(task, f"persisted report id={task['report_id']}")
+                        else:
+                            _log(task, "persistence: see notes above")
+                    else:
+                        _log(task, f"{node} complete")
+        finally:
+            with state.tasks_lock:
+                state.active_runs = max(0, state.active_runs - 1)
+
+        task["status"] = "completed"
+        task["finished_at"] = _now()
+        _log(task, "pipeline finished")
+    except Exception as exc:  # noqa: BLE001 - task must record, never raise
+        task["status"] = "failed"
+        task["error"] = f"{type(exc).__name__}: {exc}"
+        task["finished_at"] = _now()
+        _log(task, f"FAILED: {task['error']}")
+    finally:
+        semaphore.release()
+
+
+# ---------------------------------------------------------------------------
+# App factory
+# ---------------------------------------------------------------------------
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or Settings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        yield
+        if app.state.store is not None:
+            app.state.store.close()
+
+    app = FastAPI(
+        title="Report Generation Agent API",
+        version=__version__,
+        description="Research + parallel section writing -> professional reports, "
+        "served by a local LLM.",
+        lifespan=lifespan,
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    app.state.settings = settings
+    app.state.store = ReportStore(settings.db_path) if settings.db_path else None
+    app.state.tasks = {}
+    app.state.tasks_lock = threading.Lock()
+    app.state.runs_semaphore = threading.Semaphore(max(1, settings.max_concurrent_runs))
+    app.state.active_runs = 0
+
+    # -- UI ------------------------------------------------------------------
+
+    @app.get("/")
+    def index() -> object:
+        if _INDEX_HTML.is_file():
+            return FileResponse(_INDEX_HTML)
+        return PlainTextResponse(
+            "<html><body>Web UI not found: put <code>index.html</code> next to "
+            "app.py. API docs: <a href='/docs'>/docs</a></body></html>",
+            media_type="text/html",
+        )
+
+    # -- health ----------------------------------------------------------------
+
+    @app.get("/api/health")
+    def health() -> dict:
+        s: Settings = app.state.settings
+        with app.state.tasks_lock:
+            queued = sum(1 for t in app.state.tasks.values() if t["status"] == "queued")
+            running = sum(1 for t in app.state.tasks.values() if t["status"] == "running")
+        return {
+            "status": "ok",
+            "version": __version__,
+            "model": s.model,
+            "base_url": s.base_url,
+            "db_path": s.db_path,
+            "out_dir": s.out_dir,
+            "min_sections": s.min_sections,
+            "max_sections": s.max_sections,
+            "max_concurrent_runs": s.max_concurrent_runs,
+            "active_runs": app.state.active_runs,
+            "queued": queued,
+            "running": running,
+        }
+
+    # -- tasks ---------------------------------------------------------------
+
+    @app.post("/api/reports", status_code=202)
+    def start_report(req: ReportRequest) -> dict:
+        with app.state.tasks_lock:
+            busy = sum(
+                1 for t in app.state.tasks.values() if t["status"] in ("queued", "running")
+            )
+            if busy >= app.state.settings.max_queued_runs:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many queued reports; try again shortly",
+                    headers={"Retry-After": "10"},
+                )
+            task_id = uuid.uuid4().hex[:12]
+            app.state.tasks[task_id] = _new_task(task_id, req.topic)
+        threading.Thread(
+            target=_worker,
+            args=(app, task_id, req.topic, req.sections, req.out_dir),
+            daemon=True,
+        ).start()
+        return {"task_id": task_id, "status": "queued", "topic": req.topic}
+
+    @app.get("/api/tasks/{task_id}")
+    def get_task(task_id: str) -> dict:
+        with app.state.tasks_lock:
+            task = app.state.tasks.get(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="Unknown task_id")
+        return _task_response(task)
+
+    # -- persisted reports -----------------------------------------------------
+
+    def _store() -> ReportStore:
+        if app.state.store is None:
+            raise HTTPException(status_code=503, detail="Persistence is disabled")
+        return app.state.store
+
+    @app.get("/api/reports")
+    def list_reports(limit: int = 50, offset: int = 0) -> dict:
+        limit = max(1, min(200, limit))
+        offset = max(0, offset)
+        rows = _store().list_reports(limit=limit, offset=offset)
+        return {
+            "reports": [ReportSummary(**r).model_dump() for r in rows],
+            "limit": limit,
+            "offset": offset,
+        }
+
+    @app.get("/api/reports/{report_id}", response_model=ReportDetail)
+    def get_report(report_id: int) -> dict:
+        row = _store().get_report(report_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Report not found")
+        return {
+            "id": row["id"],
+            "topic": row["topic"],
+            "title": row["title"],
+            "section_count": row["section_count"],
+            "source_count": row["source_count"],
+            "word_count": row["word_count"],
+            "status": row["status"],
+            "created_at": row["created_at"],
+            "md_path": row.get("md_path", ""),
+            "html_path": row.get("html_path", ""),
+            "markdown": row.get("markdown", ""),
+            "html": row.get("html", ""),
+            "outline": row.get("outline") or {},
+            "sections": row.get("sections") or [],
+            "sources": row.get("sources") or [],
+            "errors": row.get("errors") or [],
+        }
+
+    @app.get("/api/reports/{report_id}/download")
+    def download_report(report_id: int, format: Literal["md", "html"] = "md") -> object:
+        row = _store().get_report(report_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Report not found")
+        if format == "md":
+            path, body, media = row.get("md_path", ""), row.get("markdown", ""), "text/markdown"
+            filename = row.get("filename_md") or f"report-{report_id}.md"
+        else:
+            path, body, media = row.get("html_path", ""), row.get("html", ""), "text/html"
+            filename = row.get("filename_html") or f"report-{report_id}.html"
+        p = Path(path) if path else None
+        if p is not None and p.is_file():
+            return FileResponse(p, media_type=media, filename=filename)
+        if body:
+            return PlainTextResponse(body, media_type=media, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+        raise HTTPException(status_code=404, detail=f"No {format} content stored for this report")
+
+    @app.delete("/api/reports/{report_id}")
+    def delete_report(report_id: int) -> dict:
+        row = _store().get_report(report_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Report not found")
+        _store().delete_report(report_id)
+        for key in ("md_path", "html_path"):
+            p = Path(row.get(key) or "")
+            if p.is_file():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        return {"deleted": True, "id": report_id}
+
+    return app
+
+
+app = create_app()
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        "app:app",
+        host=os.environ.get("API_HOST", "127.0.0.1"),
+        port=int(os.environ.get("API_PORT", "8000")),
+    )

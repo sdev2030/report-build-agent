@@ -1,0 +1,315 @@
+"""Tests for app.py — the FastAPI server (hermetic: fake worker, tmp DB)."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+import app as app_module
+from app import create_app
+from report_agent import Settings
+from report_agent.persistence import ReportStore
+
+# ---------------------------------------------------------------------------
+# Fake pipeline worker: completes a task by inserting a DB row directly,
+# so no LLM / network / real pipeline is involved.
+# ---------------------------------------------------------------------------
+
+
+def _fake_worker_factory(fail: bool = False):
+    def fake_worker(app, task_id: str, topic: str, sections, out_dir):
+        task = app.state.tasks[task_id]
+        task["status"] = "running"
+        task["started_at"] = "now"
+        task["phase"] = "persist"
+        task["sections_total"] = 5
+        task["sections_done"] = 5
+        task["log"].append("[fake] pipeline started")
+        if fail:
+            task["status"] = "failed"
+            task["error"] = "FakeError: simulated pipeline crash"
+            task["finished_at"] = "now"
+            task["log"].append("[fake] FAILED")
+            return
+        store = ReportStore(app.state.settings.db_path)
+        md_file = Path(app.state.settings.out_dir) / "fake-report.md"
+        md_file.parent.mkdir(parents=True, exist_ok=True)
+        md_file.write_text("# Fake Report\n\nBody.\n", encoding="utf-8")
+        rid = store.save_report(
+            {
+                "topic": topic,
+                "title": f"Fake Report for {topic}",
+                "markdown": "# Fake Report\n\nBody.\n",
+                "html": "<html><body>fake</body></html>",
+                "outline": {"report_title": "Fake", "sections": []},
+                "sections": [{"heading": "S1", "body": "b", "index": 0}],
+                "sources": [{"id": 1, "title": "Src", "url": "https://x", "snippet": "s"}],
+                "errors": [],
+                "section_count": 5,
+                "source_count": 1,
+                "word_count": 4,
+                "status": "completed",
+                "md_path": str(md_file),
+                "html_path": "",
+                "filename_md": "fake-report.md",
+                "filename_html": "",
+                "created_at": "2026-01-01T00:00:00",
+            }
+        )
+        store.close()
+        task["report_id"] = rid
+        task["status"] = "completed"
+        task["finished_at"] = "now"
+        task["log"].append("[fake] completed")
+
+    return fake_worker
+
+
+@pytest.fixture()
+def app_env(tmp_path: Path, monkeypatch):
+    settings = Settings(
+        db_path=str(tmp_path / "api.db"),
+        out_dir=str(tmp_path / "out"),
+        max_concurrent_runs=2,
+        max_queued_runs=8,
+    )
+    monkeypatch.setattr(app_module, "_worker", _fake_worker_factory())
+    return settings
+
+
+@pytest.fixture()
+def client(app_env) -> TestClient:
+    app = create_app(app_env)
+    with TestClient(app) as c:
+        yield c
+    # force-finish any worker threads before teardown (fakes return instantly)
+    time.sleep(0.05)
+
+
+def _wait_task(client: TestClient, task_id: str, want: str, timeout: float = 5.0) -> dict:
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        last = client.get(f"/api/tasks/{task_id}").json()
+        if last["status"] == want:
+            return last
+        time.sleep(0.02)
+    assert last is not None, f"task {task_id} vanished while waiting for {want!r}"
+    raise AssertionError(f"task {task_id} did not reach {want!r}: {last}")
+
+
+# ---------------------------------------------------------------------------
+# Health / UI
+# ---------------------------------------------------------------------------
+
+
+def test_health(client, app_env):
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "ok"
+    assert "version" in body
+    assert body["db_path"] == app_env.db_path
+    assert body["active_runs"] == 0
+
+
+def test_index_html_served(client, tmp_path):
+    # The real index.html lives next to app.py (written by the UI package).
+    root_index = Path(app_module.__file__).parent / "index.html"
+    r = client.get("/")
+    assert r.status_code == 200
+    assert "text/html" in r.headers["content-type"]
+    if root_index.is_file():
+        assert "Report" in r.text or "report" in r.text.lower()
+    else:  # graceful fallback page when the UI is absent
+        assert "Web UI not found" in r.text
+
+
+# ---------------------------------------------------------------------------
+# Task lifecycle
+# ---------------------------------------------------------------------------
+
+
+def test_post_validation(client):
+    assert client.post("/api/reports", json={}).status_code == 422  # missing topic
+    assert client.post("/api/reports", json={"topic": "ab"}).status_code == 422  # too short
+    assert client.post("/api/reports", json={"topic": "x" * 501}).status_code == 422
+    assert client.post("/api/reports", json={"topic": "topic", "sections": 2}).status_code == 422
+    assert client.post("/api/reports", json={"topic": "topic", "sections": 9}).status_code == 422
+
+
+def test_post_returns_202_and_task_completes(client):
+    r = client.post("/api/reports", json={"topic": "quantum computing trends", "sections": 5})
+    assert r.status_code == 202
+    task_id = r.json()["task_id"]
+    assert r.json()["status"] == "queued"
+
+    task = _wait_task(client, task_id, "completed")
+    assert task["status"] == "completed"
+    assert task["topic"] == "quantum computing trends"
+    assert task["report_id"] is not None
+    assert task["sections_done"] == 5
+    assert task["sections_total"] == 5
+    assert any("completed" in line for line in task["log"])
+
+
+def test_task_response_shape(client):
+    task_id = client.post("/api/reports", json={"topic": "shape test"}).json()["task_id"]
+    task = client.get(f"/api/tasks/{task_id}").json()
+    for key in (
+        "task_id", "topic", "status", "created_at", "started_at", "finished_at",
+        "phase", "sections_done", "sections_total", "log", "report_id", "error",
+    ):
+        assert key in task
+    _wait_task(client, task_id, "completed")
+
+
+def test_unknown_task_404(client):
+    assert client.get("/api/tasks/nope").status_code == 404
+
+
+def test_worker_failure_marks_task_failed(tmp_path, monkeypatch):
+    settings = Settings(db_path=str(tmp_path / "api.db"), out_dir=str(tmp_path / "out"))
+    monkeypatch.setattr(app_module, "_worker", _fake_worker_factory(fail=True))
+    with TestClient(create_app(settings)) as c:
+        task_id = c.post("/api/reports", json={"topic": "failing run"}).json()["task_id"]
+        task = _wait_task(c, task_id, "failed")
+        assert "FakeError" in task["error"]
+        assert task["report_id"] is None
+
+
+def test_queue_limit_returns_429(tmp_path, monkeypatch):
+    settings = Settings(
+        db_path=str(tmp_path / "api.db"),
+        out_dir=str(tmp_path / "out"),
+        max_queued_runs=0,  # reject everything
+    )
+    monkeypatch.setattr(app_module, "_worker", _fake_worker_factory())
+    with TestClient(create_app(settings)) as c:
+        r = c.post("/api/reports", json={"topic": "overflow test"})
+        assert r.status_code == 429
+        assert "Retry-After" in r.headers
+
+
+def test_multiple_posts_get_distinct_task_ids(client):
+    ids = {client.post("/api/reports", json={"topic": f"topic {i}"}).json()["task_id"] for i in range(3)}
+    assert len(ids) == 3
+    for task_id in ids:
+        _wait_task(client, task_id, "completed")
+
+
+# ---------------------------------------------------------------------------
+# Persisted reports
+# ---------------------------------------------------------------------------
+
+
+def test_report_list_and_detail(client):
+    task_id = client.post("/api/reports", json={"topic": "library topic"}).json()["task_id"]
+    task = _wait_task(client, task_id, "completed")
+    report_id = task["report_id"]
+
+    r = client.get("/api/reports", params={"limit": 10})
+    assert r.status_code == 200
+    rows = r.json()["reports"]
+    assert any(row["id"] == report_id for row in rows)
+    row = next(row for row in rows if row["id"] == report_id)
+    assert row["title"] == "Fake Report for library topic"
+    assert row["section_count"] == 5
+    assert "markdown" not in row  # summary rows are lightweight
+
+    detail = client.get(f"/api/reports/{report_id}").json()
+    assert detail["markdown"].startswith("# Fake Report")
+    assert detail["html"] == "<html><body>fake</body></html>"
+    assert detail["sections"][0]["heading"] == "S1"
+    assert detail["sources"][0]["url"] == "https://x"
+    assert detail["errors"] == []
+
+
+def test_download_md_from_file_and_db(client, tmp_path):
+    task_id = client.post("/api/reports", json={"topic": "download test"}).json()["task_id"]
+    report_id = _wait_task(client, task_id, "completed")["report_id"]
+
+    # file on disk -> FileResponse
+    r = client.get(f"/api/reports/{report_id}/download", params={"format": "md"})
+    assert r.status_code == 200
+    assert "text/markdown" in r.headers["content-type"]
+    assert "fake-report.md" in r.headers.get("content-disposition", "")
+    assert "# Fake Report" in r.text
+
+    # delete the file -> served from the database copy
+    md_path = tmp_path / "out" / "fake-report.md"
+    md_path.unlink()
+    r2 = client.get(f"/api/reports/{report_id}/download", params={"format": "md"})
+    assert r2.status_code == 200
+    assert "# Fake Report" in r2.text
+
+    # html has no file on disk but the DB has the content -> 200 from DB
+    r3 = client.get(f"/api/reports/{report_id}/download", params={"format": "html"})
+    assert r3.status_code == 200
+    assert "<html><body>fake" in r3.text
+
+
+def test_download_missing_content_404(client, app_env):
+    """A row with neither file nor stored content -> 404."""
+    store = ReportStore(app_env.db_path)
+    rid = store.save_report({"topic": "empty", "title": "Empty", "created_at": "2026-01-01T00:00:00"})
+    store.close()
+    assert client.get(f"/api/reports/{rid}/download").status_code == 404
+    assert client.get(f"/api/reports/{rid}/download", params={"format": "html"}).status_code == 404
+
+
+def test_download_bad_format_422(client):
+    task_id = client.post("/api/reports", json={"topic": "fmt test"}).json()["task_id"]
+    report_id = _wait_task(client, task_id, "completed")["report_id"]
+    assert client.get(f"/api/reports/{report_id}/download", params={"format": "pdf"}).status_code == 422
+
+
+def test_delete_report_removes_row_and_file(client, tmp_path):
+    task_id = client.post("/api/reports", json={"topic": "delete me"}).json()["task_id"]
+    report_id = _wait_task(client, task_id, "completed")["report_id"]
+    md_file = tmp_path / "out" / "fake-report.md"
+    assert md_file.is_file()
+
+    r = client.delete(f"/api/reports/{report_id}")
+    assert r.status_code == 200
+    assert r.json()["deleted"] is True
+    assert not md_file.is_file()  # file removed too
+    assert client.get(f"/api/reports/{report_id}").status_code == 404
+    assert client.delete(f"/api/reports/{report_id}").status_code == 404
+
+
+def test_unknown_report_404(client):
+    assert client.get("/api/reports/99999").status_code == 404
+    assert client.delete("/api/reports/99999").status_code == 404
+    assert client.get("/api/reports/99999/download").status_code == 404
+
+
+def test_real_worker_builds_settings_overrides(tmp_path, monkeypatch):
+    """The *real* worker must honor request overrides (sections/out_dir/db)."""
+    seen = {}
+
+    def capture_worker(app, task_id, topic, sections, out_dir):
+        seen["sections"] = sections
+        seen["out_dir"] = out_dir
+        seen["db"] = app.state.settings.db_path
+        task = app.state.tasks[task_id]
+        task["status"] = "completed"
+        task["finished_at"] = "now"
+
+    settings = Settings(
+        db_path=str(tmp_path / "cap.db"),
+        out_dir=str(tmp_path / "default-out"),
+    )
+    monkeypatch.setattr(app_module, "_worker", capture_worker)
+    with TestClient(create_app(settings)) as c:
+        c.post(
+            "/api/reports",
+            json={"topic": "capture test", "sections": 6, "out_dir": "custom-out"},
+        ).json()
+        time.sleep(0.1)
+    assert seen["sections"] == 6
+    assert seen["out_dir"] == "custom-out"
+    assert seen["db"] == str(tmp_path / "cap.db")
