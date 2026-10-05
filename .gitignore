@@ -1,6 +1,21 @@
 .venv/
+venv/
 __pycache__/
 *.pyc
 .env
 reports/
 reports.db
+
+# test / tool caches
+.pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# temp files
+*.tmp
+*.swp
+*~
+
+# OS files
+.DS_Store

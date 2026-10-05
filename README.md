@@ -21,7 +21,7 @@ See **[plan.md](plan.md)** for the full design.
 ## Quickstart (CLI)
 
 ```bash
-cd 1-build-agent
+cd report-build-agent
 .venv/bin/python -m report_agent "Solid-state battery technology and commercialization"
 ```
 
