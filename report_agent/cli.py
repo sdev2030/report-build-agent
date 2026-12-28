@@ -40,7 +40,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="report-agent",
         description=(
             "Research a topic and compile a professional report using a local "
-            "LLM (SGLang OpenAI-compatible endpoint)."
+            "LLM (OpenAI-compatible endpoint, default DeepSeek-V4.1)."
         ),
     )
     p.add_argument("topic", help="topic or question to research and write about")
@@ -54,7 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--base-url",
         default=None,
-        help="OpenAI-compatible endpoint (default: local SGLang)",
+        help="OpenAI-compatible endpoint (default: local DeepSeek-V4.1 on :8888)",
     )
     p.add_argument("--model", default=None, help="model id served at the endpoint")
     p.add_argument(

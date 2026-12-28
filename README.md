@@ -2,8 +2,8 @@
 
 An intelligent agent that **researches any topic, plans an outline, writes
 detailed sections *in parallel*, and compiles a professional report** —
-powered by the locally hosted model (`RadixArk/Qwen3.8-27B-NVFP4` via
-SGLang, OpenAI-compatible API on `localhost:30000`).
+powered by the locally hosted model (`DeepSeek-V4.1-Flash-1214` via
+tensorfold-dsv41, OpenAI-compatible API on `localhost:8888`).
 
 Built with **LangChain 1.x + LangGraph 1.x**: the research stage is a
 **ReAct agent** (LLM + web tools in a think→act→observe loop) inside a typed
@@ -75,7 +75,7 @@ so parallel runs never share mutable state.
 
 ```bash
 docker compose up --build -d
-# UI/API on :8000; LLM reached at host.docker.internal:30000 (host-gateway)
+# UI/API on :8000; LLM reached at host.docker.internal:8888 (host-gateway)
 # reports/ + reports.db persisted in ./reports
 ```
 
@@ -143,6 +143,6 @@ All knobs (endpoint, model, token budgets, section counts, timeouts,
 `REPORT_DB_PATH`, `REPORT_MAX_CONCURRENT_RUNS`, critic settings,
 fallback endpoint, `REPORT_INTERACTIVE_REVIEW`, …) can be set via `.env` —
 start from [`.env.example`](.env.example). Python 3.10+, packages in
-[`requirements.txt`](requirements.txt). A reachable SGLang endpoint and
+[`requirements.txt`](requirements.txt). A reachable local model endpoint and
 outbound web access for research (the agent degrades gracefully and notes
 gaps if the web is unavailable).

@@ -2,8 +2,8 @@
 
 An intelligent pipeline that researches any topic (ReAct agent with web tools),
 plans an outline, writes detailed sections *in parallel*, and compiles a
-professional report — powered by a locally hosted LLM (SGLang, OpenAI-compatible
-API). Finished reports are persisted to SQLite and can be served through a
+professional report — powered by a locally hosted LLM (DeepSeek-V4.1 via
+tensorfold-dsv41, OpenAI-compatible API). Finished reports are persisted to SQLite and can be served through a
 FastAPI server (see ``app.py`` at the project root).
 """
 

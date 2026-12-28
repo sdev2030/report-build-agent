@@ -17,8 +17,8 @@ try:  # optional at import time; harmless if missing
 except ImportError:  # pragma: no cover
     pass
 
-DEFAULT_BASE_URL = "http://localhost:30000/v1"
-DEFAULT_MODEL = "RadixArk/Qwen3.8-27B-NVFP4"
+DEFAULT_BASE_URL = "http://localhost:8888/v1"
+DEFAULT_MODEL = "DeepSeek-V4.1-Flash-1214"
 
 
 def _env(name: str, default: str) -> str:
@@ -53,7 +53,7 @@ class Settings:
     # --- model / endpoint -------------------------------------------------
     base_url: str = field(default_factory=lambda: _env("LLM_BASE_URL", DEFAULT_BASE_URL))
     model: str = field(default_factory=lambda: _env("LLM_MODEL", DEFAULT_MODEL))
-    api_key: str = field(default_factory=lambda: _env("LLM_API_KEY", "sglang"))
+    api_key: str = field(default_factory=lambda: _env("LLM_API_KEY", "tensorfold"))
     temperature: float = field(default_factory=lambda: _env_float("LLM_TEMPERATURE", 0.2))
     max_tokens: int = field(default_factory=lambda: _env_int("LLM_MAX_TOKENS", 4096))
     outline_max_tokens: int = field(
@@ -64,9 +64,10 @@ class Settings:
     )
     llm_timeout_s: int = field(default_factory=lambda: _env_int("LLM_TIMEOUT_S", 300))
     llm_max_retries: int = field(default_factory=lambda: _env_int("LLM_MAX_RETRIES", 2))
-    # Qwen3-family models default to "thinking mode". On this SGLang deployment
-    # the thinking text leaks into `content` (reasoning_content stays empty),
-    # which corrupts structured output — so thinking is OFF by default.
+    # DeepSeek-V4.1 defaults to "high" reasoning effort. Thinking is OFF by
+    # default here so structured output stays clean; the tensorfold endpoint
+    # separates reasoning into `reasoning_content` and accepts
+    # chat_template_kwargs={"enable_thinking": false} (verified by probe).
     enable_thinking: bool = field(default_factory=lambda: _env_bool("LLM_ENABLE_THINKING", False))
 
     # --- multi-provider fallback (optional secondary endpoint) -------------

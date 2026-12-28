@@ -1,8 +1,8 @@
 """LLM factory: every model instance in the project comes from here.
 
-The local SGLang server speaks the OpenAI protocol, so `ChatOpenAI` with a
-custom `base_url` is the integration point. Swap the provider here (or via
-`config.Settings`) without touching pipeline code.
+The local tensorfold-dsv41 server speaks the OpenAI protocol, so `ChatOpenAI`
+with a custom `base_url` is the integration point. Swap the provider here (or
+via `config.Settings`) without touching pipeline code.
 
 If `settings.fallback_base_url` is set, connection-level failures on the
 primary endpoint transparently retry against the fallback endpoint.
@@ -26,15 +26,15 @@ def get_llm(
     temperature: float | None = None,
     max_tokens: int | None = None,
 ) -> ChatOpenAI:
-    """Create a ChatOpenAI client pointed at the local SGLang endpoint."""
+    """Create a ChatOpenAI client pointed at the local model endpoint."""
     kwargs: dict = {}
     if not settings.enable_thinking:
-        # Suppress Qwen3 thinking mode: on this deployment the chain-of-thought
-        # would otherwise leak into `content` and corrupt structured output.
+        # Suppress reasoning mode so structured generation stays clean and
+        # fast. Verified against the local DeepSeek-V4.1 endpoint.
         kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
     return ChatOpenAI(
         base_url=settings.base_url,
-        api_key=settings.api_key or "sglang",
+        api_key=settings.api_key or "tensorfold",
         model=settings.model,
         temperature=settings.temperature if temperature is None else temperature,
         max_tokens=max_tokens or settings.max_tokens,
@@ -65,7 +65,7 @@ def get_llm_with_fallback(
 
     fallback = ChatOpenAI(
         base_url=settings.fallback_base_url,
-        api_key=settings.fallback_api_key or settings.api_key or "sglang",
+        api_key=settings.fallback_api_key or settings.api_key or "tensorfold",
         model=settings.fallback_model or settings.model,
         temperature=settings.temperature if temperature is None else temperature,
         max_tokens=max_tokens or settings.max_tokens,

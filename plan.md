@@ -15,17 +15,17 @@ An intelligent agent that, given a free-form topic:
 4. **Compiles a professional report** (executive summary, TOC, sections, references) as
    Markdown + HTML files.
 
-The whole thing runs against the **local hosted model** (SGLang, OpenAI-compatible API)
-— no external LLM provider required.
+The whole thing runs against the **local hosted model** (DeepSeek-V4.1 via
+tensorfold-dsv41, OpenAI-compatible API) — no external LLM provider required.
 
 ## 2. Runtime / Model
 
 | Item | Value |
 |---|---|
-| Model | `RadixArk/Qwen3.8-27B-NVFP4` (Qwen 3.5-arch, NVFP4 quant) |
-| Server | SGLang, OpenAI-compatible endpoint `http://localhost:30000/v1` |
-| Tool calling | Native, via `qwen3_coder` tool-call parser (verified working) |
-| Thinking mode | Off by default (`LLM_ENABLE_THINKING=false`). On this SGLang deployment Qwen3's chain-of-thought leaks into `content` (with `reasoning_content` empty), which corrupts structured output — so it is suppressed via `chat_template_kwargs` unless a reasoning-aware setup is in use. |
+| Model | `DeepSeek-V4.1-Flash-1214` (1M context, tool/reasoning capable) |
+| Server | tensorfold-dsv41, OpenAI-compatible endpoint `http://localhost:8888/v1` |
+| Tool calling | Native tool support (`tools: true` in model capabilities; verified endpoint probe) |
+| Thinking mode | Off by default (`LLM_ENABLE_THINKING=false`). The endpoint returns reasoning separately in `reasoning_content` and accepts `chat_template_kwargs={"enable_thinking": false}`; leaving thinking off keeps structured output clean and fast. |
 | LangChain | `1.4.0` — ReAct agent built with `langchain.agents.create_agent` (the ReAct loop: LLM → tool call → observation → …) |
 | LangGraph | `1.2.11` — pipeline as a typed `StateGraph` |
 | Web access | `ddgs` (search) + `requests` + `lxml` (page text extraction) |
@@ -408,7 +408,7 @@ hermetic + green).
   deliberately (10–25 min).
 - **CLI library commands** — `report_agent list / show / delete` against the
   SQLite DB, plus a `--db` flag, so the CLI and API share the same library.
-- **Containerized model server** — a compose profile that also brings up
-  SGLang, making the whole stack one `docker compose up`.
+- **Containerized model server** — a compose profile that also brings up the
+  local model server, making the whole stack one `docker compose up`.
 - **Observability** — structured JSON logs and per-run timing artifacts
   (phase durations, tokens, retries) next to the report files.

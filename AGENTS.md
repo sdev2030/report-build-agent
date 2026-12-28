@@ -23,9 +23,9 @@
 # Learned Context (report-agent build, 2026-09-08)
 
 ## Environment facts (verified against the live endpoint)
-- Local SGLang: `http://localhost:30000/v1`, model `RadixArk/Qwen3.8-27B-NVFP4`, key `sglang`, tool-call parser `qwen3_coder`.
-- **Thinking leak:** this deployment puts Qwen3 chain-of-thought into `content` (raw `reasoning_content` stays empty), which corrupts structured output. Suppressed via `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` in `report_agent/llm.py`, controlled by `LLM_ENABLE_THINKING` (default off). If the model is re-served, probe first with raw curl (see skill `sglang-qwen3-integration`).
-- Qwen3 issues 2–3 parallel tool calls per ReAct turn; `recursion_limit` counts super-steps (2/turn), so `32` ≈ 16 turns ≈ 30–40 tool calls. Research agent converges in ~15 turns when the prompt says "hard stop at 14 tool calls".
+- Local DeepSeek-V4.1: `http://localhost:8888/v1`, model `DeepSeek-V4.1-Flash-1214` (served by the tensorfold-dsv41 container `dsv41-1017-exl3-tf`, host port 8888), key `tensorfold` (endpoint accepts requests without enforcing auth). Verified probe: `/v1/models` reports 1,048,576 context, tools and reasoning capabilities; `/v1/chat/completions` returns clean `content` with reasoning separated into `reasoning_content`.
+- **Thinking control:** DeepSeek defaults to reasoning effort `high`; the app suppresses reasoning via `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` in `report_agent/llm.py`, controlled by `LLM_ENABLE_THINKING` (default off). Verified via raw curl that `chat_template_kwargs` with `enable_thinking: false` and `reasoning_effort: none` both return reasoning-free content.
+- DeepSeek-V4.1 supports native tool calling; LangGraph `recursion_limit` counts super-steps (model/tool turns), so `RESEARCH_MAX_STEPS=32` can be reached before the prompt's 14-tool-call budget. Raise to ~48 for research-heavy topics or enforce a tool-call counter.
 - Timing (thinking off): short chat ~5–15 s; research ~2–5 min; full 3-section e2e ~10–25 min.
 
 ## Gotchas discovered during build (do not relearn)
@@ -44,7 +44,7 @@
 - E2E (CLI): `.venv/bin/python -m report_agent "topic" [--sections 3 --out DIR]` (run in foreground with timeout ~2400 + `tee` log; background jobs die with the tool process group).
 - E2E (API): start `uvicorn app:app --port 8010` in the background *inside one* foreground bash call, `POST /api/reports` (3 sections), poll `GET /api/tasks/{id}` every 10s, verify DB row + files + content signatures, then kill the server. Budget ~7 min for 3 sections (2026-09-09 run: 6.3 min, report id=1 in `reports.db`).
 - Test suite: `.venv/bin/python -m pytest tests/ -q` — 27 tests, hermetic (fake worker patched into `app._worker`, tmp DB/out_dir).
-- Docker: `docker compose build && docker compose up -d` — LLM reached via `host.docker.internal:30000` (`extra_hosts: host-gateway`); reports+db persisted in `./reports`.
+- Docker: `docker compose build && docker compose up -d` — LLM reached via `host.docker.internal:8888` (`extra_hosts: host-gateway`); reports+db persisted in `./reports`.
 - Cheap sanity: import package, test `extract_json`, `fallback_outline` (n=3..8), `normalize_outline` contract, `html_to_text`, `Settings` + `get_llm` thinking flag, `build_report_graph(s)`, and `make_research_tools(registry, settings)` (positional-name `@tool`) — all must pass before any e2e run. Also cheap-check the renderer: `_md_link` escaping, `_inject_heading_ids` (valid `id` attrs, dedupe suffixes, no `</2>`), and that `markdown_to_html` output's TOC `#anchor`s all resolve to ids.
 - `flake8`/`black` are NOT installed in `.venv`; `python -m py_compile` is the available static gate.
 - Output lands in `reports/` (or `--out`): `<timestamp>-<slug>.md` (+ `.html` unless `--no-html`). Every run also inserts a row into `reports.db` (SQLite, WAL); the FastAPI library (`app.py` + `index.html`) reads the same files/DB.

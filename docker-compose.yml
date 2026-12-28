@@ -6,11 +6,11 @@ services:
     ports:
       - "8000:8000"
     environment:
-      # The local SGLang server runs on the HOST's localhost:30000;
-      # reach it from the container via host.docker.internal.
-      LLM_BASE_URL: http://host.docker.internal:30000/v1
-      LLM_MODEL: RadixArk/Qwen3.8-27B-NVFP4
-      LLM_API_KEY: sglang
+      # The local DeepSeek-V4.1 (tensorfold-dsv41) server runs on the HOST's
+      # localhost:8888; reach it from the container via host.docker.internal.
+      LLM_BASE_URL: http://host.docker.internal:8888/v1
+      LLM_MODEL: DeepSeek-V4.1-Flash-1214
+      LLM_API_KEY: tensorfold
       REPORT_OUT_DIR: /app/reports
       REPORT_DB_PATH: /app/reports/reports.db
       API_HOST: 0.0.0.0
