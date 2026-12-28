@@ -91,6 +91,9 @@ class Settings:
     web_fetch_max_chars: int = field(
         default_factory=lambda: _env_int("WEB_FETCH_MAX_CHARS", 4000)
     )
+    web_fetch_max_bytes: int = field(
+        default_factory=lambda: _env_int("WEB_FETCH_MAX_BYTES", 500_000)
+    )
     web_fetch_timeout_s: int = field(
         default_factory=lambda: _env_int("WEB_FETCH_TIMEOUT_S", 30)
     )
@@ -141,3 +144,8 @@ class Settings:
     max_queued_runs: int = field(
         default_factory=lambda: _env_int("REPORT_MAX_QUEUED_RUNS", 8)
     )
+    # Optional API auth token. When set, data endpoints require
+    # `Authorization: Bearer <token>` or `X-API-Token: <token>`.
+    api_token: str = field(default_factory=lambda: _env("REPORT_API_TOKEN", ""))
+    # Comma-separated allowed CORS origins. Empty disables cross-origin access.
+    cors_origins: str = field(default_factory=lambda: _env("REPORT_CORS_ORIGINS", ""))

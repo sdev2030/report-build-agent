@@ -89,11 +89,11 @@ def client(app_env) -> TestClient:
     time.sleep(0.05)
 
 
-def _wait_task(client: TestClient, task_id: str, want: str, timeout: float = 5.0) -> dict:
+def _wait_task(client: TestClient, task_id: str, want: str, timeout: float = 5.0, headers: dict | None = None) -> dict:
     deadline = time.time() + timeout
     last = None
     while time.time() < deadline:
-        last = client.get(f"/api/tasks/{task_id}").json()
+        last = client.get(f"/api/tasks/{task_id}", headers=headers).json()
         if last["status"] == want:
             return last
         time.sleep(0.02)
@@ -354,6 +354,70 @@ def test_review_reject_resumes_graph_and_fails_task(client):
     assert task["error"] == "Rejected by reviewer"
     assert task["token_usage"]["total_tokens"] == 2
     assert "reject-task" not in app.state.graphs
+
+
+def test_out_dir_traversal_rejected(client):
+    assert client.post(
+        "/api/reports",
+        json={"topic": "traversal", "out_dir": "../escape"},
+    ).status_code == 400
+    assert client.post(
+        "/api/reports",
+        json={"topic": "absolute outside", "out_dir": "/tmp/evil-out"},
+    ).status_code == 400
+
+
+def test_api_token_auth(tmp_path, monkeypatch):
+    settings = Settings(
+        db_path=str(tmp_path / "auth.db"),
+        out_dir=str(tmp_path / "auth-out"),
+        api_token="secret-token",
+    )
+    monkeypatch.setattr(app_module, "_worker", _fake_worker_factory())
+    auth = {"Authorization": "Bearer secret-token"}
+    with TestClient(create_app(settings)) as c:
+        assert c.get("/api/health").status_code == 200
+        assert c.post("/api/reports", json={"topic": "auth topic"}).status_code == 401
+        r = c.post("/api/reports", json={"topic": "auth topic"}, headers=auth)
+        assert r.status_code == 202
+        task_id = r.json()["task_id"]
+        _wait_task(c, task_id, "completed", headers=auth)
+        assert c.get("/api/reports").status_code == 401
+        assert c.get("/api/reports", headers=auth).status_code == 200
+        assert c.get("/api/reports", headers={"X-API-Token": "secret-token"}).status_code == 200
+
+
+def test_cors_disabled_by_default(client):
+    r = client.get("/api/health", headers={"Origin": "https://evil.example"})
+    assert r.status_code == 200
+    assert r.headers.get("access-control-allow-origin") is None
+
+
+def test_download_and_delete_do_not_escape_out_dir(client, app_env, tmp_path):
+    outside = tmp_path / "outside-secret.md"
+    outside.write_text("SECRET FILE CONTENT", encoding="utf-8")
+    store = ReportStore(app_env.db_path)
+    rid = store.save_report(
+        {
+            "topic": "containment",
+            "title": "Containment",
+            "markdown": "DB SAFE CONTENT",
+            "md_path": str(outside),
+            "html_path": "",
+            "filename_md": "outside-secret.md",
+            "created_at": "2026-01-01T00:00:00",
+        }
+    )
+    store.close()
+
+    r = client.get(f"/api/reports/{rid}/download", params={"format": "md"})
+    assert r.status_code == 200
+    assert "DB SAFE CONTENT" in r.text
+    assert "SECRET FILE CONTENT" not in r.text
+
+    rdel = client.delete(f"/api/reports/{rid}")
+    assert rdel.status_code == 200
+    assert outside.is_file()  # file outside configured out_dir must not be unlinked
 
 
 def test_real_worker_builds_settings_overrides(tmp_path, monkeypatch):

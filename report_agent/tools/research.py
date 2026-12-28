@@ -14,9 +14,10 @@ Design goals:
 
 from __future__ import annotations
 
+import ipaddress
 import re
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FutureTimeoutError
+import socket
+from urllib.parse import urljoin, urlparse
 
 import requests
 from langchain.tools import tool
@@ -26,6 +27,7 @@ from ..config import Settings
 
 _UA = "Mozilla/5.0 (compatible; ReportAgent/1.0; local research agent)"
 _URL_RE = re.compile(r"^https?://", re.IGNORECASE)
+_MAX_REDIRECTS = 5
 
 # Module-level settings handle, bound at graph build time (see nodes.py).
 _settings: Settings | None = None
@@ -44,19 +46,63 @@ def _cfg() -> Settings:
     return _settings
 
 
-def _run_with_timeout(fn, timeout_s: int):
-    """Run `fn` on a worker thread; return (result, error_message_or_None)."""
-    executor = ThreadPoolExecutor(max_workers=1)
+def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True only for globally routable unicast addresses."""
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    if ip.version == 4 and ip in ipaddress.ip_network("100.64.0.0/10"):
+        return False
+    return bool(
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_multicast
+        and not ip.is_reserved
+        and not ip.is_unspecified
+    )
+
+
+def _validate_url(url: str) -> str | None:
+    """Validate URL scheme/host and block SSRF targets; return error or None."""
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        return "unsupported URL scheme (only http/https allowed)"
+    if parsed.username or parsed.password:
+        return "credentials in URL are not allowed"
+    host = parsed.hostname
+    if not host:
+        return "URL has no host"
+    # IP literals need no DNS lookup; validate directly (and never trust a
+    # resolver to report a loopback literal as public).
     try:
-        future = executor.submit(fn)
+        literal_ip = ipaddress.ip_address(host)
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None:
+        if not _is_public_ip(literal_ip):
+            return f"non-public address {literal_ip} blocked (SSRF protection)"
+        return None
+    try:
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    except ValueError:
+        return "URL has an invalid port"
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (socket.gaierror, OSError) as exc:  # noqa: BLE001
+        return f"host resolution failed: {exc}"
+    if not infos:
+        return f"host {host!r} did not resolve"
+    for info in infos:
+        ip_str = str(info[4][0]).split("%", 1)[0]
         try:
-            return future.result(timeout=timeout_s), None
-        except FutureTimeoutError:
-            return None, f"timed out after {timeout_s}s"
-        except Exception as exc:  # noqa: BLE001 - tools must not raise
-            return None, f"{type(exc).__name__}: {str(exc)[:200]}"
-    finally:
-        executor.shutdown(wait=False, cancel_futures=True)
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return f"resolved invalid IP address {ip_str!r}"
+        if not _is_public_ip(ip):
+            return f"non-public address {ip} blocked (SSRF protection)"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -92,15 +138,60 @@ def html_to_text(html_text: str) -> str:
     return text.strip()
 
 
-def _fetch_url(url: str, timeout_s: int):
-    resp = requests.get(
-        url,
-        headers={"User-Agent": _UA, "Accept": "text/html,application/xhtml+xml"},
-        timeout=timeout_s,
-        allow_redirects=True,
-    )
-    resp.raise_for_status()
-    return resp.text
+def _fetch_url(url: str, timeout_s: int, max_bytes: int = 500_000):
+    """Fetch a URL with SSRF validation, bounded redirects, and byte cap.
+
+    Returns (text, error_message) where exactly one is None.
+    """
+    headers = {"User-Agent": _UA, "Accept": "text/html,application/xhtml+xml,text/plain"}
+    current = url
+    max_bytes = max(1, int(max_bytes or 500_000))
+    try:
+        for redirect_count in range(_MAX_REDIRECTS + 1):
+            err = _validate_url(current)
+            if err is not None:
+                return None, f"blocked URL {current}: {err}"
+            resp = requests.get(
+                current,
+                headers=headers,
+                timeout=(timeout_s, timeout_s),
+                allow_redirects=False,
+                stream=True,
+            )
+            try:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("location")
+                    if not location:
+                        return None, "redirect without Location header"
+                    if redirect_count >= _MAX_REDIRECTS:
+                        return None, f"too many redirects (limit {_MAX_REDIRECTS})"
+                    current = urljoin(current, location)
+                    continue
+                resp.raise_for_status()
+                ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                if ctype and not (
+                    ctype.startswith("text/")
+                    or ctype in ("application/xhtml+xml", "application/xml")
+                ):
+                    return None, f"unsupported content type {ctype!r}"
+                data = bytearray()
+                for chunk in resp.iter_content(chunk_size=8192):
+                    if chunk:
+                        data.extend(chunk)
+                        if len(data) >= max_bytes:
+                            data = data[:max_bytes]
+                            break
+                encoding = resp.encoding or "utf-8"
+                try:
+                    text = bytes(data).decode(encoding, errors="replace")
+                except LookupError:
+                    text = bytes(data).decode("utf-8", errors="replace")
+                return text, None
+            finally:
+                resp.close()
+    except Exception as exc:  # noqa: BLE001 - tools must not raise
+        return None, f"{type(exc).__name__}: {str(exc)[:200]}"
+    return None, "too many redirects"
 
 
 # ---------------------------------------------------------------------------
@@ -198,14 +289,13 @@ def _web_search(query: str, settings: Settings, registry: SourceRegistry) -> str
     if not q:
         return "Empty query. Provide a concrete search query."
 
-    def _do_search():
+    try:
         from ddgs import DDGS
 
-        with DDGS() as ddgs:
-            return list(ddgs.text(q, max_results=settings.web_search_results))
-
-    results, err = _run_with_timeout(_do_search, settings.web_search_timeout_s)
-    if err is not None:
+        with DDGS(timeout=settings.web_search_timeout_s) as ddgs:
+            results = list(ddgs.text(q, max_results=settings.web_search_results))
+    except Exception as exc:  # noqa: BLE001 - tools must not raise
+        err = f"{type(exc).__name__}: {str(exc)[:200]}"
         return (
             f"web_search unavailable ({err}). Rely on your own knowledge and "
             "note this limitation explicitly in the brief's source quality notes."
@@ -235,10 +325,7 @@ def _web_fetch(url: str, settings: Settings, registry: SourceRegistry) -> str:
     if not _URL_RE.match(url):
         return "Invalid URL. Provide a full http:// or https:// link."
 
-    page, err = _run_with_timeout(
-        lambda: _fetch_url(url, settings.web_fetch_timeout_s),
-        settings.web_fetch_timeout_s + 5,
-    )
+    page, err = _fetch_url(url, settings.web_fetch_timeout_s, settings.web_fetch_max_bytes)
     if err is not None:
         return (
             f"web_fetch failed for {url} ({err}). Use other sources or your "

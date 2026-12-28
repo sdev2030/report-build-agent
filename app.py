@@ -22,6 +22,7 @@ queue up to `REPORT_MAX_QUEUED_RUNS` before being rejected with HTTP 429.
 
 from __future__ import annotations
 
+import hmac
 import os
 import threading
 import time
@@ -32,7 +33,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse
 from langgraph.types import Command
@@ -56,6 +57,56 @@ PHASES = {
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+def _resolve_out_dir(base_dir: str, requested: str | None) -> str:
+    """Resolve a requested out_dir safely under the configured output root.
+
+    Relative paths are interpreted under ``base_dir``; traversal and absolute
+    paths outside the configured root are rejected.
+    """
+    root = Path(base_dir).resolve()
+    if requested is None or not str(requested).strip():
+        return str(root)
+    raw = Path(str(requested).strip())
+    candidate = raw.resolve() if raw.is_absolute() else (root / raw).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"out_dir must stay within configured output root {root}") from exc
+    return str(candidate)
+
+
+def _contained_file_path(root_dir: str, raw_path: str) -> Path | None:
+    """Return the resolved file path only when inside the configured output root."""
+    if not raw_path:
+        return None
+    root = Path(root_dir).resolve()
+    p = Path(raw_path)
+    if not p.is_absolute():
+        p = Path.cwd() / p
+    try:
+        resolved = p.resolve()
+        resolved.relative_to(root)
+    except (OSError, ValueError):
+        return None
+    return resolved
+
+
+def _require_auth(settings: Settings, request: Request) -> None:
+    """Optional bearer-token auth for API data endpoints."""
+    expected = (settings.api_token or "").strip()
+    if not expected:
+        return
+    candidate = request.headers.get("x-api-token", "").strip()
+    auth = request.headers.get("authorization", "").strip()
+    if auth.lower().startswith("bearer "):
+        candidate = auth[7:].strip()
+    if not candidate or not hmac.compare_digest(candidate, expected):
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized: provide Authorization: Bearer <token> or X-API-Token",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -193,7 +244,7 @@ def _worker(
 
         run_settings = Settings()
         run_settings.db_path = state.settings.db_path
-        run_settings.out_dir = out_dir or state.settings.out_dir
+        run_settings.out_dir = _resolve_out_dir(state.settings.out_dir, out_dir)
         if sections is not None:
             run_settings.target_sections = max(
                 run_settings.min_sections,
@@ -280,12 +331,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         "served by a local LLM.",
         lifespan=lifespan,
     )
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    origins = [o.strip() for o in (settings.cors_origins or "").split(",") if o.strip()]
+    if origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=origins,
+            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type", "X-API-Token"],
+        )
     app.state.settings = settings
     app.state.store = ReportStore(settings.db_path) if settings.db_path else None
     app.state.tasks = {}
@@ -332,7 +385,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # -- tasks ---------------------------------------------------------------
 
     @app.post("/api/reports", status_code=202)
-    def start_report(req: ReportRequest) -> dict:
+    def start_report(req: ReportRequest, request: Request) -> dict:
+        _require_auth(app.state.settings, request)
+        if req.out_dir is not None:
+            try:
+                _resolve_out_dir(app.state.settings.out_dir, req.out_dir)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
         with app.state.tasks_lock:
             busy = sum(
                 1 for t in app.state.tasks.values() if t["status"] in ("queued", "running")
@@ -353,7 +412,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"task_id": task_id, "status": "queued", "topic": req.topic}
 
     @app.get("/api/tasks/{task_id}")
-    def get_task(task_id: str) -> dict:
+    def get_task(task_id: str, request: Request) -> dict:
+        _require_auth(app.state.settings, request)
         with app.state.tasks_lock:
             task = app.state.tasks.get(task_id)
         if task is None:
@@ -368,7 +428,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return app.state.store
 
     @app.get("/api/reports")
-    def list_reports(limit: int = 50, offset: int = 0) -> dict:
+    def list_reports(request: Request, limit: int = 50, offset: int = 0) -> dict:
+        _require_auth(app.state.settings, request)
         limit = max(1, min(200, limit))
         offset = max(0, offset)
         rows = _store().list_reports(limit=limit, offset=offset)
@@ -379,7 +440,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/api/reports/{report_id}", response_model=ReportDetail)
-    def get_report(report_id: int) -> dict:
+    def get_report(report_id: int, request: Request) -> dict:
+        _require_auth(app.state.settings, request)
         row = _store().get_report(report_id)
         if row is None:
             raise HTTPException(status_code=404, detail="Report not found")
@@ -404,8 +466,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.post("/api/tasks/{task_id}/review")
-    def review_task(task_id: str, body: ReviewDecision) -> dict:
+    def review_task(task_id: str, body: ReviewDecision, request: Request) -> dict:
         """Resume an interactive report task after human review."""
+        _require_auth(app.state.settings, request)
         with app.state.tasks_lock:
             task = app.state.tasks.get(task_id)
             entry = app.state.graphs.get(task_id)
@@ -460,7 +523,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return _task_response(task)
 
     @app.get("/api/reports/{report_id}/download")
-    def download_report(report_id: int, format: Literal["md", "html"] = "md") -> object:
+    def download_report(report_id: int, request: Request, format: Literal["md", "html"] = "md") -> object:
+        _require_auth(app.state.settings, request)
         row = _store().get_report(report_id)
         if row is None:
             raise HTTPException(status_code=404, detail="Report not found")
@@ -470,7 +534,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         else:
             path, body, media = row.get("html_path", ""), row.get("html", ""), "text/html"
             filename = row.get("filename_html") or f"report-{report_id}.html"
-        p = Path(path) if path else None
+        p = _contained_file_path(app.state.settings.out_dir, path)
         if p is not None and p.is_file():
             return FileResponse(p, media_type=media, filename=filename)
         if body:
@@ -478,19 +542,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         raise HTTPException(status_code=404, detail=f"No {format} content stored for this report")
 
     @app.delete("/api/reports/{report_id}")
-    def delete_report(report_id: int) -> dict:
+    def delete_report(report_id: int, request: Request) -> dict:
+        _require_auth(app.state.settings, request)
         row = _store().get_report(report_id)
         if row is None:
             raise HTTPException(status_code=404, detail="Report not found")
-        _store().delete_report(report_id)
+        deleted = _store().delete_report(report_id)
         for key in ("md_path", "html_path"):
-            p = Path(row.get(key) or "")
-            if p.is_file():
+            p = _contained_file_path(app.state.settings.out_dir, row.get(key) or "")
+            if p is not None and p.is_file():
                 try:
                     p.unlink()
                 except OSError:
                     pass
-        return {"deleted": True, "id": report_id}
+        return {"deleted": bool(deleted), "id": report_id}
 
     return app
 

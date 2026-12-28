@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 from .config import Settings
 from .state import ReportState
@@ -167,10 +168,105 @@ def _inject_heading_ids(html_body: str) -> str:
     return re.sub(r"^(<h[1-3]>)(.*?)(</h[1-3]>)", repl, html_body, flags=re.MULTILINE)
 
 
+_ALLOWED_HTML_TAGS = {
+    "h1", "h2", "h3", "h4", "h5", "h6", "p", "div", "span", "blockquote",
+    "ul", "ol", "li", "strong", "em", "b", "i", "code", "pre", "hr", "br",
+    "table", "thead", "tbody", "tr", "th", "td", "a",
+}
+_ALLOWED_HTML_ATTRS = {
+    "h1": {"id"}, "h2": {"id"}, "h3": {"id"}, "h4": {"id"}, "h5": {"id"}, "h6": {"id"},
+    "a": {"href", "title"},
+    "code": {"class"},
+    "th": {"colspan", "rowspan"}, "td": {"colspan", "rowspan"},
+}
+_DANGEROUS_HTML_TAGS = {
+    "script", "style", "iframe", "frame", "frameset", "object", "embed",
+    "form", "input", "button", "textarea", "select", "option", "meta", "link",
+    "base", "svg", "math", "img", "video", "audio", "source", "canvas", "template",
+    "noscript",
+}
+_SAFE_HREF_SCHEMES = {"http", "https", "mailto"}
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_SAFE_CODE_CLASS_RE = re.compile(r"^(language-)?[A-Za-z0-9_-]+$")
+
+
+def _safe_href(href: str) -> bool:
+    href = (href or "").strip()
+    if href.startswith("#"):
+        return True
+    try:
+        parsed = urlparse(href)
+    except ValueError:
+        return False
+    return parsed.scheme.lower() in _SAFE_HREF_SCHEMES
+
+
+def _sanitize_html_fragment(html_body: str) -> str:
+    """Allowlist-sanitize rendered report HTML (defends against raw HTML/JS
+    injected through untrusted LLM or web content).
+    """
+    from lxml import html as lxml_html
+
+    try:
+        root = lxml_html.fromstring(f"<div>{html_body}</div>")
+    except Exception:  # noqa: BLE001 - malformed HTML: escape rather than trust
+        return _escape_html(html_body)
+
+    elements = list(root.iterdescendants())
+    for el in elements:
+        parent = el.getparent()
+        if parent is None:
+            continue
+        tag = el.tag.lower() if isinstance(el.tag, str) else None
+        if tag is None:
+            # Comments / processing instructions: drop safely.
+            tail = el.tail
+            if tail:
+                prev = el.getprevious()
+                if prev is not None:
+                    prev.tail = (prev.tail or "") + tail
+                else:
+                    parent.text = (parent.text or "") + tail
+            parent.remove(el)
+            continue
+        if tag in _DANGEROUS_HTML_TAGS:
+            tail = el.tail
+            if tail:
+                prev = el.getprevious()
+                if prev is not None:
+                    prev.tail = (prev.tail or "") + tail
+                else:
+                    parent.text = (parent.text or "") + tail
+            parent.remove(el)
+            continue
+        if tag not in _ALLOWED_HTML_TAGS:
+            el.drop_tag()
+            continue
+        allowed = _ALLOWED_HTML_ATTRS.get(tag, set())
+        for key in list(el.attrib):
+            lower = key.lower()
+            value = el.attrib[key]
+            if lower not in allowed:
+                del el.attrib[key]
+            elif lower == "href" and not _safe_href(value):
+                del el.attrib[key]
+            elif lower == "id" and not _SAFE_ID_RE.match(value):
+                del el.attrib[key]
+            elif lower == "class" and tag == "code" and not _SAFE_CODE_CLASS_RE.match(value):
+                del el.attrib[key]
+    serialized = lxml_html.tostring(root, encoding="unicode")
+    wrapper_prefix = "<div>"
+    wrapper_suffix = "</div>"
+    if serialized.startswith(wrapper_prefix) and serialized.endswith(wrapper_suffix):
+        return serialized[len(wrapper_prefix): -len(wrapper_suffix)]
+    return serialized
+
+
 def markdown_to_html(md: str, title: str = "Report") -> str:
     import markdown
 
-    body = markdown.markdown(md, extensions=["tables", "sane_lists"])
+    raw_body = markdown.markdown(md, extensions=["tables", "sane_lists", "fenced_code"])
+    body = _sanitize_html_fragment(raw_body)
     body = _inject_heading_ids(body)
     html_title = _escape_html(title.strip() or "Report")
     return (
