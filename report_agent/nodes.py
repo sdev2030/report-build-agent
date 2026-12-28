@@ -168,14 +168,15 @@ def research_node(state: ReportState, settings: Settings) -> dict:
                         if m.tool_calls:
                             for tc in m.tool_calls:
                                 _say(f"  -> tool {tc.get('name', '?')}: {str(tc.get('args', ''))[:110]}")
+                        elif m.content:
+                            # Final assistant message with no tool calls = the brief.
+                            brief_text = content_text(m).strip()
+                            if brief_text:
+                                last_brief = brief_text
                     elif isinstance(m, ToolMessage):
                         note = str(m.content)[:800]
                         tool_notes.append(f"[{getattr(m, 'name', 'tool')}]: {note}")
                         _say(f"  <- {getattr(m, 'name', 'tool')}: {note[:90]}")
-                        if getattr(m, "tool_call_id", None) is not None and m.content:
-                            pass
-                    elif isinstance(m, AIMessage) and not m.tool_calls and m.content:
-                        last_brief = content_text(m)
     except Exception as exc:  # noqa: BLE001 - degrade, don't crash the pipeline
         _note(errors, f"research agent stopped early: {type(exc).__name__}: {str(exc)[:200]}")
         _say(f"  !! research agent error: {exc}")
