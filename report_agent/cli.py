@@ -93,11 +93,13 @@ def _announce(node: str, update: dict, quiet: bool, interactive: bool = False) -
         print(phases.get(node, f"[..] {node}"))
 
 
-def _interactive_review(sections: list[dict], cfg: dict, graph) -> None:
+def _interactive_review(sections: list[dict], cfg: dict, graph) -> bool:
     """Prompt the user to review drafted sections before final compilation.
 
     Runs inside the worker thread after the graph has been interrupted at the
-    ``human_review`` node.  Resumes the graph with a ``Command(resume=...)``.
+    ``human_review`` node. Resumes the graph with a ``Command(resume=...)``.
+    Returns True when the pipeline was resumed (approve/edit), False when the
+    reviewer cancelled/rejected the report.
     """
     from langgraph.types import Command
 
@@ -119,11 +121,11 @@ def _interactive_review(sections: list[dict], cfg: dict, graph) -> None:
         choice = input("Decision [a/e/q]: ").strip().lower()
         if choice in ("a", "approve", ""):
             graph.invoke(Command(resume={"action": "approve"}), cfg)
-            return
+            return True
         if choice in ("q", "quit", "cancel"):
             print("Aborted: review rejected, pipeline stopped.")
             graph.invoke(Command(resume={"action": "reject"}), cfg)
-            return
+            return False
         if choice in ("e", "edit"):
             idx_input = input("Section index (0-based) to edit: ").strip()
             try:
@@ -148,7 +150,7 @@ def _interactive_review(sections: list[dict], cfg: dict, graph) -> None:
                 ),
                 cfg,
             )
-            return
+            return True
         print("Invalid choice. Enter a, e, or q.")
 
 
@@ -189,7 +191,10 @@ def main(argv: list[str] | None = None) -> int:
         for chunk in graph.stream({"topic": args.topic}, cfg, stream_mode="updates"):
             if "__interrupt__" in chunk:
                 interrupt_val = chunk["__interrupt__"][0].value
-                _interactive_review(interrupt_val.get("sections") or [], cfg, graph)
+                resumed = _interactive_review(interrupt_val.get("sections") or [], cfg, graph)
+                if not resumed:
+                    print("Report cancelled during human review.", file=sys.stderr)
+                    return 2
                 # After resume, continue streaming the remaining nodes
                 for chunk2 in graph.stream(None, cfg, stream_mode="updates"):
                     for node, update in chunk2.items():

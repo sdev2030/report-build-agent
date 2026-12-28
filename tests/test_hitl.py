@@ -13,8 +13,11 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+from langgraph.graph import END
+
+from report_agent import cli
 from report_agent.config import Settings
-from report_agent.graph import build_report_graph
+from report_agent.graph import build_report_graph, route_after_review
 from report_agent.nodes import human_review_node
 from report_agent.state import _merge_sections
 
@@ -94,7 +97,64 @@ class TestHumanReviewNode:
         with patch("report_agent.nodes.interrupt", return_value="approve"):
             out = human_review_node(state, _settings())
         assert out["review_feedback"] == ""
+        assert out["review_rejected"] is False
         assert "sections" not in out
+
+    def test_reject_terminates_with_flag(self):
+        state = {"sections": SECTIONS, "outline": {}}
+        with patch(
+            "report_agent.nodes.interrupt",
+            return_value={"action": "reject", "feedback": "needs work"},
+        ):
+            out = human_review_node(state, _settings())
+        assert out["review_rejected"] is True
+        assert out["review_feedback"] == "needs work"
+        assert "sections" not in out
+        assert any("rejected" in e for e in out["errors"])
+
+    def test_unknown_action_fails_closed(self):
+        state = {"sections": SECTIONS, "outline": {}}
+        with patch("report_agent.nodes.interrupt", return_value={"action": "bogus"}):
+            out = human_review_node(state, _settings())
+        assert out["review_rejected"] is True
+        assert any("invalid action" in e for e in out["errors"])
+
+    def test_invalid_and_unknown_section_edits_are_reported(self):
+        state = {"sections": SECTIONS, "outline": {}}
+        decision = {
+            "action": "edit",
+            "sections": [
+                {"index": "bad", "body": "x"},
+                {"index": 99, "body": "ignored"},
+                {"index": 1, "body": "new B"},
+            ],
+        }
+        with patch("report_agent.nodes.interrupt", return_value=decision):
+            out = human_review_node(state, _settings())
+        assert out["sections"][1]["body"] == "new B"
+        assert any("invalid section index" in e for e in out["errors"])
+        assert any("unknown section index" in e for e in out["errors"])
+
+
+def test_route_after_review():
+    assert route_after_review({"review_rejected": True}) == END
+    assert route_after_review({"review_rejected": False}) == "synthesize_summary"
+    assert route_after_review({}) == "synthesize_summary"
+
+
+def test_cli_reject_returns_false_and_resumes_reject(monkeypatch):
+    invoked = []
+
+    class FakeGraph:
+        def invoke(self, command, cfg):
+            invoked.append(command.resume)
+
+    answers = iter(["q"])
+    monkeypatch.setattr("builtins.input", lambda *_: next(answers))
+    sections = [{"heading": "A", "body": "body", "index": 0}]
+    result = cli._interactive_review(sections, {}, FakeGraph())
+    assert result is False
+    assert invoked == [{"action": "reject"}]
 
 
 class TestMergeSectionsReducer:

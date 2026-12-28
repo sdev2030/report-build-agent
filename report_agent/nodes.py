@@ -519,6 +519,8 @@ def human_review_node(state: ReportState, settings: Settings) -> dict:
         {"action": "approve"}                          -> proceed as-is
         {"action": "edit", "sections": [{"index": i, "body": ...}, ...]}
                                                          -> apply edits
+        {"action": "reject"}                           -> terminate the graph
+                                                         without writing a report
 
     Sections are returned as the *full* ordered list so the index-based
     `_merge_sections` reducer replaces edited bodies in place.
@@ -533,24 +535,47 @@ def human_review_node(state: ReportState, settings: Settings) -> dict:
         }
     )
 
-    out: dict = {"review_feedback": ""}
+    out: dict = {"review_feedback": "", "review_rejected": False}
     errors: list[str] = []
     if isinstance(decision, dict):
         if decision.get("feedback"):
             out["review_feedback"] = str(decision["feedback"]).strip()
-        edited = decision.get("sections") or []
-        edits = {
-            int(e["index"]): str(e.get("body", "")).strip()
-            for e in edited
-            if isinstance(e, dict) and "index" in e and "body" in e
-        }
-        if edits:
-            updated = []
-            for sec in sections:
-                idx = sec.get("index")
-                updated.append({**sec, "body": edits[idx]} if idx in edits else sec)
-            out["sections"] = updated
-            _note(errors, f"human review: {len(edits)} section(s) edited by reviewer")
+        action = str(decision.get("action") or "approve").strip().lower()
+        if action == "reject":
+            out["review_rejected"] = True
+            _note(errors, "human review rejected the report")
+        elif action not in ("approve", "edit"):
+            out["review_rejected"] = True
+            _note(errors, f"human review invalid action {action!r}; rejecting report")
+        else:
+            edited = decision.get("sections") or []
+            edits: dict[int, str] = {}
+            for e in edited:
+                if not isinstance(e, dict) or "index" not in e or "body" not in e:
+                    continue
+                try:
+                    idx = int(e["index"])
+                except (TypeError, ValueError):
+                    _note(errors, f"human review ignored invalid section index {e.get('index')!r}")
+                    continue
+                edits[idx] = str(e.get("body") or "").strip()
+            if edits:
+                known = {sec.get("index") for sec in sections if isinstance(sec.get("index"), int)}
+                updated = []
+                applied = 0
+                for sec in sections:
+                    idx = sec.get("index")
+                    if isinstance(idx, int) and idx in edits:
+                        updated.append({**sec, "body": edits[idx]})
+                        applied += 1
+                    else:
+                        updated.append(sec)
+                out["sections"] = updated
+                _note(errors, f"human review: {applied} section(s) edited by reviewer")
+                unknown = set(edits) - known
+                if unknown:
+                    _note(errors, f"human review ignored unknown section index(es): {sorted(unknown)}")
+    out["errors"] = errors
     _say(f"human review decision: {str(decision)[:120]}")
     return out
 

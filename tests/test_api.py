@@ -287,6 +287,75 @@ def test_unknown_report_404(client):
     assert client.get("/api/reports/99999/download").status_code == 404
 
 
+def _install_awaiting_task(app, task_id: str = "review-task") -> dict:
+    task = app_module._new_task(task_id, "review topic")
+    task["status"] = "awaiting_review"
+    task["started_at"] = "now"
+    task["phase"] = "review"
+    task["sections_total"] = 1
+    task["sections_done"] = 1
+    app.state.tasks[task_id] = task
+    return task
+
+
+class _FakeReviewGraph:
+    def __init__(self, values: dict):
+        self.values = values
+        self.resumes: list[dict] = []
+
+    def invoke(self, command, cfg):
+        self.resumes.append(command.resume)
+
+    def get_state(self, cfg):
+        import types
+
+        return types.SimpleNamespace(values=self.values)
+
+
+def test_review_validation(client):
+    assert client.post("/api/tasks/unknown/review", json={"action": "bogus"}).status_code == 422
+    assert client.post(
+        "/api/tasks/unknown/review",
+        json={"action": "edit", "sections": [{"index": -1, "body": "x"}]},
+    ).status_code == 422
+    assert client.post(
+        "/api/tasks/unknown/review",
+        json={"action": "edit", "sections": [{"index": 0, "body": ""}]},
+    ).status_code == 422
+
+
+def test_review_approve_completes_task(client):
+    app = client.app
+    task = _install_awaiting_task(app, "approve-task")
+    fake_graph = _FakeReviewGraph({"report_id": 7, "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}})
+    app.state.graphs["approve-task"] = (fake_graph, {"configurable": {"thread_id": "approve-task"}})
+
+    r = client.post("/api/tasks/approve-task/review", json={"action": "approve", "feedback": "ok"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["status"] == "completed"
+    assert body["report_id"] == 7
+    assert body["token_usage"]["total_tokens"] == 5
+    assert fake_graph.resumes == [{"action": "approve", "feedback": "ok"}]
+    assert "approve-task" not in app.state.graphs
+
+
+def test_review_reject_resumes_graph_and_fails_task(client):
+    app = client.app
+    task = _install_awaiting_task(app, "reject-task")
+    fake_graph = _FakeReviewGraph({"review_rejected": True, "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}})
+    app.state.graphs["reject-task"] = (fake_graph, {"configurable": {"thread_id": "reject-task"}})
+
+    r = client.post("/api/tasks/reject-task/review", json={"action": "reject", "feedback": "bad"})
+    assert r.status_code == 200
+    assert r.json()["status"] == "rejected"
+    assert fake_graph.resumes == [{"action": "reject", "feedback": "bad"}]
+    assert task["status"] == "failed"
+    assert task["error"] == "Rejected by reviewer"
+    assert task["token_usage"]["total_tokens"] == 2
+    assert "reject-task" not in app.state.graphs
+
+
 def test_real_worker_builds_settings_overrides(tmp_path, monkeypatch):
     """The *real* worker must honor request overrides (sections/out_dir/db)."""
     seen = {}

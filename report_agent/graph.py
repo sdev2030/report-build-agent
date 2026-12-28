@@ -88,6 +88,11 @@ def route_after_outline(state: ReportState, settings: Settings):
     return sends
 
 
+def route_after_review(state: ReportState):
+    """Terminate the graph if the reviewer rejected the report."""
+    return END if state.get("review_rejected") else "synthesize_summary"
+
+
 def build_report_graph(settings: Settings, *, interactive: bool = False):
     """Compile the report-generation graph for the given settings.
 
@@ -125,7 +130,11 @@ def build_report_graph(settings: Settings, *, interactive: bool = False):
             "human_review", partial(human_review_node, settings=settings)
         )
         graph.add_edge("write_section", "human_review")
-        graph.add_edge("human_review", "synthesize_summary")
+        graph.add_conditional_edges(
+            "human_review",
+            route_after_review,
+            ["synthesize_summary", END],
+        )
     else:
         graph.add_edge("write_section", "synthesize_summary")
 

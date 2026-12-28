@@ -93,10 +93,17 @@ class TaskState(BaseModel):
     )
 
 
+class SectionEdit(BaseModel):
+    index: int = Field(..., ge=0, description="Zero-based outline section index")
+    body: str = Field(..., min_length=1, description="Replacement section body")
+
+
 class ReviewDecision(BaseModel):
-    action: str = Field("approve", description="'approve' to continue, 'reject' to cancel")
+    action: Literal["approve", "edit", "reject"] = Field(
+        "approve", description="'approve' to continue, 'edit' to apply edits, 'reject' to cancel"
+    )
     feedback: str = Field("", description="Optional reviewer notes")
-    sections: list[dict] | None = Field(
+    sections: list[SectionEdit] | None = Field(
         None, description="Optional section edits: [{index, body}]"
     )
 
@@ -401,49 +408,55 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         """Resume an interactive report task after human review."""
         with app.state.tasks_lock:
             task = app.state.tasks.get(task_id)
+            entry = app.state.graphs.get(task_id)
         if task is None:
             raise HTTPException(status_code=404, detail="Unknown task_id")
         if task["status"] != "awaiting_review":
             raise HTTPException(status_code=409, detail=f"Task is not awaiting review (status={task['status']})")
-        entry = app.state.graphs.get(task_id)
         if entry is None:
             raise HTTPException(status_code=409, detail="Graph state not available")
         graph, cfg = entry
 
         decision: dict = {"action": body.action, "feedback": body.feedback}
-        if body.action == "reject":
-            task["status"] = "failed"
-            task["error"] = "Rejected by reviewer"
-            task["finished_at"] = _now()
-            _log(task, "rejected by reviewer")
-            del app.state.graphs[task_id]
-            return {"status": "rejected", "task_id": task_id}
-
         if body.sections:
-            decision["sections"] = body.sections
+            decision["sections"] = [s.model_dump() for s in body.sections]
 
         try:
             graph.invoke(Command(resume=decision), cfg)
         except Exception as exc:  # noqa: BLE001
-            task["status"] = "failed"
-            task["error"] = f"{type(exc).__name__}: {exc}"
-            task["finished_at"] = _now()
-            _log(task, f"FAILED during resume: {task['error']}")
-            del app.state.graphs[task_id]
+            with app.state.tasks_lock:
+                task["status"] = "failed"
+                task["error"] = f"{type(exc).__name__}: {exc}"
+                task["finished_at"] = _now()
+                _log(task, f"FAILED during resume: {task['error']}")
+                app.state.graphs.pop(task_id, None)
             raise HTTPException(status_code=500, detail=str(exc))
 
         # Update task with final state
         try:
-            final_state = graph.get_state(cfg).values
+            final_state = graph.get_state(cfg).values or {}
+        except Exception:  # noqa: BLE001
+            final_state = {}
+
+        if final_state.get("review_rejected"):
+            with app.state.tasks_lock:
+                task["status"] = "failed"
+                task["error"] = "Rejected by reviewer"
+                task["finished_at"] = _now()
+                if final_state.get("usage"):
+                    task["token_usage"] = final_state["usage"]
+                _log(task, "rejected by reviewer")
+                app.state.graphs.pop(task_id, None)
+            return {"status": "rejected", "task_id": task_id}
+
+        with app.state.tasks_lock:
             task["report_id"] = final_state.get("report_id")
             if final_state.get("usage"):
                 task["token_usage"] = final_state["usage"]
-        except Exception:  # noqa: BLE001
-            pass
-        task["status"] = "completed"
-        task["finished_at"] = _now()
-        _log(task, f"review approved, pipeline resumed by {body.action}")
-        del app.state.graphs[task_id]
+            task["status"] = "completed"
+            task["finished_at"] = _now()
+            _log(task, f"review {body.action}, pipeline resumed")
+            app.state.graphs.pop(task_id, None)
         return _task_response(task)
 
     @app.get("/api/reports/{report_id}/download")

@@ -98,3 +98,4 @@ class ReportState(TypedDict, total=False):
     usage: Annotated[dict, _merge_usage]
     # human-in-the-loop: notes/edits supplied on resume after an interrupt
     review_feedback: str
+    review_rejected: bool
