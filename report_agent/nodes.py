@@ -35,7 +35,7 @@ from . import prompts
 from .citations import SourceRegistry, validate_citations
 from .config import Settings
 from .json_utils import extract_json
-from .llm import content_text, get_llm, get_llm_with_fallback
+from .llm import content_text, get_llm_with_fallback
 from .persistence import ReportStore
 from .report import order_sections, render_markdown, report_title, write_report_files
 from .state import ReportState
@@ -190,7 +190,7 @@ def research_node(state: ReportState, settings: Settings) -> dict:
         _say("distilling partial research material into a structured brief")
         distilled = ""
         try:
-            llm2 = get_llm(settings)
+            llm2 = get_llm_with_fallback(settings)
             resp = llm2.invoke(
                 [
                     SystemMessage(prompts.DISTILL_SYSTEM),

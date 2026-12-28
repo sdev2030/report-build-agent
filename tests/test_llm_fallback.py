@@ -9,6 +9,7 @@ import pytest
 from report_agent.config import Settings
 from report_agent.llm import (
     _FallbackChatModel,
+    _FallbackRunnable,
     _is_connection_error,
     get_llm,
     get_llm_with_fallback,
@@ -92,3 +93,72 @@ class TestFallbackChatModel:
         client._fallback.invoke.side_effect = ConnectionError("fallback down")
         with pytest.raises(ConnectionError, match="fallback down"):
             client.invoke([])
+
+    def test_bind_tools_wraps_both_clients(self):
+        client = self._make_client()
+        client._primary.bind_tools.return_value = MagicMock()
+        client._fallback.bind_tools.return_value = MagicMock()
+        bound = client.bind_tools(["tool"], tool_choice="auto")
+        assert isinstance(bound, _FallbackRunnable)
+        client._primary.bind_tools.assert_called_once_with(["tool"], tool_choice="auto")
+        client._fallback.bind_tools.assert_called_once_with(["tool"], tool_choice="auto")
+
+        bound._primary.invoke.side_effect = ConnectionError("primary down")
+        bound._fallback.invoke.return_value = "fallback-bound-response"
+        assert bound.invoke([]) == "fallback-bound-response"
+        bound._fallback.invoke.assert_called_once_with([])
+
+    def test_ainvoke_falls_back(self):
+        import asyncio
+
+        client = self._make_client()
+
+        async def primary_ainvoke(*args, **kwargs):
+            raise ConnectionError("down")
+
+        async def fallback_ainvoke(*args, **kwargs):
+            return "async-fallback"
+
+        client._primary.ainvoke = primary_ainvoke
+        client._fallback.ainvoke = fallback_ainvoke
+        assert asyncio.run(client.ainvoke([])) == "async-fallback"
+
+    def test_stream_falls_back_before_first_chunk(self):
+        client = self._make_client()
+        client._primary.stream.side_effect = ConnectionError("down")
+        client._fallback.stream.return_value = iter(["chunk1", "chunk2"])
+        assert list(client.stream([])) == ["chunk1", "chunk2"]
+
+    def test_astream_falls_back(self):
+        import asyncio
+
+        client = self._make_client()
+
+        async def primary_astream(*args, **kwargs):
+            raise ConnectionError("down")
+            yield  # pragma: no cover
+
+        async def fallback_astream(*args, **kwargs):
+            yield "async-chunk"
+
+        client._primary.astream = primary_astream
+        client._fallback.astream = fallback_astream
+
+        async def collect():
+            return [chunk async for chunk in client.astream([])]
+
+        assert asyncio.run(collect()) == ["async-chunk"]
+
+
+class TestConnectionErrorDetection:
+    def test_wrapped_connection_cause(self):
+        class ConnectError(Exception):
+            pass
+
+        try:
+            try:
+                raise ConnectError("refused")
+            except ConnectError as inner:
+                raise RuntimeError("wrapped") from inner
+        except RuntimeError as outer:
+            assert _is_connection_error(outer) is True

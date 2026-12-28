@@ -49,16 +49,16 @@ def _settings() -> Settings:
 
 
 def _run_research(chunks, distill_response=None):
-    """Run research_node with fake agent/LLM and return (output, mocks)."""
+    """Run research_node with fake agent/LLM and return (output, llm_mock)."""
     agent = _StreamAgent(chunks)
-    distill_llm = MagicMock()
-    distill_llm.invoke.return_value = distill_response or _FakeResponse("")
+    fake_llm = MagicMock()
+    fake_llm.invoke.return_value = distill_response or _FakeResponse("")
 
-    with patch.object(nodes, "get_llm_with_fallback", return_value=MagicMock()), patch.object(
+    with patch.object(nodes, "get_llm_with_fallback", return_value=fake_llm), patch.object(
         nodes, "create_agent", lambda *a, **k: agent
-    ), patch.object(nodes, "get_llm", return_value=distill_llm):
+    ):
         out = nodes.research_node({"topic": "test topic"}, _settings())
-    return out, distill_llm
+    return out, fake_llm
 
 
 def test_final_brief_captured_without_distillation():
@@ -83,28 +83,29 @@ def test_recursion_cutoff_distills_partial_tool_notes():
         {"model": {"messages": [_tool_call_message()]}},
         {"tools": {"messages": [_tool_message("partial result")]}},
     ]
-    distill_llm = MagicMock()
-    distill_llm.invoke.return_value = _FakeResponse(
+    fake_llm = MagicMock()
+    fake_llm.invoke.return_value = _FakeResponse(
         "DISTILLED BRIEF",
         {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
     )
     agent = _StreamAgent(chunks)
 
-    with patch.object(nodes, "get_llm_with_fallback", return_value=MagicMock()), patch.object(
-        nodes, "create_agent", lambda *a, **k: agent
-    ), patch.object(nodes, "get_llm", return_value=distill_llm):
-        # Simulate cutoff after tool messages.
-        def raising_stream(*args, **kwargs):
-            yield chunks[0]
-            yield chunks[1]
-            raise RuntimeError("recursion limit reached")
+    def raising_stream(*args, **kwargs):
+        yield chunks[0]
+        yield chunks[1]
+        raise RuntimeError("recursion limit reached")
 
-        agent.stream = raising_stream
+    agent.stream = raising_stream
+
+    with patch.object(nodes, "get_llm_with_fallback", return_value=fake_llm), patch.object(
+        nodes, "create_agent", lambda *a, **k: agent
+    ):
         out = nodes.research_node({"topic": "test topic"}, _settings())
 
     assert out["research_brief"] == "DISTILLED BRIEF"
     assert any("research agent stopped early" in e for e in out["errors"])
     assert out["usage"]["total_tokens"] == 5
+    fake_llm.invoke.assert_called_once()
 
 
 def test_no_brief_and_no_tool_notes_uses_fallback_message():

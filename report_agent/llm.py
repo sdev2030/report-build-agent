@@ -20,6 +20,15 @@ from .config import Settings
 logger = logging.getLogger(__name__)
 
 
+def _thinking_kwargs(settings: Settings) -> dict:
+    """Extra request body kwargs to disable reasoning mode when requested."""
+    if settings.enable_thinking:
+        return {}
+    # Suppress reasoning mode so structured generation stays clean and fast.
+    # Verified against the local DeepSeek-V4.1 endpoint.
+    return {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
+
+
 def get_llm(
     settings: Settings,
     *,
@@ -27,11 +36,7 @@ def get_llm(
     max_tokens: int | None = None,
 ) -> ChatOpenAI:
     """Create a ChatOpenAI client pointed at the local model endpoint."""
-    kwargs: dict = {}
-    if not settings.enable_thinking:
-        # Suppress reasoning mode so structured generation stays clean and
-        # fast. Verified against the local DeepSeek-V4.1 endpoint.
-        kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+    kwargs = _thinking_kwargs(settings)
     return ChatOpenAI(
         base_url=settings.base_url,
         api_key=settings.api_key or "tensorfold",
@@ -71,50 +76,227 @@ def get_llm_with_fallback(
         max_tokens=max_tokens or settings.max_tokens,
         timeout=settings.llm_timeout_s,
         max_retries=settings.llm_max_retries,
+        **_thinking_kwargs(settings),
     )
-    if not settings.enable_thinking:
-        fallback.extra_body = {"chat_template_kwargs": {"enable_thinking": False}}
 
     return _FallbackChatModel(primary, fallback)
 
 
+class _FallbackRunnable:
+    """Wrap a primary/fallback runnable pair with transparent failover.
+
+    Used for bound tool-calling models returned by ``bind_tools`` so fallback
+    applies to ReAct research turns as well as plain chat calls.
+    """
+
+    def __init__(self, primary: Any, fallback: Any) -> None:
+        self._primary = primary
+        self._fallback = fallback
+
+    def _invoke_one(self, runnable: Any, inp: Any, config: Any, kwargs: dict) -> Any:
+        if config is None:
+            return runnable.invoke(inp, **kwargs)
+        return runnable.invoke(inp, config, **kwargs)
+
+    async def _ainvoke_one(self, runnable: Any, inp: Any, config: Any, kwargs: dict) -> Any:
+        if config is None:
+            return await runnable.ainvoke(inp, **kwargs)
+        return await runnable.ainvoke(inp, config, **kwargs)
+
+    def invoke(self, inp: Any, config: Any = None, **kwargs: Any) -> Any:
+        try:
+            return self._invoke_one(self._primary, inp, config, kwargs)
+        except Exception as exc:  # noqa: BLE001
+            if _is_connection_error(exc):
+                logger.warning(
+                    "Primary LLM endpoint failed (%s); falling back to %s",
+                    type(exc).__name__,
+                    getattr(self._fallback, "openai_api_base", "fallback"),
+                )
+                return self._invoke_one(self._fallback, inp, config, kwargs)
+            raise
+
+    async def ainvoke(self, inp: Any, config: Any = None, **kwargs: Any) -> Any:
+        try:
+            return await self._ainvoke_one(self._primary, inp, config, kwargs)
+        except Exception as exc:  # noqa: BLE001
+            if _is_connection_error(exc):
+                logger.warning(
+                    "Primary LLM endpoint failed (%s); falling back to %s",
+                    type(exc).__name__,
+                    getattr(self._fallback, "openai_api_base", "fallback"),
+                )
+                return await self._ainvoke_one(self._fallback, inp, config, kwargs)
+            raise
+
+    def stream(self, inp: Any, config: Any = None, **kwargs: Any):
+        emitted = False
+        try:
+            iterator = self._primary.stream(inp, config, **kwargs) if config is not None else self._primary.stream(inp, **kwargs)
+            for chunk in iterator:
+                emitted = True
+                yield chunk
+        except Exception as exc:  # noqa: BLE001
+            if emitted or not _is_connection_error(exc):
+                raise
+            logger.warning(
+                "Primary LLM stream failed (%s); falling back to %s",
+                type(exc).__name__,
+                getattr(self._fallback, "openai_api_base", "fallback"),
+            )
+            iterator = self._fallback.stream(inp, config, **kwargs) if config is not None else self._fallback.stream(inp, **kwargs)
+            yield from iterator
+
+    async def astream(self, inp: Any, config: Any = None, **kwargs: Any):
+        emitted = False
+        try:
+            iterator = self._primary.astream(inp, config, **kwargs) if config is not None else self._primary.astream(inp, **kwargs)
+            async for chunk in iterator:
+                emitted = True
+                yield chunk
+        except Exception as exc:  # noqa: BLE001
+            if emitted or not _is_connection_error(exc):
+                raise
+            logger.warning(
+                "Primary LLM stream failed (%s); falling back to %s",
+                type(exc).__name__,
+                getattr(self._fallback, "openai_api_base", "fallback"),
+            )
+            iterator = self._fallback.astream(inp, config, **kwargs) if config is not None else self._fallback.astream(inp, **kwargs)
+            async for chunk in iterator:
+                yield chunk
+
+    def bind(self, **kwargs: Any) -> "_FallbackRunnable":
+        primary_bound = self._primary.bind(**kwargs)
+        fallback_bound = self._fallback.bind(**kwargs)
+        return _FallbackRunnable(primary_bound, fallback_bound)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._primary, name)
+
+
 class _FallbackChatModel:
-    """Transparent wrapper that retries on the fallback endpoint on connection errors."""
+    """Transparent wrapper that retries on the fallback endpoint on transient
+    connection/server errors for invoke, ainvoke, stream, astream, and
+    tool-bound runnables.
+    """
 
     def __init__(self, primary: ChatOpenAI, fallback: ChatOpenAI) -> None:
         self._primary = primary
         self._fallback = fallback
 
-    def invoke(self, messages: Any, **kwargs: Any) -> Any:
+    def _invoke_one(self, runnable: Any, inp: Any, config: Any, kwargs: dict) -> Any:
+        if config is None:
+            return runnable.invoke(inp, **kwargs)
+        return runnable.invoke(inp, config, **kwargs)
+
+    async def _ainvoke_one(self, runnable: Any, inp: Any, config: Any, kwargs: dict) -> Any:
+        if config is None:
+            return await runnable.ainvoke(inp, **kwargs)
+        return await runnable.ainvoke(inp, config, **kwargs)
+
+    def invoke(self, inp: Any, config: Any = None, **kwargs: Any) -> Any:
         try:
-            return self._primary.invoke(messages, **kwargs)
-        except Exception as exc:
+            return self._invoke_one(self._primary, inp, config, kwargs)
+        except Exception as exc:  # noqa: BLE001
             if _is_connection_error(exc):
                 logger.warning(
                     "Primary LLM endpoint failed (%s); falling back to %s",
-                    type(exc).__name__, self._fallback.openai_api_base,
+                    type(exc).__name__,
+                    self._fallback.openai_api_base,
                 )
-                return self._fallback.invoke(messages, **kwargs)
+                return self._invoke_one(self._fallback, inp, config, kwargs)
             raise
 
-    # Forward attribute access for anything else (e.g. .bind_tools)
+    async def ainvoke(self, inp: Any, config: Any = None, **kwargs: Any) -> Any:
+        try:
+            return await self._ainvoke_one(self._primary, inp, config, kwargs)
+        except Exception as exc:  # noqa: BLE001
+            if _is_connection_error(exc):
+                logger.warning(
+                    "Primary LLM endpoint failed (%s); falling back to %s",
+                    type(exc).__name__,
+                    self._fallback.openai_api_base,
+                )
+                return await self._ainvoke_one(self._fallback, inp, config, kwargs)
+            raise
+
+    def stream(self, inp: Any, config: Any = None, **kwargs: Any):
+        emitted = False
+        try:
+            iterator = self._primary.stream(inp, config, **kwargs) if config is not None else self._primary.stream(inp, **kwargs)
+            for chunk in iterator:
+                emitted = True
+                yield chunk
+        except Exception as exc:  # noqa: BLE001
+            if emitted or not _is_connection_error(exc):
+                raise
+            logger.warning(
+                "Primary LLM stream failed (%s); falling back to %s",
+                type(exc).__name__,
+                self._fallback.openai_api_base,
+            )
+            iterator = self._fallback.stream(inp, config, **kwargs) if config is not None else self._fallback.stream(inp, **kwargs)
+            yield from iterator
+
+    async def astream(self, inp: Any, config: Any = None, **kwargs: Any):
+        emitted = False
+        try:
+            iterator = self._primary.astream(inp, config, **kwargs) if config is not None else self._primary.astream(inp, **kwargs)
+            async for chunk in iterator:
+                emitted = True
+                yield chunk
+        except Exception as exc:  # noqa: BLE001
+            if emitted or not _is_connection_error(exc):
+                raise
+            logger.warning(
+                "Primary LLM stream failed (%s); falling back to %s",
+                type(exc).__name__,
+                self._fallback.openai_api_base,
+            )
+            iterator = self._fallback.astream(inp, config, **kwargs) if config is not None else self._fallback.astream(inp, **kwargs)
+            async for chunk in iterator:
+                yield chunk
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> _FallbackRunnable:
+        """Bind tools on both clients so ReAct tool-calling keeps failover."""
+        primary_bound = self._primary.bind_tools(tools, **kwargs)
+        fallback_bound = self._fallback.bind_tools(tools, **kwargs)
+        return _FallbackRunnable(primary_bound, fallback_bound)
+
+    def bind(self, **kwargs: Any) -> _FallbackRunnable:
+        primary_bound = self._primary.bind(**kwargs)
+        fallback_bound = self._fallback.bind(**kwargs)
+        return _FallbackRunnable(primary_bound, fallback_bound)
+
+    # Forward attribute access for anything else.
     def __getattr__(self, name: str) -> Any:
         return getattr(self._primary, name)
 
 
 def _is_connection_error(exc: BaseException) -> bool:
-    """Return True if the exception indicates a network/connection failure."""
-    # openai.APIConnectionError, openai.APITimeoutError, requests.exceptions.ConnectionError, etc.
-    exc_name = type(exc).__name__
+    """Return True if the exception indicates a transient network/server failure."""
     connection_markers = (
         "ConnectionError",
+        "ConnectError",
         "APITimeoutError",
         "APIConnectionError",
         "ConnectTimeout",
         "ReadTimeout",
-        "ConnectionError",
+        "RemoteProtocolError",
+        "TimeoutError",
+        "RateLimitError",
+        "ServiceUnavailableError",
+        "InternalServerError",
     )
-    return any(marker in exc_name for marker in connection_markers)
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if any(marker in type(cur).__name__ for marker in connection_markers):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 def content_text(message: Any) -> str:
