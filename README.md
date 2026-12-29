@@ -40,7 +40,7 @@ Key points:
   Unified quality rubric: evaluator deterministic rubric, LLM advisory score/flags and harness share weights — grounding = citation coverage 25% (2.5) + quote-backed evidence coverage 30% (3.0) + supported-cited ratio 15% (1.5), plus structure, word budget, heading, source diversity and diagnostic penalty. The unified deterministic score governs report quality; LLM is advisory. Revisions preserve human-edited sections (`REPORT_REVISE_HUMAN_EDITS=false` default); revision provenance is recorded.
   Persistence/observability: SQLite schema and API expose `claim_audit`, `report_evaluation`, `revision_rounds`, `retrieval_trace`, non-secret `settings_snapshot`, `review_metadata`, model and token usage.
   Cost/control: per-node reasoning effort (`LLM_REASONING_EFFORTS`: research=high, outline/evaluator=medium, semantic=low; drafting/critic/summary off), raised local-model budgets (`LLM_MAX_TOKENS=8192`, outline=8192, section=4096, research=16384, summary=1200, revise=4096, evaluator=12288, semantic=12288), run token/deadline guards (`RUN_TOKEN_BUDGET=500000`, `RUN_DEADLINE_S=2400`), parallel retrieval, cached bound/stream research calls, TTL LLM/web caches, provider fallback, queue/auth/CORS, SSRF/path containment, allowlist HTML sanitization.
-  Verification: 224 hermetic tests + CI compile/test workflow; offline harness (`python -m report_agent.evaluation --db reports.db`) enforces evidence coverage, retrieved-source count, source diversity, support ratio and golden regression fixtures.
+  Verification: 225 hermetic tests + CI compile/test workflow; offline harness (`python -m report_agent.evaluation --db reports.db`) enforces evidence coverage, retrieved-source count, source diversity, support ratio and golden regression fixtures.
 
 ## Quickstart (CLI)
 
@@ -194,7 +194,7 @@ report to pass the rubric threshold and all criteria; golden regression tests
 cover unverified-heavy reports and low-retrieval/low-diversity sources; exit
 code is 0 only when all benchmark topics pass.
 
-All 224 tests are hermetic — no LLM or network calls are made (semantic
+All 225 tests are hermetic — no LLM or network calls are made (semantic
 verification is disabled by default in tests). CI runs the suite plus a compile
 check via `.github/workflows/ci.yml`.
 
