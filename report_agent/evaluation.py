@@ -220,8 +220,8 @@ def evaluate_report_record(
     )
     # Unified rubric shared with the evaluator: grounding weights declared
     # provenance coverage, quote-backed evidence coverage, and support among
-    # cited claims. Saved reports with persisted evaluator rubric data reuse
-    # that score directly so harness and evaluator agree.
+    # cited claims. The harness recomputes the authoritative score from persisted
+    # metrics plus final diagnostics; the stored evaluator score is metadata only.
     computed_rubric = compute_rubric(
         audit_metrics,
         section_count_ok=section_count_ok,
@@ -230,10 +230,7 @@ def evaluate_report_record(
         unique_domains=int(source_metrics["unique_domains"]),
         diagnostic_count=len(errors),
     )
-    if stored_evaluation_score is not None:
-        breakdown = stored_rubric.get("breakdown") or computed_rubric["breakdown"]
-    else:
-        breakdown = computed_rubric["breakdown"]
+    breakdown = computed_rubric["breakdown"]
     rubric_score = computed_rubric["score"]
     rubric_grade = computed_rubric["grade"]
     rubric_source = "recomputed"

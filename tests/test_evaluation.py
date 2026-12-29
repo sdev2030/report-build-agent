@@ -247,6 +247,7 @@ def test_harness_recomputes_rubric_with_final_diagnostics():
     result = evaluate_report_record(record, Settings(), BENCHMARK_TOPICS[1])
     assert result["rubric"]["source"] == "recomputed"
     assert result["rubric"]["score"] == round(base_score - 0.1, 2)
+    assert result["rubric"]["breakdown"]["error_penalty"] == 0.1
     assert result["metrics"]["stored_evaluation_score"] == base_score
 
 
