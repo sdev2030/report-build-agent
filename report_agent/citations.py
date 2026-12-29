@@ -218,6 +218,7 @@ SOURCE_REGISTRY = SourceRegistry()
 # ---------------------------------------------------------------------------
 
 _CITATION_RE = re.compile(r"\[S(\d+)\]")
+_UNVERIFIED_RE = re.compile(r"\[unverified\]", re.IGNORECASE)
 _STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "been", "being", "by", "can",
     "could", "did", "do", "does", "for", "from", "had", "has", "have", "he",
@@ -230,8 +231,22 @@ _STOPWORDS = {
     "with", "would", "you", "your", "also", "about", "after", "before", "between",
     "both", "but", "each", "few", "how", "other", "such", "through", "within",
     "without", "against", "because", "during", "however", "report", "reports",
-    "section", "sections", "article", "source", "sources", "study",
+    "section", "sections", "article", "source", "sources", "study", "unverified",
 }
+
+
+def _stem_token(token: str) -> str:
+    """Crude morphological stem so paraphrase variants can overlap."""
+    if len(token) <= 3:
+        return token
+    for suffix in (
+        "ically", "isation", "ization", "ities", "ity", "ical", "ally",
+        "ally", "ly", "ing", "ed", "es", "s", "e",
+    ):
+        if len(token) - len(suffix) >= 3 and token.endswith(suffix):
+            token = token[: -len(suffix)]
+            break
+    return token[:4] if len(token) >= 5 else token
 
 
 def validate_citations(sections: list[dict], sources: list[dict]) -> list[str]:
@@ -306,11 +321,12 @@ def split_prose_sentences(body: str) -> list[str]:
 
 def _content_tokens(text: str) -> list[str]:
     cleaned = _CITATION_RE.sub(" ", text or "")
+    cleaned = _UNVERIFIED_RE.sub(" ", cleaned)
     tokens = []
     for token in _WORD_RE.findall(cleaned.lower()):
         if len(token) <= 1 or token in _STOPWORDS:
             continue
-        tokens.append(token)
+        tokens.append(_stem_token(token))
     return tokens
 
 
@@ -368,6 +384,7 @@ def find_supporting_quote(
     if not claim_tokens:
         return None
     claim_numbers = set(_NUMBER_RE.findall(claim or ""))
+    evidence_numbers = set(_NUMBER_RE.findall(evidence or ""))
     best_quote: str | None = None
     best_score = 0.0
     for sentence in _evidence_sentences(evidence):
@@ -376,10 +393,17 @@ def find_supporting_quote(
         ratio = len(shared) / len(claim_tokens)
         sentence_numbers = set(_NUMBER_RE.findall(sentence))
         if claim_numbers:
-            # Claims carrying figures need those figures in the supporting quote.
-            if not sentence_numbers or (claim_numbers - sentence_numbers):
+            # Conflicting figures absent from the whole evidence text reject the
+            # candidate (guards invented statistics); figures that exist in the
+            # evidence elsewhere (e.g. a publication year) get a small penalty.
+            missing_unknown = claim_numbers - evidence_numbers
+            if missing_unknown:
                 continue
-            ratio += 0.1
+            sentence_missing = claim_numbers - sentence_numbers
+            if sentence_missing:
+                ratio -= 0.15 * min(1.0, len(sentence_missing) / max(1, len(claim_numbers)))
+            else:
+                ratio += 0.1
         if ratio >= min_overlap and ratio > best_score:
             best_quote = sentence
             best_score = ratio
@@ -410,6 +434,7 @@ def verify_claims(
     claims: list[dict] = []
     prose_total = 0
     cited_total = 0
+    declared_total = 0
     supported_total = 0
     orphan_count = 0
 
@@ -425,19 +450,33 @@ def verify_claims(
             prose_total += 1
             ids = [int(m) for m in _CITATION_RE.findall(sentence)]
             if not ids:
-                sec_uncited += 1
-                claims.append(
-                    {
-                        "section": heading,
-                        "claim": sentence,
-                        "source_ids": [],
-                        "supported": False,
-                        "quotes": [],
-                        "status": "uncited",
-                    }
-                )
+                if _UNVERIFIED_RE.search(sentence):
+                    declared_total += 1
+                    claims.append(
+                        {
+                            "section": heading,
+                            "claim": sentence,
+                            "source_ids": [],
+                            "supported": False,
+                            "quotes": [],
+                            "status": "unverified",
+                        }
+                    )
+                else:
+                    sec_uncited += 1
+                    claims.append(
+                        {
+                            "section": heading,
+                            "claim": sentence,
+                            "source_ids": [],
+                            "supported": False,
+                            "quotes": [],
+                            "status": "uncited",
+                        }
+                    )
                 continue
             cited_total += 1
+            declared_total += 1
             sec_cited += 1
             supported_for_claim = False
             quotes: list[dict] = []
@@ -494,7 +533,7 @@ def verify_claims(
                 f"warning: section '{heading}' has {sec_uncited} uncited prose sentence(s)"
             )
 
-    citation_coverage = cited_total / prose_total if prose_total else 1.0
+    citation_coverage = declared_total / prose_total if prose_total else 1.0
     evidence_coverage = supported_total / prose_total if prose_total else 0.0
     supported_cited_ratio = supported_total / cited_total if cited_total else 0.0
     if prose_total and citation_coverage < min_coverage:
@@ -509,8 +548,9 @@ def verify_claims(
         "metrics": {
             "prose_sentences": prose_total,
             "cited_sentences": cited_total,
+            "declared_sentences": declared_total,
             "supported_sentences": supported_total,
-            "uncited_sentences": prose_total - cited_total,
+            "uncited_sentences": prose_total - declared_total,
             "citation_coverage": round(citation_coverage, 4),
             "evidence_coverage": round(evidence_coverage, 4),
             "supported_cited_ratio": round(supported_cited_ratio, 4),

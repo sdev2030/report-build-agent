@@ -154,6 +154,57 @@ def test_verify_claims_flags_claim_without_supporting_quote():
     assert audit["claims"][0]["status"] == "unverified"
 
 
+def test_unverified_markers_count_as_declared_provenance():
+    sections = [
+        {
+            "heading": "1. Quantum",
+            "body": (
+                "Quantum processors reached 100 qubits in 2025 [S1]. "
+                "General outlook claim from internal knowledge [unverified]."
+            ),
+        }
+    ]
+    sources = [
+        {
+            "id": 1,
+            "title": "Quantum source",
+            "url": "https://example.com/q",
+            "snippet": "",
+            "read_state": "retrieved",
+            "evidence": "Quantum processors reached 100 qubits in 2025.",
+        }
+    ]
+    audit = verify_claims(sections, sources, min_coverage=0.9)
+    metrics = audit["metrics"]
+    assert metrics["prose_sentences"] == 2
+    assert metrics["cited_sentences"] == 1
+    assert metrics["declared_sentences"] == 2
+    assert metrics["citation_coverage"] == 1.0
+    assert metrics["uncited_sentences"] == 0
+    assert metrics["evidence_coverage"] == 0.5
+    assert audit["claims"][1]["status"] == "unverified"
+    assert audit["issues"] == []
+
+
+def test_find_supporting_quote_matches_paraphrase_with_stems_and_year_context():
+    evidence = (
+        "Is Nvidia's Jensen Huang Right? Huang predicted it will be 15 to 30 years "
+        "before the technology is commercially viable. CES 2025 keynote coverage."
+    )
+    claim = (
+        "Jensen Huang predicted January 2025 quantum computing would be 15 to 30 "
+        "years from commercial viability [S1]."
+    )
+    quote = find_supporting_quote(claim, evidence, min_overlap=0.35)
+    assert quote == (
+        "Huang predicted it will be 15 to 30 years before the technology is "
+        "commercially viable."
+    )
+    # A figure absent from the whole evidence text is still rejected.
+    invented = claim.replace("15 to 30", "999")
+    assert find_supporting_quote(invented, evidence, min_overlap=0.35) is None
+
+
 def test_verify_claims_coverage_gate():
     sections = [
         {

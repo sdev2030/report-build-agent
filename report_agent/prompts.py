@@ -209,8 +209,8 @@ Writing requirements:
 lists where they genuinely improve readability.
 - Specific, factual, professional; no filler, no marketing tone, no hedging \
 stacks.
-- If the packet is thin for this section, write from reliable general knowledge, \
-mark unsupported claims [unverified], and avoid inventing statistics or citations.
+- Cite [S#] inline for claims supported by evidence-backed Quote entries in the packet; aim for at least 60% declared citations (inline [S#] or [unverified] markers) across prose sentences.
+- Mark claims not backed by a packet Quote as [unverified] and avoid inventing statistics or citations.
 - Output ONLY the section body in markdown."""
 
 
@@ -248,7 +248,7 @@ Draft section body:
 
 Score it from 0 to 10 on:
 - Coverage: how many of the key points are actually addressed.
-- Groundedness: claims are specific and (where the brief provided sources) cited [S#]; no invented statistics.
+- Groundedness: claims supported by evidence-backed Quote entries are cited [S#]; claims from discovery-only snippets or general knowledge are marked [unverified]; no invented statistics.
 - Length: within or near the word budget, no filler padding.
 
 Return ONLY valid JSON:

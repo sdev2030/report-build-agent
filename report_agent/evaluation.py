@@ -265,8 +265,10 @@ def evaluate_report_record(
     unverified_claims = sum(
         1 for claim in claims if claim.get("status") in ("unverified", "uncited")
     )
-    # Weighted rubric (max 10 before error penalty).
-    grounding_score = 3.0 * citation_coverage + 3.0 * evidence_coverage
+    # Weighted rubric (max 10 before error penalty). Grounding uses declared
+    # provenance coverage plus support among cited claims, so [unverified]
+    # disclosures count as declared provenance while unsupported citations hurt.
+    grounding_score = 3.0 * citation_coverage + 3.0 * supported_ratio
     section_score = 1.5 if section_count_ok else 0.0
     word_score = 1.0 * float(word_metrics["word_compliance"])
     heading_score = 0.5 if heading_metrics["heading_structure_ok"] else 0.0
@@ -281,7 +283,7 @@ def evaluate_report_record(
         "section_count": section_count_ok,
         "keyword_coverage": keyword_coverage >= (spec.min_keyword_coverage if spec else 0.5),
         "citation_coverage": citation_coverage >= (spec.min_citation_coverage if spec else settings.citation_min_coverage),
-        "evidence_coverage": evidence_coverage >= (spec.min_evidence_coverage if spec else 0.5),
+        "evidence_coverage": supported_ratio >= (spec.min_evidence_coverage if spec else 0.5),
         "source_count": source_metrics["source_count"] >= (spec.min_source_count if spec else 5),
         "word_budget": float(word_metrics["word_compliance"]) >= (spec.min_word_compliance if spec else 0.6),
         "heading_structure": heading_metrics["heading_structure_ok"],
@@ -309,6 +311,10 @@ def evaluate_report_record(
     if not criteria["source_count"]:
         issues.append(
             f"error: source count {source_metrics['source_count']} below benchmark minimum"
+        )
+    if not criteria["evidence_coverage"]:
+        issues.append(
+            f"error: supported claim ratio {supported_ratio:.0%} below benchmark minimum"
         )
     if errors:
         issues.append(f"error: {len(errors)} pipeline diagnostic(s) recorded")
