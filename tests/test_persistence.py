@@ -159,6 +159,18 @@ def test_concurrent_saves_no_lost_rows(db, tmp_path):
     store.close()
 
 
+def test_token_usage_json_roundtrip_and_list_parses(db):
+    store = ReportStore(db)
+    rid = store.save_report(
+        _record(token_usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})
+    )
+    row = store.get_report(rid)
+    assert row["token_usage"] == {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    rows = store.list_reports()
+    assert rows[0]["token_usage"] == {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    store.close()
+
+
 def test_json_text_and_parse_helpers():
     assert _json_text(None) == "[]"
     assert _json_text(["a"]) == '["a"]'

@@ -78,7 +78,19 @@ def app_env(tmp_path: Path, monkeypatch):
         max_queued_runs=8,
     )
     monkeypatch.setattr(app_module, "_worker", _fake_worker_factory())
+    monkeypatch.setattr(app_module, "_probe_model_status", _stub_probe)
     return settings
+
+
+def _stub_probe(settings: Settings) -> dict:
+    return {
+        "status": "ok",
+        "reachable": True,
+        "model_served": True,
+        "detail": "",
+        "base_url": settings.base_url,
+        "fallback_configured": bool(settings.fallback_base_url),
+    }
 
 
 @pytest.fixture()
@@ -137,9 +149,75 @@ def test_index_html_served(client, tmp_path):
 def test_post_validation(client):
     assert client.post("/api/reports", json={}).status_code == 422  # missing topic
     assert client.post("/api/reports", json={"topic": "ab"}).status_code == 422  # too short
+    assert client.post("/api/reports", json={"topic": "   "}).status_code == 422  # whitespace only
     assert client.post("/api/reports", json={"topic": "x" * 501}).status_code == 422
     assert client.post("/api/reports", json={"topic": "topic", "sections": 2}).status_code == 422
     assert client.post("/api/reports", json={"topic": "topic", "sections": 9}).status_code == 422
+
+
+def test_topic_is_stripped(client):
+    r = client.post("/api/reports", json={"topic": "  quantum trends  "})
+    assert r.status_code == 202
+    assert r.json()["topic"] == "quantum trends"
+    task = _wait_task(client, r.json()["task_id"], "completed")
+    assert task["topic"] == "quantum trends"
+
+
+def test_probe_model_status_success_and_failure(monkeypatch):
+    settings = Settings(
+        base_url="http://model.test/v1",
+        model="DeepSeek-V4.1-Flash-1214",
+        api_key="key",
+        health_probe_timeout_s=2,
+    )
+
+    class FakeResp:
+        def __init__(self, ids):
+            self._ids = ids
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"data": [{"id": i} for i in self._ids]}
+
+    monkeypatch.setattr(
+        app_module.requests,
+        "get",
+        lambda url, headers=None, timeout=None: FakeResp(["DeepSeek-V4.1-Flash-1214"]),
+    )
+    probe = app_module._probe_model_status(settings)
+    assert probe["status"] == "ok"
+    assert probe["reachable"] is True
+    assert probe["model_served"] is True
+
+    def failing_get(*args, **kwargs):
+        raise ConnectionError("connection refused")
+
+    monkeypatch.setattr(app_module.requests, "get", failing_get)
+    probe = app_module._probe_model_status(settings)
+    assert probe["status"] == "degraded"
+    assert probe["reachable"] is False
+    assert "ConnectionError" in probe["detail"]
+
+
+def test_health_reports_degraded_when_model_unreachable(client, monkeypatch):
+    def degraded_probe(settings: Settings) -> dict:
+        return {
+            "status": "degraded",
+            "reachable": False,
+            "model_served": False,
+            "detail": "ConnectionError: down",
+            "base_url": settings.base_url,
+            "fallback_configured": False,
+        }
+
+    monkeypatch.setattr(app_module, "_probe_model_status", degraded_probe)
+    body = client.get("/api/health").json()
+    assert body["status"] == "degraded"
+    assert body["llm_reachable"] is False
+    assert body["model_served"] is False
+    assert "ConnectionError" in body["llm_detail"]
 
 
 def test_post_returns_202_and_task_completes(client):
@@ -205,6 +283,30 @@ def test_multiple_posts_get_distinct_task_ids(client):
 # ---------------------------------------------------------------------------
 # Persisted reports
 # ---------------------------------------------------------------------------
+
+
+def test_report_detail_includes_token_usage(client, app_env):
+    store = ReportStore(app_env.db_path)
+    rid = store.save_report(
+        {
+            "topic": "tokens",
+            "title": "Tokens",
+            "markdown": "# Tokens",
+            "token_usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            "created_at": "2026-01-01T00:00:00",
+        }
+    )
+    store.close()
+
+    detail = client.get(f"/api/reports/{rid}").json()
+    assert detail["token_usage"] == {
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+    }
+    rows = client.get("/api/reports").json()["reports"]
+    row = next(r for r in rows if r["id"] == rid)
+    assert row["token_usage"]["total_tokens"] == 15
 
 
 def test_report_list_and_detail(client):
@@ -378,6 +480,7 @@ def test_api_token_auth(tmp_path, monkeypatch):
         api_token="secret-token",
     )
     monkeypatch.setattr(app_module, "_worker", _fake_worker_factory())
+    monkeypatch.setattr(app_module, "_probe_model_status", _stub_probe)
     auth = {"Authorization": "Bearer secret-token"}
     with TestClient(create_app(settings)) as c:
         assert c.get("/api/health").status_code == 200

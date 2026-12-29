@@ -78,6 +78,13 @@ _SUMMARY_COLUMNS = (
 )
 
 _JSON_COLUMNS = ("outline", "sections", "sources", "errors", "token_usage")
+_JSON_DEFAULTS = {
+    "outline": {},
+    "sections": [],
+    "sources": [],
+    "errors": [],
+    "token_usage": {},
+}
 
 # Per-path lock serializing the initialization phase (journal-mode switch +
 # schema DDL) so many fresh connections can't deadlock on a new DB file.
@@ -201,7 +208,14 @@ class ReportStore:
         sql = f"SELECT {cols} FROM reports ORDER BY id DESC LIMIT ? OFFSET ?"
         with self._lock:
             rows = self._conn.execute(sql, (limit, offset)).fetchall()
-        return [dict(r) for r in rows]
+        results = []
+        for row in rows:
+            item = dict(row)
+            item["token_usage"] = _parse_json(
+                item.get("token_usage") or "{}", default={}
+            )
+            results.append(item)
+        return results
 
     def get_report(self, report_id: int) -> dict | None:
         """Full row; ``None`` when the id does not exist."""
@@ -212,7 +226,9 @@ class ReportStore:
             return None
         out = dict(row)
         for col in _JSON_COLUMNS:
-            out[col] = _parse_json(out.get(col) or "[]", default=[])
+            out[col] = _parse_json(
+                out.get(col) or "", default=_JSON_DEFAULTS.get(col, [])
+            )
         return out
 
     # -- lifecycle ----------------------------------------------------------

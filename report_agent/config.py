@@ -153,6 +153,10 @@ class Settings:
     api_token: str = field(default_factory=lambda: _env("REPORT_API_TOKEN", ""))
     # Comma-separated allowed CORS origins. Empty disables cross-origin access.
     cors_origins: str = field(default_factory=lambda: _env("REPORT_CORS_ORIGINS", ""))
+    # Timeout for the /api/health model readiness probe (seconds).
+    health_probe_timeout_s: int = field(
+        default_factory=lambda: _env_int("HEALTH_PROBE_TIMEOUT_S", 2)
+    )
     # Finished/awaiting-review tasks and their in-memory graphs are pruned after
     # this many seconds (0 disables TTL pruning). Completed/failed tasks are
     # also capped by REPORT_MAX_STORED_TASKS.

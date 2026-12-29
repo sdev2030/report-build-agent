@@ -33,11 +33,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
+import requests
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse
 from langgraph.types import Command
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from report_agent import Settings, __version__, build_report_graph
 from report_agent.persistence import ReportStore
@@ -109,6 +110,41 @@ def _require_auth(settings: Settings, request: Request) -> None:
         )
 
 
+def _probe_model_status(settings: Settings) -> dict:
+    """Probe the configured OpenAI-compatible /models endpoint for readiness."""
+    base = (settings.base_url or "").rstrip("/")
+    timeout = max(1, int(settings.health_probe_timeout_s or 2))
+    headers = {}
+    if settings.api_key:
+        headers["Authorization"] = f"Bearer {settings.api_key}"
+    try:
+        resp = requests.get(f"{base}/models", headers=headers, timeout=timeout)
+        resp.raise_for_status()
+        payload = resp.json()
+        models = [
+            str(m.get("id"))
+            for m in payload.get("data", [])
+            if isinstance(m, dict) and m.get("id")
+        ]
+        model_served = settings.model in models
+        reachable = True
+        status = "ok" if model_served else "degraded"
+        detail = "" if model_served else f"model {settings.model!r} not listed in /models"
+    except Exception as exc:  # noqa: BLE001 - health must never raise
+        reachable = False
+        model_served = False
+        status = "degraded"
+        detail = f"{type(exc).__name__}: {str(exc)[:160]}"
+    return {
+        "status": status,
+        "reachable": reachable,
+        "model_served": model_served,
+        "detail": detail,
+        "base_url": settings.base_url,
+        "fallback_configured": bool(settings.fallback_base_url),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Models
 # ---------------------------------------------------------------------------
@@ -119,6 +155,16 @@ class ReportRequest(BaseModel):
     sections: int | None = Field(None, ge=3, le=8, description="Target section count (default from config)")
     out_dir: str | None = Field(None, max_length=256, description="Override output directory for this run")
     interactive: bool = Field(False, description="Pause after drafting for human review before final compile")
+
+    @field_validator("topic")
+    @classmethod
+    def _strip_and_validate_topic(cls, value: str) -> str:
+        value = value.strip()
+        if len(value) < 3:
+            raise ValueError("topic must be at least 3 characters after trimming whitespace")
+        if len(value) > 500:
+            raise ValueError("topic must be at most 500 characters after trimming whitespace")
+        return value
 
 
 class TaskState(BaseModel):
@@ -170,6 +216,7 @@ class ReportSummary(BaseModel):
     created_at: str
     md_path: str = ""
     html_path: str = ""
+    token_usage: dict = Field(default_factory=dict)
 
 
 class ReportDetail(ReportSummary):
@@ -509,15 +556,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/health")
     def health() -> dict:
         s: Settings = app.state.settings
+        probe = _probe_model_status(s)
         with app.state.tasks_lock:
             queued = sum(1 for t in app.state.tasks.values() if t["status"] == "queued")
             running = sum(1 for t in app.state.tasks.values() if t["status"] == "running")
             active_runs = app.state.active_runs
         return {
-            "status": "ok",
+            "status": probe["status"],
             "version": __version__,
             "model": s.model,
             "base_url": s.base_url,
+            "llm_reachable": probe["reachable"],
+            "model_served": probe["model_served"],
+            "llm_detail": probe["detail"],
+            "fallback_configured": probe["fallback_configured"],
             "db_path": s.db_path,
             "out_dir": s.out_dir,
             "min_sections": s.min_sections,
