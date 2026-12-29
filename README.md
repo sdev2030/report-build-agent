@@ -14,6 +14,7 @@ Built with LangChain 1.x + LangGraph 1.x. The pipeline is evidence-first:
 - An LLM semantic verifier confirms entailment using an exact-quote ledger.
 - A unified rubric governs evaluator and harness scoring.
 - Bounded revisions protect human-edited sections.
+- Interactive mode pauses after evaluation and revisions for a final human review before compilation.
 - Per-node reasoning effort, run token/deadline guards, and LLM/web response caches control cost.
 - Finished reports are stored in SQLite (structured audit/evaluation/retrieval/review metadata), served by FastAPI, and scored offline by a benchmark harness.
 
@@ -25,10 +26,10 @@ START
   -> plan_outline        validated JSON outline + per-section queries
   -> retrieve_evidence   parallel targeted search/fetch -> ranked evidence packets
   -> write_section x N   parallel grounded drafting (Send fan-out)
-  -> [human_review]      optional interrupt / approve / edit / reject (edit provenance recorded)
   -> synthesize_summary  structured full-section digest -> summary
   -> evaluate_report     unified rubric score + LLM advisory flags
   -> [revise_sections -> synthesize_summary -> evaluate_report]  bounded loop
+  -> [human_review]      optional final review / approve / edit / reject (edit provenance recorded)
   -> compile_report      deterministic + semantic claim audit + coverage gate + md/html
   -> persist_report      SQLite record: audit/eval/revisions/trace/settings/review metadata
 END
@@ -54,6 +55,13 @@ Unified quality rubric
 - Compile refreshes the score with final diagnostics. The harness recomputes the rubric from persisted metrics and final diagnostics; the persisted evaluator score stays as metadata.
 - Revisions leave human-edited sections alone by default (`REPORT_REVISE_HUMAN_EDITS=false`), and revision provenance is recorded.
 
+Final human review (interactive)
+- Interactive mode pauses after the evaluator/revision loop, before compile and persist.
+- Reviewer payload includes the summary, evaluation score/issues/flags/revision rounds, compact claim audit metrics/issues/semantic status, outline, and sections.
+- Approve compiles the evaluated report directly. Edits refresh the summary and rerun evaluation/claim audit before compile, and no automatic revision pass runs after the final review.
+- Reject ends the run without writing report files or a database row; evaluation/revision tokens are already consumed by that point.
+- Reviewer edits stay protected from automatic revision by default (`REPORT_REVISE_HUMAN_EDITS=false`).
+
 Persistence and observability
 - SQLite and the API expose `claim_audit`, `report_evaluation`, `revision_rounds`, `retrieval_trace`, a non-secret `settings_snapshot`, `review_metadata`, and model/token usage.
 
@@ -64,7 +72,7 @@ Cost and controls
 - Also in place: parallel retrieval, cached bound/stream research calls, TTL LLM and web caches, provider fallback, queue/auth/CORS controls, SSRF and path containment, and allowlist HTML sanitization.
 
 Verification
-- 238 hermetic tests plus a CI compile/test workflow.
+- 248 hermetic tests plus a CI compile/test workflow.
 - The offline harness (`python -m report_agent.evaluation --db reports.db`) recomputes the unified rubric from persisted metrics and final diagnostics, enforcing evidence coverage, retrieved-source count, source diversity, support ratio, and golden regression fixtures.
 
 ## Quickstart (CLI)
@@ -88,13 +96,16 @@ Useful flags:
     --base-url <url>    # different OpenAI-compatible endpoint
     --max-steps 48      # recursion limit for the ReAct research agent (default 48)
     --no-html           # markdown only
-    --interactive       # pause after drafting for human review before compile
+    --interactive       # pause after evaluation/revisions for final human review before compile
     --quiet             # no progress output
 ```
 
-With `--interactive` the pipeline pauses after all sections are written and
-prompts you on the terminal to **approve**, **edit** a section, or **cancel**.
-When enabled, cumulative token usage is printed at the end of the run.
+With `--interactive` the pipeline pauses after evaluation and revisions and
+prompts you on the terminal for the final review: **approve** and compile,
+**edit** a section, or **cancel/reject**. Reviewer edits regenerate the summary
+and rerun evaluation/claim audit before compile; rejecting stops the run
+without writing a report. Cumulative token usage is printed at the end of the
+run.
 
 ## Web app (API + UI)
 
@@ -107,13 +118,17 @@ When enabled, cumulative token usage is printed at the end of the run.
 |---|---|
 | `GET /` | Web UI (submit a topic, watch progress, browse the library) |
 | `GET /api/health` | Service + model readiness probe (`llm_reachable`, `model_served`), queue depth |
-| `POST /api/reports` | Start a report → `202 {task_id}` (body: `topic`, optional `sections` validated against configured `REPORT_MIN_SECTIONS`/`REPORT_MAX_SECTIONS` (default 3–8), `out_dir`, `interactive`; `REPORT_INTERACTIVE_REVIEW=true` also pauses for review) |
-| `GET /api/tasks/{task_id}` | Task lifecycle: `queued/running/awaiting_review/completed/failed`, phase, `sections_done/total`, log tail, `report_id`, `token_usage` |
-| `POST /api/tasks/{task_id}/review` | Queue resume of an `awaiting_review` task in the worker pool: `{"action": "approve"|"edit"|"reject", "feedback": "...", "sections": [{"index":0,"body":"..."}]}`; poll `GET /api/tasks/{task_id}` for completion/rejection |
+| `POST /api/reports` | Start a report → `202 {task_id}` (body: `topic`, optional `sections` validated against configured `REPORT_MIN_SECTIONS`/`REPORT_MAX_SECTIONS` (default 3–8), `out_dir`, `interactive`; `REPORT_INTERACTIVE_REVIEW=true` also pauses after evaluation/revisions for final human review before compile) |
+| `GET /api/tasks/{task_id}` | Task lifecycle: `queued/running/awaiting_review/completed/failed`, phase, `sections_done/total`, log tail, `report_id`, `token_usage`, `review_payload` (summary, evaluation, revision rounds, compact claim audit summary, sections) |
+| `POST /api/tasks/{task_id}/review` | Queue resume of an `awaiting_review` final-review task in the worker pool: `{"action": "approve"|"edit"|"reject", "feedback": "...", "sections": [{"index":0,"body":"..."}]}`; approve compiles, edit refreshes summary/evaluation before compile, reject cancels; poll `GET /api/tasks/{task_id}` for completion/rejection |
 | `GET /api/reports` | Persisted library (newest first, `?limit=&offset=`) |
 | `GET /api/reports/{id}` | Full report: markdown, html, outline, sections, sources, errors, `token_usage`, `claim_audit`, `report_evaluation`, `retrieval_trace`, `settings_snapshot`, `review_metadata`, `revision_rounds`, model |
 | `GET /api/reports/{id}/download?format=md\|html` | Download (file on disk, DB copy as fallback) |
 | `DELETE /api/reports/{id}` | Remove row + generated files |
+
+Final-review UI
+- Dialog shows summary, evaluation score/issues/flags/revision rounds, compact claim audit metrics/issues/semantic status, and editable section textareas.
+- Approve & Compile collects any reviewer edits and triggers summary/evaluation refresh before compile; Reject cancels without writing files.
 
 Concurrency and task lifecycle
 - `REPORT_MAX_CONCURRENT_RUNS` caps concurrent runs (default 2).
@@ -148,8 +163,8 @@ Docker notes
 
 ```
 START -> research -> plan_outline -> retrieve_evidence --fan-out-->
-         write_section x N -> [human_review] -> synthesize_summary ->
-         evaluate_report --[bounded revise loop]--> compile_report ->
+         write_section x N -> synthesize_summary -> evaluate_report
+         --[bounded revise loop]--> [human_review] -> compile_report ->
          persist_report -> END
 ```
 
@@ -159,7 +174,7 @@ START -> research -> plan_outline -> retrieve_evidence --fan-out-->
 | **plan_outline** | Strict JSON outline validated with Pydantic, including per-section retrieval `queries` |
 | **retrieve_evidence** | Runs section queries, fetches targeted pages, and builds budgeted evidence packets per section |
 | **write_section** | Parallel `Send` fan-out; grounded drafting with inline `[S#]` for Quote-backed sources and `[unverified]` for unsupported claims; optional critic retry |
-| **human_review** | Optional interrupt for approve/edit/reject |
+| **human_review** | Optional final review gate after evaluation/revisions: payload includes summary/evaluation/revision rounds/compact audit/sections; approve compiles, edit refreshes summary/evaluation then compiles, reject ends the run |
 | **synthesize_summary** | Structured digest from all sections (full bodies or salient sentences) -> grounded executive summary; hard word budget + one grounding retry |
 | **evaluate_report** | Report-level rubric score capped by deterministic claim/evidence metrics (summary audited too); flags weak sections |
 | **revise_sections** | Rewrites flagged sections from evaluator feedback + evidence packets; bounded rounds |
@@ -179,7 +194,7 @@ report_agent/
 ├── citations.py       # SourceRegistry (read_state/evidence), validate_citations, verify_claims, quote selection
 ├── tools/research.py  # cached web_search/web_fetch + SSRF checks + evidence recording
 ├── nodes.py           # research/outline/retrieval/write/critic/review/evaluate/revise/summary/compile/persist
-├── graph.py           # build_report_graph(): retrieval, Send fan-out, bounded evaluator loop, persistence
+├── graph.py           # build_report_graph(): retrieval, Send fan-out, bounded evaluator loop, optional final human review, persistence
 ├── report.py          # markdown/html rendering, ordering, file writing, usage/evaluation footer
 ├── evaluation.py      # offline quality harness: rubric metrics + benchmark topics (CLI)
 ├── persistence.py     # ReportStore — thread-safe SQLite wrapper (WAL, token_usage column)
@@ -188,20 +203,20 @@ report_agent/
 app.py                 # FastAPI server (create_app factory, background workers, /review endpoint)
 index.html             # single-page web UI (no external dependencies)
 schema.sql             # reports table (applied idempotently on first use)
-tests/                 # 238 hermetic tests: persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON
+tests/                 # 248 hermetic tests: persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON
 ```
 
 ## Testing
 
 ```bash
-.venv/bin/python -m pytest tests/ -q     # 238 tests, no LLM / network needed
+.venv/bin/python -m pytest tests/ -q     # 248 tests, no LLM / network needed
 ```
 
 What the suite covers:
 
 - `ReportStore`: roundtrip, paging, delete, concurrency, schema including `token_usage`.
 - API: task lifecycle with a fake worker, validation, worker Settings propagation, configurable section bounds, lazy DB init, 429 queue limit, library CRUD, download fallbacks, token usage in responses.
-- Pipeline features: claim-level evidence/quoted-support verification (summary audit and retry included), section query decomposition and retrieval packets, report evaluator with bounded revision loop, structured summary digests, per-node thinking/token budgets, collision-safe filenames, LLM/web caching, offline evaluation harness, and benchmark rubric.
+- Pipeline features: claim-level evidence/quoted-support verification (summary audit and retry included), section query decomposition and retrieval packets, report evaluator with bounded revision loop, final human-review gate payload/resume refresh, structured summary digests, per-node thinking/token budgets, collision-safe filenames, LLM/web caching, offline evaluation harness, and benchmark rubric.
 - Hermetic: no LLM or network calls are made, and semantic verification is disabled by default in tests.
 - CI: `.github/workflows/ci.yml` runs the suite plus a compile check.
 
