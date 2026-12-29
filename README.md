@@ -142,13 +142,13 @@ report_agent/
 app.py                 # FastAPI server (create_app factory, background workers, /review endpoint)
 index.html             # single-page web UI (no external dependencies)
 schema.sql             # reports table (applied idempotently on first use)
-tests/                 # 189 hermetic tests: persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON
+tests/                 # 191 hermetic tests: persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON
 ```
 
 ## Testing
 
 ```bash
-.venv/bin/python -m pytest tests/ -q     # 189 tests, no LLM / network needed
+.venv/bin/python -m pytest tests/ -q     # 191 tests, no LLM / network needed
 ```
 
 Covers `ReportStore` (roundtrip, paging, delete, concurrency, schema incl.
@@ -157,7 +157,7 @@ queue limit, library CRUD, download fallbacks, token-usage in responses), plus
 the SOTA pipeline features: claim-level evidence/quoted-support verification,
 section query decomposition and retrieval packets, report evaluator + bounded
 revision loop, structured summary digests, per-node thinking/token budgets,
-LLM/web caching, and the offline evaluation harness/benchmark rubric (189 tests,
+LLM/web caching, and the offline evaluation harness/benchmark rubric (191 tests,
 hermetic — no LLM or network calls). CI runs the suite plus a compile check via
 `.github/workflows/ci.yml`.
 
@@ -172,11 +172,11 @@ Scores every saved report offline against deterministic rubric metrics:
 citation/evidence coverage, supported-claim ratio, section-count compliance,
 word-budget compliance, heading duplication, source diversity, topic keyword
 coverage, diagnostics and persisted evaluator score. Benchmark topics
-(solid-state batteries, quantum computing 2025, fusion energy) require the
-report to pass the rubric threshold and all criteria; exit code is 0 only when
-all benchmark topics pass.
+(solid-state batteries, quantum computing 2025) require the report to pass the
+rubric threshold and all criteria; exit code is 0 only when all benchmark topics
+pass.
 
-All 189 tests are hermetic — no LLM or network calls are made. CI runs the
+All 191 tests are hermetic — no LLM or network calls are made. CI runs the
 suite plus a compile check via `.github/workflows/ci.yml`.
 
 ## Environment
