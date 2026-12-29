@@ -10,20 +10,54 @@ primary endpoint transparently retry against the fallback endpoint.
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
 from langchain_openai import ChatOpenAI
 
+from .cache import TTLResponseCache
 from .config import Settings
 
 logger = logging.getLogger(__name__)
 
+# Process-wide cache shared by all wrappers. Configured from Settings when a
+# wrapper is created; clear via clear_llm_cache() (tests do this between cases).
+LLM_CACHE = TTLResponseCache(max_entries=512, ttl_s=3600)
 
-def _thinking_kwargs(settings: Settings) -> dict:
-    """Extra request body kwargs to disable reasoning mode when requested."""
-    if settings.enable_thinking:
-        return {}
+
+def clear_llm_cache() -> None:
+    LLM_CACHE.clear()
+
+
+def _thinking_node_set(settings: Settings) -> set[str]:
+    return {
+        token.strip().lower()
+        for token in (settings.thinking_nodes or "").split(",")
+        if token.strip()
+    }
+
+
+def _resolve_thinking(
+    settings: Settings, node: str = "", thinking: bool | None = None
+) -> bool:
+    """Resolve reasoning mode for one node from the per-node policy."""
+    if thinking is not None:
+        return bool(thinking)
+    configured = _thinking_node_set(settings)
+    if configured and node:
+        return node.strip().lower() in configured
+    return bool(settings.enable_thinking)
+
+
+def _thinking_kwargs(settings: Settings, thinking: bool | None = None) -> dict:
+    """Extra request body kwargs enabling/disabling reasoning mode."""
+    effective = (
+        bool(settings.enable_thinking) if thinking is None else bool(thinking)
+    )
+    if effective:
+        # DeepSeek returns reasoning separately in reasoning_content.
+        return {"extra_body": {"chat_template_kwargs": {"enable_thinking": True}}}
     # Suppress reasoning mode so structured generation stays clean and fast.
     # Verified against the local DeepSeek-V4.1 endpoint.
     return {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
@@ -34,15 +68,24 @@ def get_llm(
     *,
     temperature: float | None = None,
     max_tokens: int | None = None,
+    node: str = "",
+    thinking: bool | None = None,
 ) -> ChatOpenAI:
     """Create a ChatOpenAI client pointed at the local model endpoint."""
-    kwargs = _thinking_kwargs(settings)
+    effective_thinking = _resolve_thinking(settings, node, thinking)
+    kwargs = _thinking_kwargs(settings, effective_thinking)
+    resolved_temperature = (
+        settings.temperature if temperature is None else temperature
+    )
+    resolved_max_tokens = (
+        settings.max_tokens if max_tokens is None else max_tokens
+    )
     return ChatOpenAI(
         base_url=settings.base_url,
         api_key=settings.api_key or "tensorfold",
         model=settings.model,
-        temperature=settings.temperature if temperature is None else temperature,
-        max_tokens=max_tokens or settings.max_tokens,
+        temperature=resolved_temperature,
+        max_tokens=resolved_max_tokens,
         timeout=settings.llm_timeout_s,
         max_retries=settings.llm_max_retries,
         **kwargs,
@@ -54,32 +97,227 @@ def get_llm_with_fallback(
     *,
     temperature: float | None = None,
     max_tokens: int | None = None,
-) -> ChatOpenAI:
+    node: str = "",
+    thinking: bool | None = None,
+):
     """Return an LLM client that transparently falls back to a secondary endpoint.
 
     If ``settings.fallback_base_url`` is non-empty, the returned client will
     try the primary endpoint first and, on connection-level errors, retry on
     the fallback endpoint. Otherwise behaves identically to :func:`get_llm`.
 
+    When ``settings.llm_cache_enabled`` is true, identical invocations (same
+    node policy, model, temperature, token budget and serialized messages reuse
+    the cached response). Streaming is not cached.
+
     This is a *per-call* failover (not sticky): every invoke() re-checks the
     primary first, so a recovering primary is picked up automatically.
     """
-    primary = get_llm(settings, temperature=temperature, max_tokens=max_tokens)
+    effective_thinking = _resolve_thinking(settings, node, thinking)
+    resolved_temperature = (
+        settings.temperature if temperature is None else temperature
+    )
+    resolved_max_tokens = (
+        settings.max_tokens if max_tokens is None else max_tokens
+    )
+    primary = get_llm(
+        settings,
+        temperature=resolved_temperature,
+        max_tokens=resolved_max_tokens,
+        node=node,
+        thinking=effective_thinking,
+    )
     if not settings.fallback_base_url:
+        if settings.llm_cache_enabled:
+            return _CachedChatModel(
+                primary,
+                settings,
+                node=node,
+                thinking=effective_thinking,
+                temperature=resolved_temperature,
+                max_tokens=resolved_max_tokens,
+            )
         return primary
 
     fallback = ChatOpenAI(
         base_url=settings.fallback_base_url,
         api_key=settings.fallback_api_key or settings.api_key or "tensorfold",
         model=settings.fallback_model or settings.model,
-        temperature=settings.temperature if temperature is None else temperature,
-        max_tokens=max_tokens or settings.max_tokens,
+        temperature=resolved_temperature,
+        max_tokens=resolved_max_tokens,
         timeout=settings.llm_timeout_s,
         max_retries=settings.llm_max_retries,
-        **_thinking_kwargs(settings),
+        **_thinking_kwargs(settings, effective_thinking),
     )
 
-    return _FallbackChatModel(primary, fallback)
+    return _FallbackChatModel(
+        primary,
+        fallback,
+        cache_settings=settings if settings.llm_cache_enabled else None,
+        node=node,
+        thinking=effective_thinking,
+        temperature=resolved_temperature,
+        max_tokens=resolved_max_tokens,
+    )
+
+
+def _serialize_for_cache(value: Any) -> Any:
+    """Convert LLM inputs into a stable JSON-serializable cache representation."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, dict):
+        return {str(key): _serialize_for_cache(val) for key, val in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_serialize_for_cache(item) for item in value]
+    content = getattr(value, "content", None)
+    if content is not None:
+        return {
+            "type": getattr(value, "type", type(value).__name__),
+            "content": _serialize_for_cache(content),
+            "tool_calls": _serialize_for_cache(
+                getattr(value, "tool_calls", None)
+            ),
+            "tool_call_id": getattr(value, "tool_call_id", None),
+            "name": getattr(value, "name", None),
+        }
+    if hasattr(value, "model_dump"):
+        try:
+            return _serialize_for_cache(value.model_dump())
+        except Exception:  # noqa: BLE001 - fall back to repr
+            pass
+    return repr(value)
+
+
+def _cache_key(
+    settings: Settings,
+    *,
+    node: str,
+    thinking: bool,
+    temperature: float,
+    max_tokens: int,
+    inp: Any,
+    kwargs: dict,
+) -> str:
+    payload = {
+        "base_url": settings.base_url,
+        "model": settings.model,
+        "node": node or "",
+        "thinking": bool(thinking),
+        "temperature": round(float(temperature), 4),
+        "max_tokens": int(max_tokens),
+        "input": _serialize_for_cache(inp),
+        "kwargs": _serialize_for_cache(kwargs),
+    }
+    try:
+        return json.dumps(
+            payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        )
+    except Exception:  # noqa: BLE001
+        return repr(payload)
+
+
+def _configure_cache(settings: Settings) -> None:
+    LLM_CACHE.configure(
+        max_entries=settings.llm_cache_max_entries,
+        ttl_s=settings.llm_cache_ttl_s,
+    )
+
+
+def _invoke_one(runnable: Any, inp: Any, config: Any, kwargs: dict) -> Any:
+    if config is None:
+        return runnable.invoke(inp, **kwargs)
+    return runnable.invoke(inp, config, **kwargs)
+
+
+async def _ainvoke_one(runnable: Any, inp: Any, config: Any, kwargs: dict) -> Any:
+    if config is None:
+        return await runnable.ainvoke(inp, **kwargs)
+    return await runnable.ainvoke(inp, config, **kwargs)
+
+
+class _CachedChatModel:
+    """Cache wrapper around a plain ChatOpenAI client (invoke/ainvoke only)."""
+
+    def __init__(
+        self,
+        base: Any,
+        settings: Settings,
+        *,
+        node: str = "",
+        thinking: bool | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> None:
+        self._base = base
+        self._settings = settings
+        self._node = node or ""
+        resolved_thinking = _resolve_thinking(settings, node, thinking)
+        self._thinking = resolved_thinking
+        self._temperature = (
+            settings.temperature if temperature is None else temperature
+        )
+        self._max_tokens = (
+            settings.max_tokens if max_tokens is None else max_tokens
+        )
+        self._cache_enabled = bool(settings.llm_cache_enabled)
+        if self._cache_enabled:
+            _configure_cache(settings)
+
+    def _key(self, inp: Any, kwargs: dict) -> str:
+        return _cache_key(
+            self._settings,
+            node=self._node,
+            thinking=self._thinking,
+            temperature=self._temperature,
+            max_tokens=self._max_tokens,
+            inp=inp,
+            kwargs=kwargs,
+        )
+
+    def invoke(self, inp: Any, config: Any = None, **kwargs: Any) -> Any:
+        key = None
+        if self._cache_enabled:
+            key = self._key(inp, kwargs)
+            hit = LLM_CACHE.get(key)
+            if hit is not None:
+                return hit
+        result = _invoke_one(self._base, inp, config, kwargs)
+        if key is not None:
+            LLM_CACHE.set(key, result)
+        return result
+
+    async def ainvoke(self, inp: Any, config: Any = None, **kwargs: Any) -> Any:
+        key = None
+        if self._cache_enabled:
+            key = self._key(inp, kwargs)
+            hit = LLM_CACHE.get(key)
+            if hit is not None:
+                return hit
+        result = await _ainvoke_one(self._base, inp, config, kwargs)
+        if key is not None:
+            LLM_CACHE.set(key, result)
+        return result
+
+    def stream(self, inp: Any, config: Any = None, **kwargs: Any):
+        if config is None:
+            return self._base.stream(inp, **kwargs)
+        return self._base.stream(inp, config, **kwargs)
+
+    async def astream(self, inp: Any, config: Any = None, **kwargs: Any):
+        if config is None:
+            return self._base.astream(inp, **kwargs)
+        return self._base.astream(inp, config, **kwargs)
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+        return self._base.bind_tools(tools, **kwargs)
+
+    def bind(self, **kwargs: Any) -> Any:
+        return self._base.bind(**kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base, name)
 
 
 class _FallbackRunnable:
@@ -181,9 +419,50 @@ class _FallbackChatModel:
     tool-bound runnables.
     """
 
-    def __init__(self, primary: ChatOpenAI, fallback: ChatOpenAI) -> None:
+    def __init__(
+        self,
+        primary: ChatOpenAI,
+        fallback: ChatOpenAI,
+        *,
+        cache_settings: Settings | None = None,
+        node: str = "",
+        thinking: bool | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> None:
         self._primary = primary
         self._fallback = fallback
+        self._cache_settings = (
+            cache_settings
+            if cache_settings is not None and cache_settings.llm_cache_enabled
+            else None
+        )
+        self._node = node or ""
+        self._thinking = bool(thinking) if thinking is not None else False
+        self._temperature = (
+            cache_settings.temperature
+            if cache_settings is not None and temperature is None
+            else (temperature if temperature is not None else 0.0)
+        )
+        self._max_tokens = (
+            cache_settings.max_tokens
+            if cache_settings is not None and max_tokens is None
+            else (max_tokens if max_tokens is not None else 0)
+        )
+        if self._cache_settings is not None:
+            _configure_cache(self._cache_settings)
+
+    def _cache_key_for(self, inp: Any, kwargs: dict) -> str:
+        assert self._cache_settings is not None
+        return _cache_key(
+            self._cache_settings,
+            node=self._node,
+            thinking=self._thinking,
+            temperature=self._temperature,
+            max_tokens=self._max_tokens,
+            inp=inp,
+            kwargs=kwargs,
+        )
 
     def _invoke_one(self, runnable: Any, inp: Any, config: Any, kwargs: dict) -> Any:
         if config is None:
@@ -196,21 +475,39 @@ class _FallbackChatModel:
         return await runnable.ainvoke(inp, config, **kwargs)
 
     def invoke(self, inp: Any, config: Any = None, **kwargs: Any) -> Any:
+        key = None
+        if self._cache_settings is not None:
+            key = self._cache_key_for(inp, kwargs)
+            hit = LLM_CACHE.get(key)
+            if hit is not None:
+                return hit
+        result: Any
         try:
-            return self._invoke_one(self._primary, inp, config, kwargs)
+            result = self._invoke_one(self._primary, inp, config, kwargs)
         except Exception as exc:  # noqa: BLE001
             if _is_connection_error(exc):
                 logger.warning(
                     "Primary LLM endpoint failed (%s); falling back to %s",
                     type(exc).__name__,
-                    self._fallback.openai_api_base,
+                    getattr(self._fallback, "openai_api_base", "fallback"),
                 )
-                return self._invoke_one(self._fallback, inp, config, kwargs)
-            raise
+                result = self._invoke_one(self._fallback, inp, config, kwargs)
+            else:
+                raise
+        if key is not None:
+            LLM_CACHE.set(key, result)
+        return result
 
     async def ainvoke(self, inp: Any, config: Any = None, **kwargs: Any) -> Any:
+        key = None
+        if self._cache_settings is not None:
+            key = self._cache_key_for(inp, kwargs)
+            hit = LLM_CACHE.get(key)
+            if hit is not None:
+                return hit
+        result: Any
         try:
-            return await self._ainvoke_one(self._primary, inp, config, kwargs)
+            result = await self._ainvoke_one(self._primary, inp, config, kwargs)
         except Exception as exc:  # noqa: BLE001
             if _is_connection_error(exc):
                 logger.warning(
@@ -218,8 +515,14 @@ class _FallbackChatModel:
                     type(exc).__name__,
                     self._fallback.openai_api_base,
                 )
-                return await self._ainvoke_one(self._fallback, inp, config, kwargs)
-            raise
+                result = await self._ainvoke_one(
+                    self._fallback, inp, config, kwargs
+                )
+            else:
+                raise
+        if key is not None:
+            LLM_CACHE.set(key, result)
+        return result
 
     def stream(self, inp: Any, config: Any = None, **kwargs: Any):
         emitted = False

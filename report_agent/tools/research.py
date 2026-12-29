@@ -22,12 +22,27 @@ from urllib.parse import urljoin, urlparse
 import requests
 from langchain.tools import tool
 
+from ..cache import TTLResponseCache
 from ..citations import SOURCE_REGISTRY
 from ..config import Settings
 
 _UA = "Mozilla/5.0 (compatible; ReportAgent/1.0; local research agent)"
 _URL_RE = re.compile(r"^https?://", re.IGNORECASE)
 _MAX_REDIRECTS = 5
+
+# Process-wide web retrieval cache (raw search results + fetched page text).
+_WEB_CACHE = TTLResponseCache(max_entries=256, ttl_s=1800)
+
+
+def clear_web_caches() -> None:
+    _WEB_CACHE.clear()
+
+
+def _configure_web_cache(settings: Settings) -> None:
+    _WEB_CACHE.configure(
+        max_entries=settings.web_cache_max_entries,
+        ttl_s=settings.web_cache_ttl_s,
+    )
 
 # Module-level settings handle, bound at graph build time (see nodes.py).
 _settings: Settings | None = None
@@ -138,14 +153,32 @@ def html_to_text(html_text: str) -> str:
     return text.strip()
 
 
-def _fetch_url(url: str, timeout_s: int, max_bytes: int = 500_000):
-    """Fetch a URL with SSRF validation, bounded redirects, and byte cap.
+def _fetch_url(
+    url: str,
+    timeout_s: int,
+    max_bytes: int = 500_000,
+    settings: Settings | None = None,
+):
+    """Fetch a URL with SSRF validation, bounded redirects, byte cap, and cache.
 
     Returns (text, error_message) where exactly one is None.
     """
     headers = {"User-Agent": _UA, "Accept": "text/html,application/xhtml+xml,text/plain"}
     current = url
     max_bytes = max(1, int(max_bytes or 500_000))
+    cache_enabled = bool(settings.web_cache_enabled) if settings is not None else False
+    cache_key = None
+    if cache_enabled and settings is not None:
+        _configure_web_cache(settings)
+        cache_key = (
+            "fetch",
+            url.strip(),
+            int(timeout_s),
+            max_bytes,
+        )
+        hit = _WEB_CACHE.get(cache_key)
+        if hit is not None:
+            return hit
     try:
         for redirect_count in range(_MAX_REDIRECTS + 1):
             err = _validate_url(current)
@@ -186,6 +219,8 @@ def _fetch_url(url: str, timeout_s: int, max_bytes: int = 500_000):
                     text = bytes(data).decode(encoding, errors="replace")
                 except LookupError:
                     text = bytes(data).decode("utf-8", errors="replace")
+                if cache_key is not None:
+                    _WEB_CACHE.set(cache_key, (text, None))
                 return text, None
             finally:
                 resp.close()
@@ -284,18 +319,41 @@ def make_research_tools(registry: SourceRegistry, settings: Settings) -> list:
     return [_search, _fetch]
 
 
+def _ddgs_search(query: str, settings: Settings):
+    """Run DDGS search with raw-result caching; returns (results, error)."""
+    cache_enabled = bool(settings.web_cache_enabled)
+    cache_key = (
+        "search",
+        query.strip().lower(),
+        settings.web_search_results,
+        settings.web_search_timeout_s,
+    )
+    if cache_enabled:
+        _configure_web_cache(settings)
+        hit = _WEB_CACHE.get(cache_key)
+        if hit is not None:
+            return hit, None
+    try:
+        from ddgs import DDGS
+
+        with DDGS(timeout=settings.web_search_timeout_s) as ddgs:
+            results = list(
+                ddgs.text(query, max_results=settings.web_search_results)
+            )
+    except Exception as exc:  # noqa: BLE001 - tools must not raise
+        return None, f"{type(exc).__name__}: {str(exc)[:200]}"
+    if cache_enabled and results is not None:
+        _WEB_CACHE.set(cache_key, results)
+    return results, None
+
+
 def _web_search(query: str, settings: Settings, registry: SourceRegistry) -> str:
     q = (query or "").strip()
     if not q:
         return "Empty query. Provide a concrete search query."
 
-    try:
-        from ddgs import DDGS
-
-        with DDGS(timeout=settings.web_search_timeout_s) as ddgs:
-            results = list(ddgs.text(q, max_results=settings.web_search_results))
-    except Exception as exc:  # noqa: BLE001 - tools must not raise
-        err = f"{type(exc).__name__}: {str(exc)[:200]}"
+    results, err = _ddgs_search(q, settings)
+    if err is not None:
         return (
             f"web_search unavailable ({err}). Rely on your own knowledge and "
             "note this limitation explicitly in the brief's source quality notes."
@@ -325,7 +383,12 @@ def _web_fetch(url: str, settings: Settings, registry: SourceRegistry) -> str:
     if not _URL_RE.match(url):
         return "Invalid URL. Provide a full http:// or https:// link."
 
-    page, err = _fetch_url(url, settings.web_fetch_timeout_s, settings.web_fetch_max_bytes)
+    page, err = _fetch_url(
+        url,
+        settings.web_fetch_timeout_s,
+        settings.web_fetch_max_bytes,
+        settings,
+    )
     if err is not None:
         registry.record_state(url, "unavailable")
         return (

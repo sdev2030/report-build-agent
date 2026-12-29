@@ -97,7 +97,12 @@ def _critic_maybe_retry(
     Returns the (possibly improved) body string. Token usage for critic and
     retry LLM calls is added to ``usage`` when provided.
     """
-    critic_llm = get_llm_with_fallback(settings, temperature=0.0, max_tokens=settings.critic_max_tokens)
+    critic_llm = get_llm_with_fallback(
+        settings,
+        temperature=0.0,
+        max_tokens=settings.critic_max_tokens,
+        node="critic",
+    )
     critique_resp = critic_llm.invoke(
         [
             SystemMessage(prompts.CRITIC_SYSTEM),
@@ -183,7 +188,9 @@ def research_node(state: ReportState, settings: Settings) -> dict:
     registry = SourceRegistry()
     usage: dict = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
-    llm = get_llm_with_fallback(settings)
+    llm = get_llm_with_fallback(
+        settings, max_tokens=settings.research_max_tokens, node="research"
+    )
     agent = create_agent(
         llm,
         make_research_tools(registry, settings),
@@ -229,7 +236,9 @@ def research_node(state: ReportState, settings: Settings) -> dict:
         _say("distilling partial research material into a structured brief")
         distilled = ""
         try:
-            llm2 = get_llm_with_fallback(settings)
+            llm2 = get_llm_with_fallback(
+                settings, max_tokens=settings.research_max_tokens, node="research"
+            )
             resp = llm2.invoke(
                 [
                     SystemMessage(prompts.DISTILL_SYSTEM),
@@ -512,7 +521,11 @@ def plan_outline_node(state: ReportState, settings: Settings) -> dict:
                 f"{last_error}\nReturn ONLY valid JSON matching the required shape."
             )
         try:
-            llm = get_llm_with_fallback(settings, max_tokens=settings.outline_max_tokens)
+            llm = get_llm_with_fallback(
+                settings,
+                max_tokens=settings.outline_max_tokens,
+                node="plan_outline",
+            )
             resp = llm.invoke([SystemMessage(prompts.OUTLINE_SYSTEM), HumanMessage(prompt)])
             _add_usage(usage, _usage_of(resp))
             raw_text = content_text(resp)
@@ -1008,7 +1021,9 @@ def write_section_node(
     if semaphore is not None:
         semaphore.acquire()
     try:
-        llm = get_llm_with_fallback(settings, max_tokens=settings.section_max_tokens)
+        llm = get_llm_with_fallback(
+            settings, max_tokens=settings.section_max_tokens, node="write_section"
+        )
         base_prompt = prompts.section_prompt(
             topic,
             state.get("report_title", topic),
@@ -1164,7 +1179,11 @@ def synthesize_summary_node(state: ReportState, settings: Settings) -> dict:
 
     summary = ""
     try:
-        llm = get_llm_with_fallback(settings, max_tokens=900)
+        llm = get_llm_with_fallback(
+            settings,
+            max_tokens=settings.summary_max_tokens,
+            node="synthesize_summary",
+        )
         resp = llm.invoke(
             [
                 SystemMessage(prompts.SUMMARY_SYSTEM),
@@ -1359,7 +1378,10 @@ def evaluate_report_node(state: ReportState, settings: Settings) -> dict:
         )
         audit_summary = _format_audit_summary(audit)
         llm = get_llm_with_fallback(
-            settings, temperature=0.0, max_tokens=settings.evaluator_max_tokens
+            settings,
+            temperature=0.0,
+            max_tokens=settings.evaluator_max_tokens,
+            node="evaluate_report",
         )
         resp = llm.invoke(
             [
@@ -1508,7 +1530,9 @@ def revise_report_sections_node(state: ReportState, settings: Settings) -> dict:
     revised_count = 0
     if targets:
         llm = get_llm_with_fallback(
-            settings, max_tokens=settings.section_max_tokens
+            settings,
+            max_tokens=settings.revise_max_tokens,
+            node="revise_sections",
         )
         claims = audit.get("claims") or []
         for idx in targets:

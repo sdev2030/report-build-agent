@@ -91,6 +91,43 @@ class Settings:
     # separates reasoning into `reasoning_content` and accepts
     # chat_template_kwargs={"enable_thinking": false} (verified by probe).
     enable_thinking: bool = field(default_factory=lambda: _env_bool("LLM_ENABLE_THINKING", False))
+    # Per-node reasoning policy: comma-separated node names that run with
+    # reasoning enabled even when the global default is off. Empty string falls
+    # back to `enable_thinking` for every node. The local DeepSeek-V4.1 endpoint
+    # returns reasoning separately in `reasoning_content`.
+    thinking_nodes: str = field(
+        default_factory=lambda: _env(
+            "LLM_THINKING_NODES", "research,plan_outline,evaluate_report"
+        )
+    )
+    research_max_tokens: int = field(
+        default_factory=lambda: _env_int("RESEARCH_MAX_TOKENS", 8192)
+    )
+    summary_max_tokens: int = field(
+        default_factory=lambda: _env_int("SUMMARY_MAX_TOKENS", 900)
+    )
+    revise_max_tokens: int = field(
+        default_factory=lambda: _env_int("REVISE_MAX_TOKENS", 2600)
+    )
+    # --- response caching (LLM + web retrieval) ----------------------------
+    llm_cache_enabled: bool = field(
+        default_factory=lambda: _env_bool("LLM_CACHE_ENABLED", True)
+    )
+    llm_cache_ttl_s: int = field(
+        default_factory=lambda: _env_int("LLM_CACHE_TTL_S", 3600)
+    )
+    llm_cache_max_entries: int = field(
+        default_factory=lambda: _env_int("LLM_CACHE_MAX_ENTRIES", 512)
+    )
+    web_cache_enabled: bool = field(
+        default_factory=lambda: _env_bool("WEB_CACHE_ENABLED", True)
+    )
+    web_cache_ttl_s: int = field(
+        default_factory=lambda: _env_int("WEB_CACHE_TTL_S", 1800)
+    )
+    web_cache_max_entries: int = field(
+        default_factory=lambda: _env_int("WEB_CACHE_MAX_ENTRIES", 256)
+    )
 
     # --- multi-provider fallback (optional secondary endpoint) -------------
     # If set, a connection-level failure on the primary endpoint transparently
@@ -252,6 +289,20 @@ class Settings:
         self.section_max_tokens = _clamp_int(self.section_max_tokens, 1)
         self.llm_timeout_s = _clamp_int(self.llm_timeout_s, 1)
         self.llm_max_retries = _clamp_int(self.llm_max_retries, 0)
+        raw_thinking_nodes = self.thinking_nodes or ""
+        thinking_list = [
+            token.strip().lower()
+            for token in raw_thinking_nodes.split(",")
+            if token.strip()
+        ]
+        self.thinking_nodes = ",".join(dict.fromkeys(thinking_list))
+        self.research_max_tokens = _clamp_int(self.research_max_tokens, 1)
+        self.summary_max_tokens = _clamp_int(self.summary_max_tokens, 1)
+        self.revise_max_tokens = _clamp_int(self.revise_max_tokens, 1)
+        self.llm_cache_ttl_s = _clamp_int(self.llm_cache_ttl_s, 1)
+        self.llm_cache_max_entries = _clamp_int(self.llm_cache_max_entries, 1)
+        self.web_cache_ttl_s = _clamp_int(self.web_cache_ttl_s, 1)
+        self.web_cache_max_entries = _clamp_int(self.web_cache_max_entries, 1)
         self.fallback_base_url = (self.fallback_base_url or "").strip()
         self.fallback_model = (self.fallback_model or "").strip()
         self.fallback_api_key = (self.fallback_api_key or "").strip()
