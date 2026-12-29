@@ -103,6 +103,7 @@ class ReportState(TypedDict, total=False):
     report_id: int  # database row id once persisted (absent when disabled)
     claim_audit: dict  # deterministic claim/evidence grounding audit
     section_packets: dict  # per-section evidence packets keyed by section index
+    retrieval_trace: dict  # retrieval query/fetch/packet trace metadata
     report_evaluation: dict  # report-level evaluator result
     revision_rounds: int  # bounded revision rounds completed
     # diagnostics (append-only)

@@ -15,11 +15,17 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 from .citations import content_tokens, verify_claims
 from .config import Settings
 from .persistence import ReportStore
+from .rubric import (
+    compute_rubric,
+    grade as _grade,
+    heading_metrics as _heading_metrics,
+    section_word_compliance as _section_word_compliance,
+    source_metrics as _source_metrics,
+)
 
 
 @dataclass(frozen=True)
@@ -105,79 +111,6 @@ def _normalize_heading(heading: str) -> str:
     return re.sub(r"\s+", " ", text).strip().lower()
 
 
-def _section_word_compliance(sections: list[dict], settings: Settings) -> dict:
-    word_min, word_max = settings.section_words
-    min_words = max(1, int(word_min * 0.8))
-    max_words = max(min_words, int(word_max * 1.2))
-    total = 0
-    compliant = 0
-    words: list[int] = []
-    for sec in sections:
-        if not isinstance(sec, dict):
-            continue
-        body = str(sec.get("body") or "").strip()
-        if not body:
-            continue
-        count = len(body.split())
-        words.append(count)
-        total += 1
-        if min_words <= count <= max_words:
-            compliant += 1
-    compliance = compliant / total if total else 0.0
-    return {
-        "word_budget_min": min_words,
-        "word_budget_max": max_words,
-        "word_compliance": round(compliance, 4),
-        "compliant_sections": compliant,
-        "measured_sections": total,
-        "median_words": sorted(words)[len(words) // 2] if words else 0,
-    }
-
-
-def _heading_metrics(sections: list[dict]) -> dict:
-    counts: dict[str, int] = {}
-    for sec in sections:
-        if not isinstance(sec, dict):
-            continue
-        heading = _normalize_heading(str(sec.get("heading") or ""))
-        if heading:
-            counts[heading] = counts.get(heading, 0) + 1
-    duplicate_extra = sum(count - 1 for count in counts.values() if count > 1)
-    return {
-        "heading_count": len(counts),
-        "duplicate_headings": duplicate_extra,
-        "heading_structure_ok": duplicate_extra == 0,
-    }
-
-
-def _source_metrics(sources: list[dict]) -> dict:
-    domains: set[str] = set()
-    retrieved = 0
-    with_evidence = 0
-    for src in sources:
-        if not isinstance(src, dict):
-            continue
-        url = str(src.get("url") or "").strip()
-        if url:
-            try:
-                host = urlparse(url).hostname or ""
-            except ValueError:
-                host = ""
-            if host:
-                domains.add(host.lower())
-        state = str(src.get("read_state") or "discovered")
-        if state in ("retrieved", "partial"):
-            retrieved += 1
-        if str(src.get("evidence") or "").strip():
-            with_evidence += 1
-    return {
-        "source_count": len(sources),
-        "retrieved_source_count": retrieved,
-        "evidence_source_count": with_evidence,
-        "unique_domains": len(domains),
-    }
-
-
 def _evaluator_score_from_markdown(markdown: str) -> float | None:
     match = re.search(r"Quality evaluation:\s*([0-9]+(?:\.[0-9]+)?)/10", markdown or "")
     if match:
@@ -204,18 +137,6 @@ def _keyword_coverage(spec: BenchmarkTopic | None, title: str, sections: list[di
     return round(len(matched) / len(topic_tokens), 4)
 
 
-def _grade(score: float) -> str:
-    if score >= 9.0:
-        return "A"
-    if score >= 8.0:
-        return "B"
-    if score >= 7.0:
-        return "C"
-    if score >= 5.0:
-        return "D"
-    return "F"
-
-
 def evaluate_report_record(
     record: dict,
     settings: Settings | None = None,
@@ -231,14 +152,21 @@ def evaluate_report_record(
     topic = str(record.get("topic") or "")
     spec = topic_spec or match_benchmark_topic(topic)
 
-    audit = verify_claims(
-        sections,
-        sources,
-        min_coverage=settings.citation_min_coverage,
-        require_source_evidence=settings.require_source_evidence,
-        min_overlap=settings.evidence_min_overlap,
-        min_evidence_coverage=settings.evidence_min_coverage,
-    )
+    persisted_audit = _as_dict(record.get("claim_audit"))
+    if (
+        persisted_audit.get("metrics")
+        and isinstance(persisted_audit.get("claims"), list)
+    ):
+        audit = persisted_audit
+    else:
+        audit = verify_claims(
+            sections,
+            sources,
+            min_coverage=settings.citation_min_coverage,
+            require_source_evidence=settings.require_source_evidence,
+            min_overlap=settings.evidence_min_overlap,
+            min_evidence_coverage=settings.evidence_min_coverage,
+        )
     audit_metrics = audit.get("metrics") or {}
     citation_coverage = float(audit_metrics.get("citation_coverage", 0.0) or 0.0)
     evidence_coverage = float(audit_metrics.get("evidence_coverage", 0.0) or 0.0)
@@ -254,29 +182,46 @@ def evaluate_report_record(
     source_metrics = _source_metrics(sources)
     keyword_coverage = _keyword_coverage(spec, str(record.get("title") or ""), sections)
     evaluator_score = _evaluator_score_from_markdown(markdown)
+    stored_evaluation = _as_dict(record.get("report_evaluation"))
+    stored_rubric = _as_dict(stored_evaluation.get("rubric"))
+    stored_evaluation_score = None
+    for key in ("deterministic_score", "score"):
+        try:
+            if stored_rubric.get(key) is not None:
+                stored_evaluation_score = float(stored_rubric[key])
+                break
+            if stored_evaluation.get(key) is not None:
+                stored_evaluation_score = float(stored_evaluation[key])
+                break
+        except (TypeError, ValueError):
+            continue
 
     claims = audit.get("claims") or []
     unverified_claims = sum(
         1 for claim in claims if claim.get("status") in ("unverified", "uncited")
     )
-    # Weighted rubric (max 10 before error penalty). Grounding weights declared
+    # Unified rubric shared with the evaluator: grounding weights declared
     # provenance coverage, quote-backed evidence coverage, and support among
-    # cited claims, so reports with many [unverified] disclosures cannot pass
-    # merely by declaring provenance.
-    grounding_score = (
-        2.5 * citation_coverage
-        + 3.0 * evidence_coverage
-        + 1.5 * supported_ratio
+    # cited claims. Saved reports with persisted evaluator rubric data reuse
+    # that score directly so harness and evaluator agree.
+    computed_rubric = compute_rubric(
+        audit_metrics,
+        section_count_ok=section_count_ok,
+        word_compliance=float(word_metrics["word_compliance"]),
+        heading_structure_ok=heading_metrics["heading_structure_ok"],
+        unique_domains=int(source_metrics["unique_domains"]),
+        diagnostic_count=len(errors),
     )
-    section_score = 1.5 if section_count_ok else 0.0
-    word_score = 1.0 * float(word_metrics["word_compliance"])
-    heading_score = 0.5 if heading_metrics["heading_structure_ok"] else 0.0
-    diversity_score = min(1.0, float(source_metrics["unique_domains"]) / 5.0)
-    error_penalty = min(0.5, 0.5 * (len(errors) / 5.0))
-    rubric_score = round(
-        max(1.0, min(10.0, grounding_score + section_score + word_score + heading_score + diversity_score - error_penalty)),
-        2,
-    )
+    if stored_evaluation_score is not None:
+        rubric_score = round(stored_evaluation_score, 2)
+        breakdown = stored_rubric.get("breakdown") or computed_rubric["breakdown"]
+        rubric_grade = _grade(rubric_score)
+        rubric_source = "persisted_evaluation"
+    else:
+        rubric_score = computed_rubric["score"]
+        breakdown = computed_rubric["breakdown"]
+        rubric_grade = computed_rubric["grade"]
+        rubric_source = "recomputed"
 
     criteria: dict[str, bool] = {
         "section_count": section_count_ok,
@@ -341,19 +286,17 @@ def evaluate_report_record(
         "keyword_coverage": keyword_coverage,
         "diagnostic_count": len(errors),
         "evaluator_score": evaluator_score,
+        "stored_evaluation_score": stored_evaluation_score,
+        "stored_llm_score": stored_evaluation.get("llm_score"),
+        "rubric_score_source": rubric_source,
     }
     rubric = {
         "score": rubric_score,
-        "grade": _grade(rubric_score),
+        "grade": rubric_grade,
         "threshold": rubric_threshold,
-        "breakdown": {
-            "grounding": round(grounding_score, 2),
-            "section_structure": section_score,
-            "word_budget": round(word_score, 2),
-            "heading_structure": heading_score,
-            "source_diversity": round(diversity_score, 2),
-            "error_penalty": round(error_penalty, 2),
-        },
+        "source": rubric_source,
+        "breakdown": breakdown,
+        "weights": computed_rubric.get("weights"),
         "criteria": criteria,
     }
     benchmark = None

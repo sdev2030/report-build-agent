@@ -163,6 +163,62 @@ def test_evaluator_score_footer_is_parsed():
     assert result["metrics"]["evaluator_score"] == 8.25
 
 
+def test_persisted_evaluation_and_audit_drive_unified_rubric():
+    topic = BENCHMARK_TOPICS[1].topic
+    record = _clean_record(topic)
+    record["markdown"] = (
+        "# Report\n"
+        "*Quality evaluation: 8.50/10 (target >= 7.00; revision rounds: 0; "
+        "unified rubric 8.50/10 B)*\n"
+    )
+    record["claim_audit"] = {
+        "metrics": {
+            "prose_sentences": 120,
+            "cited_sentences": 120,
+            "declared_sentences": 120,
+            "supported_sentences": 120,
+            "uncited_sentences": 0,
+            "citation_coverage": 1.0,
+            "evidence_coverage": 1.0,
+            "supported_cited_ratio": 1.0,
+            "orphan_citations": 0,
+        },
+        "claims": [
+            {
+                "section": "1. Overview",
+                "claim": "supported claim",
+                "source_ids": [1],
+                "supported": True,
+                "status": "supported",
+                "quotes": [{"source_id": 1, "quote": "quote"}],
+            }
+        ],
+        "issues": [],
+    }
+    record["report_evaluation"] = {
+        "enabled": True,
+        "status": "llm",
+        "score": 8.5,
+        "deterministic_score": 8.5,
+        "llm_score": 4.0,
+        "llm_advisory_score": 4.0,
+        "rubric": {
+            "score": 8.5,
+            "grade": "B",
+            "breakdown": {"grounding": 7.0},
+        },
+    }
+    result = evaluate_report_record(record, Settings(), BENCHMARK_TOPICS[1])
+    assert result["rubric"]["score"] == 8.5
+    assert result["rubric"]["grade"] == "B"
+    assert result["rubric"]["source"] == "persisted_evaluation"
+    assert result["metrics"]["stored_evaluation_score"] == 8.5
+    assert result["metrics"]["stored_llm_score"] == 4.0
+    assert result["metrics"]["evaluator_score"] == 8.5
+    assert result["metrics"]["evidence_coverage"] == 1.0
+    assert result["passed"] is True
+
+
 def test_evaluate_saved_reports_and_run_benchmark(tmp_path):
     db_path = tmp_path / "eval.db"
     store = ReportStore(db_path)

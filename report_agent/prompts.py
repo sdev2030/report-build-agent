@@ -330,12 +330,16 @@ Deterministic claim/evidence audit:
 {audit_summary}
 ---
 
-Score the report from 0 to 10 on:
-- Coherence and structure across sections (non-overlapping, logical flow).
-- Grounding: claims are cited [S#], cited sources carry evidence, and unsupported claims are marked [unverified].
-- Specification coverage: each section addresses its objective and key points.
-- Executive summary accuracy and completeness.
-- Factual consistency (no contradictions or invented statistics).
+Score the report using the unified rubric (0-10):
+- Grounding (up to 7 points): declared citation coverage (weight 2.5),
+  quote-backed evidence coverage (weight 3.0), and supported-cited-claim ratio
+  (weight 1.5). Weighted claims must be backed by verbatim quotes; unsupported
+  claims marked [unverified] lower evidence coverage.
+- Structure (1.5), word budget compliance (1.0), heading structure (0.5),
+  source diversity (up to 1.0), minus a small diagnostic penalty.
+- Coherence/specification coverage and summary accuracy inform your advisory
+  score and revision flags; the deterministic unified rubric governs the final
+  report score and caps the report-level result.
 
 Return ONLY valid JSON:
 {{

@@ -47,6 +47,12 @@ from .json_utils import extract_json
 from .llm import content_text, get_llm_with_fallback
 from .persistence import ReportStore
 from .report import order_sections, render_markdown, report_title, write_report_files
+from .rubric import (
+    compute_rubric,
+    heading_metrics,
+    section_word_compliance,
+    source_metrics,
+)
 from .state import ReportState
 from .tools import make_research_tools
 from .tools.research import _web_fetch as fetch_web_page, _web_search as search_web_query
@@ -802,6 +808,11 @@ def retrieve_evidence_node(state: ReportState, settings: Settings) -> dict:
     brief = (state.get("research_brief") or "")[: settings.brief_char_budget]
     registry = SourceRegistry.from_items(state.get("sources") or [])
     errors: list[str] = []
+    trace_sections: list[dict] = []
+    search_count = 0
+    fetch_count = 0
+    fetch_attempt_count = 0
+    failed_fetch_count = 0
 
     if sections and settings.section_retrieval_enabled:
         existing = registry.items()
@@ -815,6 +826,16 @@ def retrieve_evidence_node(state: ReportState, settings: Settings) -> dict:
         for idx, spec in enumerate(sections):
             queries = _section_query_list(topic, spec if isinstance(spec, dict) else {}, settings)
             remaining_fetch = max(0, settings.section_retrieval_fetch_top)
+            section_trace = {
+                "index": idx,
+                "heading": str((spec or {}).get("heading") or f"Section {idx + 1}")
+                if isinstance(spec, dict) else f"Section {idx + 1}",
+                "queries": queries,
+                "searches": 0,
+                "fetch_attempts": [],
+                "fetched": [],
+                "packet_chars": 0,
+            }
             for query in queries:
                 if not query:
                     continue
@@ -825,6 +846,8 @@ def retrieve_evidence_node(state: ReportState, settings: Settings) -> dict:
                 }
                 try:
                     result_text = search_web_query(query, settings, registry)
+                    search_count += 1
+                    section_trace["searches"] += 1
                 except Exception as exc:  # noqa: BLE001 - retrieval must not crash
                     _note(
                         errors,
@@ -858,11 +881,28 @@ def retrieve_evidence_node(state: ReportState, settings: Settings) -> dict:
                     if not canon or canon in fetched_urls or canon in attempted_urls:
                         continue
                     attempted_urls.add(canon)
+                    fetch_attempt_count += 1
+                    section_trace["fetch_attempts"].append(url)
                     _say(f"  retrieval section {idx + 1}: fetch {url}")
                     try:
                         fetch_web_page(url, settings, registry)
                         fetched_urls.add(canon)
+                        fetched_item = next(
+                            (
+                                src
+                                for src in registry.items()
+                                if canonicalize_url(str(src.get("url") or "")) == canon
+                            ),
+                            None,
+                        )
+                        state_after = str((fetched_item or {}).get("read_state") or "")
+                        if state_after in ("retrieved", "partial"):
+                            fetch_count += 1
+                            section_trace["fetched"].append(url)
+                        else:
+                            failed_fetch_count += 1
                     except Exception as exc:  # noqa: BLE001
+                        failed_fetch_count += 1
                         _note(
                             errors,
                             f"section {idx + 1} retrieval fetch failed: "
@@ -871,6 +911,7 @@ def retrieve_evidence_node(state: ReportState, settings: Settings) -> dict:
                     remaining_fetch -= 1
                     if remaining_fetch <= 0:
                         break
+            trace_sections.append(section_trace)
 
     sources = registry.items()
     packets = build_section_packets(
@@ -881,10 +922,46 @@ def retrieve_evidence_node(state: ReportState, settings: Settings) -> dict:
         source_limit=settings.section_packet_source_limit,
         quotes_per_source=settings.section_packet_quotes_per_source,
     )
+    for trace_section in trace_sections:
+        packet = packets.get(str(trace_section["index"])) or ""
+        trace_section["packet_chars"] = len(packet)
+    retrieval_trace = {
+        "enabled": bool(settings.section_retrieval_enabled),
+        "config": {
+            "queries": settings.section_retrieval_queries,
+            "fetch_top": settings.section_retrieval_fetch_top,
+            "packet_char_budget": settings.section_packet_char_budget,
+            "packet_source_limit": settings.section_packet_source_limit,
+            "quotes_per_source": settings.section_packet_quotes_per_source,
+        },
+        "search_count": search_count,
+        "fetch_count": fetch_count,
+        "fetch_attempt_count": fetch_attempt_count,
+        "failed_fetch_count": failed_fetch_count,
+        "sections": trace_sections,
+        "source_counts": {
+            "total": len(sources),
+            "retrieved": sum(
+                1 for src in sources
+                if str(src.get("read_state") or "") == "retrieved"
+            ),
+            "partial": sum(
+                1 for src in sources
+                if str(src.get("read_state") or "") == "partial"
+            ),
+            "evidence": sum(1 for src in sources if str(src.get("evidence") or "").strip()),
+        },
+    }
     _say(
-        f"built {len(packets)} section evidence packets ({len(sources)} sources)"
+        f"built {len(packets)} section evidence packets ({len(sources)} sources, "
+        f"{fetch_count} fetched)"
     )
-    return {"section_packets": packets, "sources": sources, "errors": errors}
+    return {
+        "section_packets": packets,
+        "sources": sources,
+        "errors": errors,
+        "retrieval_trace": retrieval_trace,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1303,24 +1380,30 @@ def synthesize_summary_node(state: ReportState, settings: Settings) -> dict:
 
 
 def _deterministic_evaluation(
-    audit: dict, sections: list[dict], settings: Settings
+    audit: dict,
+    sections: list[dict],
+    sources: list,
+    settings: Settings,
+    *,
+    diagnostic_count: int = 0,
 ) -> dict:
-    """Deterministic fallback evaluation derived from the claim audit."""
+    """Deterministic fallback evaluation derived from the unified rubric."""
     metrics = audit.get("metrics") or {}
-    coverage = float(metrics.get("citation_coverage", 1.0) or 0.0)
-    evidence = float(metrics.get("evidence_coverage", 0.0) or 0.0)
-    support = float(metrics.get("supported_cited_ratio", 0.0) or 0.0)
-    orphans = int(metrics.get("orphan_citations", 0) or 0)
-    score = round(
-        10.0
-        * (
-            0.35 * coverage
-            + 0.35 * support
-            + 0.20 * evidence
-            + 0.10 * (0.0 if orphans else 1.0)
-        ),
-        2,
+    word_metrics = section_word_compliance(sections, settings)
+    heading_info = heading_metrics(sections)
+    source_info = source_metrics(sources)
+    section_count_ok = (
+        settings.min_sections <= len(sections) <= settings.max_sections
     )
+    rubric = compute_rubric(
+        metrics,
+        section_count_ok=section_count_ok,
+        word_compliance=float(word_metrics["word_compliance"]),
+        heading_structure_ok=heading_info["heading_structure_ok"],
+        unique_domains=int(source_info["unique_domains"]),
+        diagnostic_count=diagnostic_count,
+    )
+    score = float(rubric["score"])
     issues = list(audit.get("issues") or [])
     claims = audit.get("claims") or []
     bad_by_heading: dict[str, int] = {}
@@ -1355,6 +1438,8 @@ def _deterministic_evaluation(
         suggestions = "Address the deterministic claim/evidence audit issues."
     return {
         "score": score,
+        "rubric": rubric,
+        "metrics": metrics,
         "issues": issues,
         "revise_sections": flagged,
         "suggestions": suggestions,
@@ -1372,6 +1457,17 @@ def _format_audit_summary(audit: dict) -> str:
         f"supported={metrics.get('supported_sentences', 0)} "
         f"orphan_citations={metrics.get('orphan_citations', 0)}",
     ]
+    semantic = audit.get("semantic_verification") or {}
+    if semantic:
+        lines.append(
+            "semantic_verification="
+            f"{semantic.get('status', 'disabled')} "
+            f"checked={semantic.get('checked', 0)} "
+            f"supported={semantic.get('supported', 0)} "
+            f"rejected={semantic.get('rejected', 0)} "
+            f"invalid={semantic.get('invalid', 0)} "
+            f"exact_quotes={semantic.get('exact_quotes', 0)}"
+        )
     issues = [str(i) for i in (audit.get("issues") or []) if str(i).strip()]
     if issues:
         lines.append("Audit issues:")
@@ -1445,8 +1541,17 @@ def evaluate_report_node(state: ReportState, settings: Settings) -> dict:
     _add_usage(usage, semantic_usage)
     for err in semantic_errors:
         _note(errors, err)
-    deterministic = _deterministic_evaluation(audit, sections, settings)
+    diagnostic_count = len(state.get("errors") or []) + len(errors)
+    deterministic = _deterministic_evaluation(
+        audit,
+        sections,
+        sources,
+        settings,
+        diagnostic_count=diagnostic_count,
+    )
     det_score = float(deterministic["score"])
+    det_rubric = dict(deterministic.get("rubric") or {})
+    det_metrics = dict(deterministic.get("metrics") or {})
     det_issues = list(deterministic["issues"])
     det_flags = list(deterministic["revise_sections"])
     det_suggestions = str(deterministic["suggestions"])
@@ -1458,12 +1563,16 @@ def evaluate_report_node(state: ReportState, settings: Settings) -> dict:
             "score": det_score,
             "deterministic_score": det_score,
             "llm_score": None,
+            "llm_advisory_score": None,
             "min_score": settings.evaluator_min_score,
             "issues": det_issues,
             "suggestions": det_suggestions,
             "revise_sections": [],
+            "needs_revision": False,
             "revision_rounds": rounds,
-            "metrics": audit.get("metrics") or {},
+            "diagnostic_count": diagnostic_count,
+            "metrics": det_metrics,
+            "rubric": det_rubric,
         }
         return {"report_evaluation": evaluation, "claim_audit": audit, "usage": usage, "errors": errors}
 
@@ -1511,7 +1620,10 @@ def evaluate_report_node(state: ReportState, settings: Settings) -> dict:
             f"report evaluator failed: {type(exc).__name__}: {str(exc)[:160]}",
         )
 
-    final_score = min(llm_score, det_score) if llm_score is not None else det_score
+    # Unified rubric score governs report quality; the LLM evaluator score is
+    # advisory (issues/flags/feedback) and cannot override deterministic
+    # grounding gates or create score disagreement with the harness.
+    final_score = det_score
     combined_issues: list[str] = []
     seen: set[str] = set()
     for issue in det_issues + llm_issues:
@@ -1525,24 +1637,28 @@ def evaluate_report_node(state: ReportState, settings: Settings) -> dict:
             flags.append(idx)
     flags = flags[: settings.evaluator_max_sections_to_revise]
     suggestions = llm_suggestions or det_suggestions
+    needs_revision = bool(flags) and rounds < settings.evaluator_max_revision_rounds and (
+        det_score < settings.evaluator_min_score
+        or (llm_score is not None and llm_score < settings.evaluator_min_score)
+    )
     evaluation = {
         "enabled": True,
         "status": status,
         "score": round(float(final_score), 2),
         "deterministic_score": det_score,
         "llm_score": llm_score,
+        "llm_advisory_score": llm_score,
         "min_score": settings.evaluator_min_score,
         "issues": combined_issues,
         "suggestions": suggestions,
         "revise_sections": flags,
+        "needs_revision": needs_revision,
         "revision_rounds": rounds,
-        "metrics": audit.get("metrics") or {},
+        "diagnostic_count": diagnostic_count,
+        "metrics": det_metrics,
+        "rubric": det_rubric,
     }
-    if (
-        evaluation["score"] < settings.evaluator_min_score
-        and flags
-        and rounds < settings.evaluator_max_revision_rounds
-    ):
+    if needs_revision:
         _say(
             f"report evaluator score {evaluation['score']:.2f} < "
             f"{settings.evaluator_min_score:.2f}; revising section(s) {flags}"
@@ -1736,7 +1852,13 @@ def compile_report_node(state: ReportState, settings: Settings) -> dict:
     for err in semantic_errors:
         _note(state["errors"], err)
     if settings.claim_audit_enabled and audit.get("issues"):
-        _note(state["errors"], "; ".join(audit["issues"]))
+        audit_issues = [str(issue).strip() for issue in audit["issues"] if str(issue).strip()]
+        if audit_issues:
+            summary = (
+                f"claim audit: {len(audit_issues)} issue(s): "
+                + "; ".join(issue[:200] for issue in audit_issues[:20])
+            )
+            _note(state["errors"], summary[:1600])
 
     md = render_markdown(state, settings)
     paths = write_report_files(md, state, settings)
@@ -1759,6 +1881,75 @@ def _split_output_paths(paths: list[str]) -> tuple[str, str]:
     md_path = next((p for p in paths if str(p).endswith(".md")), "")
     html_path = next((p for p in paths if str(p).endswith(".html")), "")
     return md_path, html_path
+
+
+def _settings_snapshot(settings: Settings) -> dict:
+    """Non-secret settings snapshot stored for reproducibility/observability."""
+    return {
+        "model": settings.model,
+        "base_url": settings.base_url,
+        "fallback_enabled": bool(settings.fallback_base_url),
+        "fallback_model": settings.fallback_model,
+        "enable_thinking": settings.enable_thinking,
+        "thinking_nodes": settings.thinking_nodes,
+        "temperature": settings.temperature,
+        "token_budgets": {
+            "max_tokens": settings.max_tokens,
+            "outline_max_tokens": settings.outline_max_tokens,
+            "section_max_tokens": settings.section_max_tokens,
+            "research_max_tokens": settings.research_max_tokens,
+            "summary_max_tokens": settings.summary_max_tokens,
+            "revise_max_tokens": settings.revise_max_tokens,
+            "critic_max_tokens": settings.critic_max_tokens,
+            "evaluator_max_tokens": settings.evaluator_max_tokens,
+            "semantic_max_tokens": settings.semantic_max_tokens,
+        },
+        "grounding": {
+            "claim_audit_enabled": settings.claim_audit_enabled,
+            "citation_min_coverage": settings.citation_min_coverage,
+            "evidence_min_overlap": settings.evidence_min_overlap,
+            "evidence_min_coverage": settings.evidence_min_coverage,
+            "require_source_evidence": settings.require_source_evidence,
+            "semantic_verification_enabled": settings.semantic_verification_enabled,
+            "semantic_max_claims": settings.semantic_max_claims,
+            "semantic_evidence_char_budget": settings.semantic_evidence_char_budget,
+        },
+        "retrieval": {
+            "enabled": settings.section_retrieval_enabled,
+            "queries": settings.section_retrieval_queries,
+            "fetch_top": settings.section_retrieval_fetch_top,
+            "packet_char_budget": settings.section_packet_char_budget,
+            "packet_source_limit": settings.section_packet_source_limit,
+            "packet_quotes_per_source": settings.section_packet_quotes_per_source,
+        },
+        "evaluator": {
+            "enabled": settings.evaluator_enabled,
+            "min_score": settings.evaluator_min_score,
+            "overview_char_budget": settings.evaluator_overview_char_budget,
+            "max_revision_rounds": settings.evaluator_max_revision_rounds,
+            "max_sections_to_revise": settings.evaluator_max_sections_to_revise,
+        },
+        "critic": {
+            "enabled": settings.critic_enabled,
+            "min_score": settings.critic_min_score,
+        },
+        "pipeline": {
+            "target_sections": settings.target_sections,
+            "min_sections": settings.min_sections,
+            "max_sections": settings.max_sections,
+            "section_words": list(settings.section_words),
+            "section_max_parallel": settings.section_max_parallel,
+        },
+        "web": {
+            "web_search_results": settings.web_search_results,
+            "web_fetch_max_chars": settings.web_fetch_max_chars,
+            "web_fetch_max_bytes": settings.web_fetch_max_bytes,
+        },
+        "cache": {
+            "llm_cache_enabled": settings.llm_cache_enabled,
+            "web_cache_enabled": settings.web_cache_enabled,
+        },
+    }
 
 
 def persist_report_node(state: ReportState, settings: Settings) -> dict:
@@ -1786,6 +1977,7 @@ def persist_report_node(state: ReportState, settings: Settings) -> dict:
             except OSError:
                 html = ""
 
+    evaluation = state.get("report_evaluation") or {}
     record = {
         "topic": state.get("topic", ""),
         "title": report_title(state, settings),
@@ -1805,6 +1997,16 @@ def persist_report_node(state: ReportState, settings: Settings) -> dict:
         "filename_html": Path(html_path).name if html_path else "",
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "token_usage": json.dumps(state.get("usage") or {}, ensure_ascii=False),
+        "claim_audit": state.get("claim_audit") or {},
+        "report_evaluation": evaluation,
+        "revision_rounds": int(
+            state.get("revision_rounds")
+            or evaluation.get("revision_rounds")
+            or 0
+        ),
+        "retrieval_trace": state.get("retrieval_trace") or {},
+        "settings_snapshot": _settings_snapshot(settings),
+        "model": settings.model,
     }
 
     try:

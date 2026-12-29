@@ -140,10 +140,30 @@ def render_markdown(state: ReportState, settings: Settings) -> str:
         score = float(evaluation.get("score", 0.0) or 0.0)
         min_score = float(evaluation.get("min_score", 0.0) or 0.0)
         rounds = int(state.get("revision_rounds") or evaluation.get("revision_rounds") or 0)
+        rubric = evaluation.get("rubric") or {}
+        rubric_score = float(rubric.get("score", score) or score)
+        grade = str(rubric.get("grade") or "")
         lines.append(
             f"*Quality evaluation: {score:.2f}/10 (target >= {min_score:.2f}; "
-            f"revision rounds: {rounds})*"
+            f"revision rounds: {rounds}; unified rubric {rubric_score:.2f}/10"
+            + (f" {grade}" if grade else "")
+            + ")*"
         )
+        breakdown = rubric.get("breakdown") or {}
+        if breakdown:
+            llm_score = evaluation.get("llm_score")
+            advisory = (
+                f"; LLM advisory {float(llm_score):.2f}/10"
+                if llm_score is not None
+                else ""
+            )
+            lines.append(
+                f"*Rubric breakdown: grounding {float(breakdown.get('grounding', 0.0)):.2f}/7, "
+                f"structure {float(breakdown.get('section_structure', 0.0)):.2f}, "
+                f"word budget {float(breakdown.get('word_budget', 0.0)):.2f}, "
+                f"source diversity {float(breakdown.get('source_diversity', 0.0)):.2f}"
+                f"{advisory}*"
+            )
     return "\n".join(lines)
 
 

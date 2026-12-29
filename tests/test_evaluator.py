@@ -97,8 +97,10 @@ def test_evaluator_llm_high_score_clean_report():
     assert ev["enabled"] is True
     assert ev["status"] == "llm"
     assert ev["llm_score"] == 9.0
-    assert ev["deterministic_score"] == 10.0
-    assert ev["score"] == 9.0
+    assert ev["deterministic_score"] == 7.7
+    assert ev["score"] == 7.7
+    assert ev["llm_advisory_score"] == 9.0
+    assert ev["rubric"]["score"] == 7.7
     assert ev["revise_sections"] == []
     assert out["usage"]["total_tokens"] == 30
     assert out["claim_audit"]["issues"] == []
@@ -122,6 +124,7 @@ def test_evaluator_deterministic_caps_high_llm_score():
     ev = out["report_evaluation"]
     assert ev["llm_score"] == 9.0
     assert ev["deterministic_score"] < settings.evaluator_min_score
+    assert ev["score"] == ev["deterministic_score"]
     assert ev["score"] == min(ev["llm_score"], ev["deterministic_score"])
     assert ev["revise_sections"] == [0, 1]
     assert ev["status"] == "llm"
@@ -183,8 +186,11 @@ def test_evaluator_filters_invalid_revision_indexes():
     with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
         out = nodes.evaluate_report_node(state, settings)
     ev = out["report_evaluation"]
-    assert ev["score"] == 4.0
+    assert ev["llm_score"] == 4.0
+    assert ev["score"] == ev["deterministic_score"]
+    assert ev["score"] == ev["rubric"]["score"]
     assert ev["revise_sections"] == [0]
+    assert ev["needs_revision"] is True
 
 
 def test_evaluator_disabled_skips_llm():
@@ -318,6 +324,14 @@ def test_route_after_evaluation_is_bounded():
     ) == "compile_report"
     assert route_after_evaluation(
         {"report_evaluation": {"enabled": True, "score": 8.0, "revise_sections": [0]}, "revision_rounds": 0},
+        settings,
+    ) == "compile_report"
+    assert route_after_evaluation(
+        {"report_evaluation": {"enabled": True, "score": 8.0, "revise_sections": [0], "needs_revision": True}, "revision_rounds": 0},
+        settings,
+    ) == "revise_sections"
+    assert route_after_evaluation(
+        {"report_evaluation": {"enabled": True, "score": 6.0, "revise_sections": [0], "needs_revision": False}, "revision_rounds": 0},
         settings,
     ) == "compile_report"
     assert route_after_evaluation(

@@ -196,6 +196,76 @@ def test_schema_file_matches_fallback(db, tmp_path):
             "id", "topic", "title", "filename_md", "filename_html", "md_path",
             "html_path", "markdown", "html", "outline", "sections", "sources",
             "errors", "section_count", "source_count", "word_count", "status",
-            "created_at", "token_usage",
+            "created_at", "token_usage", "claim_audit", "report_evaluation",
+            "revision_rounds", "retrieval_trace", "settings_snapshot", "model",
         }
         assert cols == expected
+
+
+def test_sota_metadata_roundtrip(db):
+    store = ReportStore(db)
+    rid = store.save_report(
+        _record(
+            claim_audit={"metrics": {"evidence_coverage": 0.8}, "issues": []},
+            report_evaluation={"score": 8.75, "llm_score": 7.0, "rubric": {"score": 8.75}},
+            revision_rounds=2,
+            retrieval_trace={"fetch_count": 3, "sections": []},
+            settings_snapshot={"model": "test-model", "retrieval": {"fetch_top": 3}},
+            model="test-model",
+        )
+    )
+    row = store.get_report(rid)
+    assert row["claim_audit"]["metrics"]["evidence_coverage"] == 0.8
+    assert row["report_evaluation"]["score"] == 8.75
+    assert row["revision_rounds"] == 2
+    assert row["retrieval_trace"]["fetch_count"] == 3
+    assert row["settings_snapshot"]["model"] == "test-model"
+    assert row["model"] == "test-model"
+    summary = store.list_reports()[0]
+    assert summary["model"] == "test-model"
+    assert summary["revision_rounds"] == 2
+    store.close()
+
+
+def test_open_migrates_legacy_database(db):
+    import sqlite3
+
+    conn = sqlite3.connect(str(db))
+    conn.executescript(
+        """
+        CREATE TABLE reports (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            topic TEXT NOT NULL,
+            title TEXT NOT NULL,
+            filename_md TEXT NOT NULL DEFAULT '',
+            filename_html TEXT NOT NULL DEFAULT '',
+            md_path TEXT NOT NULL DEFAULT '',
+            html_path TEXT NOT NULL DEFAULT '',
+            markdown TEXT NOT NULL DEFAULT '',
+            html TEXT NOT NULL DEFAULT '',
+            outline TEXT NOT NULL DEFAULT '[]',
+            sections TEXT NOT NULL DEFAULT '[]',
+            sources TEXT NOT NULL DEFAULT '[]',
+            errors TEXT NOT NULL DEFAULT '[]',
+            section_count INTEGER NOT NULL DEFAULT 0,
+            source_count INTEGER NOT NULL DEFAULT 0,
+            word_count INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'completed',
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO reports (topic, title, created_at) VALUES ('legacy', 'Legacy', '2025-01-01');
+        """
+    )
+    conn.commit()
+    conn.close()
+    store = ReportStore(db)
+    row = store.get_report(1)
+    assert row["topic"] == "legacy"
+    assert row["token_usage"] == {}
+    assert row["claim_audit"] == {}
+    assert row["report_evaluation"] == {}
+    assert row["revision_rounds"] == 0
+    assert row["retrieval_trace"] == {}
+    assert row["settings_snapshot"] == {}
+    assert row["model"] == ""
+    store.close()

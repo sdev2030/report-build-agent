@@ -105,13 +105,16 @@ def route_after_review(state: ReportState):
 def route_after_evaluation(state: ReportState, settings: Settings):
     """Bounded evaluator loop: revise flagged sections or move to compile."""
     evaluation = state.get("report_evaluation") or {}
-    if not evaluation.get("enabled"):
+    if not evaluation.get("enabled") or evaluation.get("status") == "disabled":
         return "compile_report"
     score = float(evaluation.get("score", 10.0) or 0.0)
     targets = evaluation.get("revise_sections") or []
     rounds = int(state.get("revision_rounds") or 0)
+    needs_revision = evaluation.get("needs_revision")
+    if needs_revision is None:
+        needs_revision = score < settings.evaluator_min_score
     if (
-        score < settings.evaluator_min_score
+        bool(needs_revision)
         and targets
         and rounds < settings.evaluator_max_revision_rounds
     ):

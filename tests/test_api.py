@@ -309,6 +309,38 @@ def test_report_detail_includes_token_usage(client, app_env):
     assert row["token_usage"]["total_tokens"] == 15
 
 
+def test_report_detail_includes_sota_metadata(client, app_env):
+    store = ReportStore(app_env.db_path)
+    rid = store.save_report(
+        {
+            "topic": "metadata",
+            "title": "Metadata Report",
+            "markdown": "# Metadata",
+            "model": "DeepSeek-V4.1-Flash-1214",
+            "revision_rounds": 1,
+            "claim_audit": {"metrics": {"evidence_coverage": 0.8}, "issues": []},
+            "report_evaluation": {"score": 8.4, "rubric": {"score": 8.4}},
+            "retrieval_trace": {"fetch_count": 4, "sections": []},
+            "settings_snapshot": {"model": "DeepSeek-V4.1-Flash-1214"},
+            "created_at": "2026-01-01T00:00:00",
+        }
+    )
+    store.close()
+    detail = client.get(f"/api/reports/{rid}").json()
+    assert detail["model"] == "DeepSeek-V4.1-Flash-1214"
+    assert detail["revision_rounds"] == 1
+    assert detail["claim_audit"]["metrics"]["evidence_coverage"] == 0.8
+    assert detail["report_evaluation"]["rubric"]["score"] == 8.4
+    assert detail["retrieval_trace"]["fetch_count"] == 4
+    assert detail["settings_snapshot"]["model"] == "DeepSeek-V4.1-Flash-1214"
+    summary = next(
+        r for r in client.get("/api/reports").json()["reports"] if r["id"] == rid
+    )
+    assert summary["model"] == "DeepSeek-V4.1-Flash-1214"
+    assert summary["revision_rounds"] == 1
+    assert "claim_audit" not in summary
+
+
 def test_report_list_and_detail(client):
     task_id = client.post("/api/reports", json={"topic": "library topic"}).json()["task_id"]
     task = _wait_task(client, task_id, "completed")

@@ -219,6 +219,8 @@ class ReportSummary(BaseModel):
     created_at: str
     md_path: str = ""
     html_path: str = ""
+    model: str = ""
+    revision_rounds: int = 0
     token_usage: dict = Field(default_factory=dict)
 
 
@@ -229,6 +231,10 @@ class ReportDetail(ReportSummary):
     sections: list = Field(default_factory=list)
     sources: list = Field(default_factory=list)
     errors: list = Field(default_factory=list)
+    claim_audit: dict = Field(default_factory=dict)
+    report_evaluation: dict = Field(default_factory=dict)
+    retrieval_trace: dict = Field(default_factory=dict)
+    settings_snapshot: dict = Field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -660,6 +666,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "created_at": row["created_at"],
             "md_path": row.get("md_path", ""),
             "html_path": row.get("html_path", ""),
+            "model": row.get("model", ""),
+            "revision_rounds": int(row.get("revision_rounds") or 0),
             "markdown": row.get("markdown", ""),
             "html": row.get("html", ""),
             "outline": row.get("outline") or {},
@@ -667,6 +675,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "sources": row.get("sources") or [],
             "errors": row.get("errors") or [],
             "token_usage": row.get("token_usage") or {},
+            "claim_audit": row.get("claim_audit") or {},
+            "report_evaluation": row.get("report_evaluation") or {},
+            "retrieval_trace": row.get("retrieval_trace") or {},
+            "settings_snapshot": row.get("settings_snapshot") or {},
         }
 
     @app.post("/api/tasks/{task_id}/review")

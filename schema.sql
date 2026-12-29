@@ -29,6 +29,12 @@ CREATE TABLE IF NOT EXISTS reports (
     source_count    INTEGER NOT NULL DEFAULT 0,
     word_count      INTEGER NOT NULL DEFAULT 0,
     token_usage     TEXT    NOT NULL DEFAULT '{}',
+    claim_audit     TEXT    NOT NULL DEFAULT '{}',
+    report_evaluation TEXT  NOT NULL DEFAULT '{}',
+    revision_rounds INTEGER NOT NULL DEFAULT 0,
+    retrieval_trace TEXT    NOT NULL DEFAULT '{}',
+    settings_snapshot TEXT  NOT NULL DEFAULT '{}',
+    model           TEXT    NOT NULL DEFAULT '',
     status          TEXT    NOT NULL DEFAULT 'completed',
     created_at      TEXT    NOT NULL
 );

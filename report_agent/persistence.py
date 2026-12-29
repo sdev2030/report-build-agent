@@ -54,6 +54,12 @@ CREATE TABLE IF NOT EXISTS reports (
     source_count    INTEGER NOT NULL DEFAULT 0,
     word_count      INTEGER NOT NULL DEFAULT 0,
     token_usage     TEXT    NOT NULL DEFAULT '{}',
+    claim_audit     TEXT    NOT NULL DEFAULT '{}',
+    report_evaluation TEXT  NOT NULL DEFAULT '{}',
+    revision_rounds INTEGER NOT NULL DEFAULT 0,
+    retrieval_trace TEXT    NOT NULL DEFAULT '{}',
+    settings_snapshot TEXT  NOT NULL DEFAULT '{}',
+    model           TEXT    NOT NULL DEFAULT '',
     status          TEXT    NOT NULL DEFAULT 'completed',
     created_at      TEXT    NOT NULL
 );
@@ -73,17 +79,45 @@ _SUMMARY_COLUMNS = (
     "source_count",
     "word_count",
     "token_usage",
+    "model",
+    "revision_rounds",
     "status",
     "created_at",
 )
 
-_JSON_COLUMNS = ("outline", "sections", "sources", "errors", "token_usage")
+_JSON_COLUMNS = (
+    "outline",
+    "sections",
+    "sources",
+    "errors",
+    "token_usage",
+    "claim_audit",
+    "report_evaluation",
+    "retrieval_trace",
+    "settings_snapshot",
+)
 _JSON_DEFAULTS = {
     "outline": {},
     "sections": [],
     "sources": [],
     "errors": [],
     "token_usage": {},
+    "claim_audit": {},
+    "report_evaluation": {},
+    "retrieval_trace": {},
+    "settings_snapshot": {},
+}
+
+# Columns added after the initial schema; applied idempotently on open so
+# existing databases migrate without data loss.
+_MIGRATION_COLUMNS = {
+    "token_usage": "TEXT NOT NULL DEFAULT '{}'",
+    "claim_audit": "TEXT NOT NULL DEFAULT '{}'",
+    "report_evaluation": "TEXT NOT NULL DEFAULT '{}'",
+    "revision_rounds": "INTEGER NOT NULL DEFAULT 0",
+    "retrieval_trace": "TEXT NOT NULL DEFAULT '{}'",
+    "settings_snapshot": "TEXT NOT NULL DEFAULT '{}'",
+    "model": "TEXT NOT NULL DEFAULT ''",
 }
 
 # Per-path lock serializing the initialization phase (journal-mode switch +
@@ -149,14 +183,15 @@ class ReportStore:
             self._conn.execute("PRAGMA busy_timeout = 30000")
             self._conn.executescript(_load_schema())
             self._conn.commit()
-            # Lightweight migration for DBs created before token_usage existed.
-            try:
-                self._conn.execute(
-                    "ALTER TABLE reports ADD COLUMN token_usage TEXT NOT NULL DEFAULT '{}'"
-                )
-                self._conn.commit()
-            except sqlite3.OperationalError:
-                pass  # column already exists
+            # Lightweight migrations for DBs created before newer columns existed.
+            for column, ddl in _MIGRATION_COLUMNS.items():
+                try:
+                    self._conn.execute(
+                        f"ALTER TABLE reports ADD COLUMN {column} {ddl}"
+                    )
+                    self._conn.commit()
+                except sqlite3.OperationalError:
+                    pass  # column already exists
 
     # -- writes -------------------------------------------------------------
 
@@ -179,6 +214,12 @@ class ReportStore:
             "source_count": int(record.get("source_count") or 0),
             "word_count": int(record.get("word_count") or 0),
             "token_usage": _json_text(record.get("token_usage") or {}),
+            "claim_audit": _json_text(record.get("claim_audit") or {}),
+            "report_evaluation": _json_text(record.get("report_evaluation") or {}),
+            "revision_rounds": int(record.get("revision_rounds") or 0),
+            "retrieval_trace": _json_text(record.get("retrieval_trace") or {}),
+            "settings_snapshot": _json_text(record.get("settings_snapshot") or {}),
+            "model": str(record.get("model") or ""),
             "status": str(record.get("status") or "completed"),
             "created_at": str(record.get("created_at") or ""),
         }
