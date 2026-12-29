@@ -193,7 +193,7 @@ class Settings:
 
     # --- research (ReAct stage) -------------------------------------------
     max_research_steps: int = field(
-        default_factory=lambda: _env_int("RESEARCH_MAX_STEPS", 32)
+        default_factory=lambda: _env_int("RESEARCH_MAX_STEPS", 48)
     )
     web_search_results: int = field(
         default_factory=lambda: _env_int("WEB_SEARCH_RESULTS", 5)

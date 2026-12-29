@@ -67,6 +67,7 @@ def test_sota_budget_and_overlap_defaults():
     assert s.evidence_min_coverage == 0.4
     assert s.summary_word_min == 150
     assert s.summary_word_max == 250
+    assert s.max_research_steps == 48
     assert s.section_retrieval_queries == 3
     assert s.section_retrieval_fetch_top == 3
     assert s.section_packet_char_budget == 9000
