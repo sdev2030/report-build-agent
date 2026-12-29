@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+from pathlib import Path
 import re
 
 from report_agent.config import Settings
@@ -9,7 +11,13 @@ from report_agent.nodes import (
     _clean_section_body,
     _strip_leading_section_heading,
 )
-from report_agent.report import markdown_to_html, render_markdown, _sanitize_html_fragment
+from report_agent.report import (
+    _sanitize_html_fragment,
+    markdown_to_html,
+    render_markdown,
+    write_report_files,
+)
+import report_agent.report as report_module
 
 
 def test_sanitizer_strips_scripts_and_dangerous_tags():
@@ -85,3 +93,29 @@ def test_duplicate_section_headings_get_unique_resolvable_toc_anchors():
     html = markdown_to_html(md, title="Report")
     ids = set(re.findall(r'<h[1-3] id="([^"]+)"', html))
     assert all(anchor in ids for anchor in anchors)
+
+
+def test_write_report_files_avoids_same_second_collisions(tmp_path, monkeypatch):
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 1, 1, 12, 0, 0)
+
+    monkeypatch.setattr(report_module, "datetime", FixedDateTime)
+    settings = Settings(db_path="", out_dir=str(tmp_path), also_html=True)
+    state = {
+        "topic": "Same Topic",
+        "outline": {"report_title": "Same Report", "sections": []},
+        "sections": [],
+        "summary": "",
+        "sources": [],
+        "errors": [],
+    }
+    p1 = write_report_files("md-one", state, settings)
+    p2 = write_report_files("md-two", state, settings)
+    assert p1 != p2
+    assert len(p1) == 2 and len(p2) == 2
+    assert Path(p1[0]).read_text(encoding="utf-8") == "md-one"
+    assert Path(p2[0]).read_text(encoding="utf-8") == "md-two"
+    assert Path(p1[1]).is_file() and Path(p2[1]).is_file()
+    assert p1[1] != p2[1]

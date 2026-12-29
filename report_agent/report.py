@@ -6,6 +6,7 @@ writes Markdown, and optionally renders HTML.
 
 from __future__ import annotations
 
+import os
 import re
 from datetime import datetime
 from pathlib import Path
@@ -355,16 +356,33 @@ def write_report_files(md: str, state: ReportState, settings: Settings) -> list[
     out_dir.mkdir(parents=True, exist_ok=True)
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    base = out_dir / f"{stamp}-{slugify(state.get('topic', 'report'))}"
+    slug = slugify(state.get("topic", "report"))
+    attempt = 0
+    while attempt < 1000:
+        suffix = f"-{attempt}" if attempt else ""
+        base = out_dir / f"{stamp}-{slug}{suffix}"
+        md_path = base.with_suffix(".md")
+        html_path = base.with_suffix(".html")
+        try:
+            fd = os.open(md_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+            os.close(fd)
+        except FileExistsError:
+            attempt += 1
+            continue
+        if settings.also_html and html_path.exists():
+            md_path.unlink(missing_ok=True)
+            attempt += 1
+            continue
+        break
+    else:
+        raise RuntimeError("could not allocate a unique report filename")
 
     paths: list[str] = []
-    md_path = base.with_suffix(".md")
     md_path.write_text(md, encoding="utf-8")
     paths.append(str(md_path))
 
     if settings.also_html:
         try:
-            html_path = base.with_suffix(".html")
             html_path.write_text(
                 markdown_to_html(md, title=report_title(state, settings)),
                 encoding="utf-8",
