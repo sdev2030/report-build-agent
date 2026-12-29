@@ -260,8 +260,9 @@ Return ONLY valid JSON:
 # ---------------------------------------------------------------------------
 
 SUMMARY_SYSTEM = (
-    "You are an executive reader who distils long reports into crisp briefs. "
-    "You output only the summary text you were asked to write."
+    "You are an executive reader who synthesises structured report digests "
+    "into crisp, grounded briefs. You output only the summary text you were "
+    "asked to write."
 )
 
 
@@ -278,9 +279,13 @@ Condensed content of the full report:
 Requirements:
 - 150-250 words, 2-3 short paragraphs.
 - Paragraph 1: what the report covers and why it matters.
-- Paragraph 2: the most important findings, with specific names/numbers where \
-available.
+- Paragraph 2: the most important findings from ALL sections, with specific \
+names/numbers where available; preserve inline [S#] citations exactly where \
+the digest supports a claim.
 - Paragraph 3: key challenges and what to watch next.
+- Use only facts present in the structured digest; do not invent sources, \
+statistics, or claims that are absent from it. If evidence is thin, say so \
+plainly rather than smoothing it over.
 - Neutral, professional tone. Output ONLY the summary text, no heading."""
 
 

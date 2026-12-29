@@ -1,4 +1,4 @@
-"""Hermetic tests for summary digest coverage and section heading cleanup."""
+"""Hermetic tests for structured summary digests, salient selection, and heading cleanup."""
 
 from __future__ import annotations
 
@@ -24,17 +24,25 @@ def _settings(**overrides) -> Settings:
     return s
 
 
-def test_summary_digest_includes_head_tail_objective_and_key_points():
+def test_summary_digest_uses_structured_sections_and_objective_key_points():
     settings = _settings(summary_digest_char_budget=1200)
     sections = [
         {
             "heading": "1. Alpha",
-            "body": "HEAD_ONE " + "filler " * 200 + "TAIL_ONE",
+            "body": (
+                "HEAD_ONE opens the section with background. "
+                + "Filler sentence repeats generic detail. " * 30
+                + "TAIL_ONE reports 2025 results with [S2]."
+            ),
             "index": 0,
         },
         {
             "heading": "2. Beta",
-            "body": "HEAD_TWO " + "filler " * 200 + "TAIL_TWO",
+            "body": (
+                "HEAD_TWO opens the second section. "
+                + "Filler sentence repeats generic detail. " * 30
+                + "TAIL_TWO reports 2025 figures with [S3]."
+            ),
             "index": 1,
         },
     ]
@@ -72,21 +80,48 @@ def test_summary_digest_includes_head_tail_objective_and_key_points():
         )
 
     prompt = next(m.content for m in captured[0] if isinstance(m, HumanMessage))
-    assert "OBJ_MARKER" in prompt
-    assert "KP_MARKER" in prompt
-    assert "HEAD_ONE" in prompt
-    assert "TAIL_ONE" in prompt
-    assert "HEAD_TWO" in prompt
-    assert "TAIL_TWO" in prompt
-    assert "middle omitted" in prompt
+    assert "OBJ_MARKER" in prompt and "KP_MARKER" in prompt
+    assert "OBJ_TWO" in prompt and "KP_TWO" in prompt
+    assert "HEAD_ONE" in prompt and "TAIL_ONE" in prompt
+    assert "HEAD_TWO" in prompt and "TAIL_TWO" in prompt
+    assert "middle omitted" not in prompt
     assert out["summary"] == "EXECUTIVE SUMMARY"
     assert out["usage"]["total_tokens"] == 15
 
 
-def test_summary_fallback_excerpt_includes_tail():
+def test_summary_digest_includes_full_sections_when_budget_allows():
+    sections = [
+        {"heading": "1. Alpha", "body": "Alpha full body sentence with 2025 data.", "index": 0},
+        {"heading": "2. Beta", "body": "Beta full body sentence with [S1] citation.", "index": 1},
+    ]
+    digest = nodes._build_summary_digest(sections, {"sections": []}, budget=5000)
+    assert "Alpha full body sentence with 2025 data." in digest
+    assert "Beta full body sentence with [S1] citation." in digest
+    assert "middle omitted" not in digest
+
+
+def test_select_salient_sentences_keeps_cited_and_numeric_middle_claims():
+    body = (
+        "Opening generic sentence about the topic. "
+        "Another plain filler sentence repeats itself. "
+        "The middle claim reports 100 qubits in 2025 [S4] and changes the outlook. "
+        "Final generic sentence repeats itself again."
+    )
+    selected = nodes._select_salient_sentences(
+        body, "Quantum processors qubits outlook", max_chars=160
+    )
+    assert "middle claim reports 100 qubits in 2025 [S4]" in selected
+    assert len(selected) <= 160
+
+
+def test_summary_fallback_uses_salient_structured_excerpt_without_marker():
     settings = _settings()
     sections = [
-        {"heading": "1. A", "body": "START " + "x " * 300 + "END_MARKER", "index": 0},
+        {
+            "heading": "1. A",
+            "body": "START opening claim in the report. " + "Filler words repeat here. " * 60 + "END_MARKER reports 2025 results.",
+            "index": 0,
+        }
     ]
     fake_llm = MagicMock()
     fake_llm.invoke.side_effect = RuntimeError("down")
@@ -94,9 +129,36 @@ def test_summary_fallback_excerpt_includes_tail():
         out = nodes.synthesize_summary_node(
             {"topic": "T", "outline": {}, "sections": sections}, settings
         )
-    assert out["summary"].startswith("START")
-    assert "END_MARKER" in out["summary"]
-    assert "middle omitted" in out["summary"]
+    assert "START opening claim in the report." in out["summary"]
+    assert "END_MARKER reports 2025 results." in out["summary"]
+    assert "middle omitted" not in out["summary"]
+    assert any("deterministic structured excerpt" in e for e in out["errors"])
+
+
+def test_summary_fallback_combines_salient_content_from_all_sections():
+    sections = [
+        {
+            "heading": "1. Quantum",
+            "body": (
+                "Quantum processors reached 100 qubits in 2025 [S1]. "
+                + "Generic filler detail repeated. " * 10
+            ),
+            "index": 0,
+        },
+        {
+            "heading": "2. Battery",
+            "body": (
+                "Ceramic electrolytes improve battery safety [S2]. "
+                + "Generic filler detail repeated. " * 10
+            ),
+            "index": 1,
+        },
+    ]
+    out = nodes._deterministic_summary_fallback(
+        sections, {"sections": []}, max_chars=900
+    )
+    assert "Quantum processors reached 100 qubits in 2025 [S1]." in out
+    assert "Ceramic electrolytes improve battery safety [S2]." in out
 
 
 def test_write_section_strips_duplicate_generated_heading_and_counts_usage():
