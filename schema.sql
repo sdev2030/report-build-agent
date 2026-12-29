@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS reports (
     html_path       TEXT    NOT NULL DEFAULT '',
     markdown        TEXT    NOT NULL DEFAULT '',
     html            TEXT    NOT NULL DEFAULT '',
-    outline         TEXT    NOT NULL DEFAULT '[]',
+    outline         TEXT    NOT NULL DEFAULT '{}',
     sections        TEXT    NOT NULL DEFAULT '[]',
     sources         TEXT    NOT NULL DEFAULT '[]',
     errors          TEXT    NOT NULL DEFAULT '[]',

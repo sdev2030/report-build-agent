@@ -84,6 +84,7 @@ def test_save_defaults_for_missing_fields(db):
     rid = store.save_report({"topic": "t", "title": "T", "created_at": "x"})
     row = store.get_report(rid)
     assert row["markdown"] == ""
+    assert row["outline"] == {}
     assert row["sections"] == []
     assert row["errors"] == []
     assert row["section_count"] == 0
