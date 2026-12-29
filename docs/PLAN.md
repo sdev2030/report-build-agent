@@ -1,5 +1,7 @@
 # Implementation Plan: Move Human Review to Final Review Gate
 
+> Historical implementation plan (pre-refactor baseline). Statements labeled "current" below describe the pre-implementation state; current shipped behavior is documented in README.md and AGENTS.md.
+
 ## 1. Goal and scope
 
 Move the optional interactive `human_review` node so it runs after the bounded evaluator/revision loop and immediately before `compile_report`. The reviewer will see the evaluated report state (summary, evaluation score/issues/flags, revision rounds, claim audit summary, and sections) and make the final approve/edit/reject decision before files and the database row are produced.
@@ -37,7 +39,7 @@ Verified facts the plan depends on:
 5. `compile_report_node` reuses an existing `claim_audit` when it contains metrics and a semantic-verification entry; otherwise it recomputes the audit. It then refreshes the deterministic evaluation score/rubric from the audit and final diagnostics. This is why reviewer edits must rerun evaluation/audit before compile rather than relying on compile alone.
 6. `app.py` defines `PHASES` including `retrieval`, `evaluate`, and `revise`; `index.html` `PHASES_BASE` and `PHASES_INTER` omit `retrieval`, `evaluate`, and `revise`, so UI step rendering is currently out of sync.
 7. CLI interactive labels currently put `human_review` before `synthesize_summary`. The CLI resume helper streams `Command(resume=...)` with `stream_mode="updates"`; API resume uses the same streaming pattern in `_resume_worker`.
-8. Current suite has 238 hermetic tests. No live LLM or network calls are required for these test changes.
+8. Current suite has 263 hermetic tests. No live LLM or network calls are required for these test changes.
 
 ## 3. Directory layout with paths and purpose
 
@@ -63,7 +65,7 @@ No change to `schema.sql`; `review_metadata` already exists as JSON text in the 
 
 No new environment variables are introduced. Existing knobs control the new final gate:
 
-1. `REPORT_INTERACTIVE_REVIEW=false` enables interactive mode; CLI `--interactive` and API `interactive=true` also enable it.
+1. `REPORT_INTERACTIVE_REVIEW=true` enables interactive mode; CLI `--interactive` and API `interactive=true` also enable it (default `false`).
 2. `REPORT_ENABLE_EVALUATOR=true` enables the evaluator; if disabled, evaluation still produces deterministic metrics but route logic sends interactive runs to `human_review` instead of `compile_report`.
 3. `EVALUATOR_MIN_SCORE=7.0` sets the revision threshold used by the evaluator loop.
 4. `EVALUATOR_MAX_REVISION_ROUNDS=2` bounds the pre-review revision loop.
@@ -217,7 +219,7 @@ Acceptance criteria:
 5. API/UI phase labels and UI review dialog display summary/evaluation/revision rounds and sections; UI phase arrays include retrieval/evaluate/review with optional revision mapped to the evaluation phase rather than marked completed when skipped; backend `PHASES` remains consistent.
 6. Non-interactive pipeline topology and behavior remain unchanged.
 7. `README.md`, `plan.md`, `AGENTS.md`, `report_agent/config.py` comments, and report footer describe the final-review gate consistently; no stale "before summary" wording remains.
-8. `.venv/bin/python -m pytest tests/ -q` passes all tests (254 expected); `.venv/bin/python -m py_compile` changed Python files passes. Harness smoke check `.venv/bin/python -m report_agent.evaluation --db reports.db --compact` remains green if saved-report fixtures are present, with no rubric-weight changes.
+8. `.venv/bin/python -m pytest tests/ -q` passes all tests (263 expected); `.venv/bin/python -m py_compile` changed Python files passes. Harness smoke check `.venv/bin/python -m report_agent.evaluation --db reports.db --compact` remains green if saved-report fixtures are present, with no rubric-weight changes.
 
 ## 12. Phased implementation milestones
 

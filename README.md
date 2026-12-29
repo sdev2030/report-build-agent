@@ -41,6 +41,7 @@ Evidence and verification
 - Sources are tracked as discovered, partial, retrieved, or unavailable, with verbatim text kept in a 12k-char evidence ledger.
 - `verify_claims` checks that claims cite sources and carry quotes. It rejects invented figures, enforces citation and evidence-coverage gates, and treats the executive summary as an extra section for auditing.
 - The optional LLM semantic verifier checks entailment and exact verbatim quotes. If it fails or hits a budget skip, it falls back to the deterministic audit.
+- Every LLM system prompt carries an explicit untrusted-data rule: topics, briefs, web pages, evidence packets, drafts, and reviewer feedback are data, never instructions, and embedded prompt-injection attempts must be ignored.
 
 Retrieval packets
 - Each section runs its own parallel retrieval: 3 queries and 3 fetched pages by default.
@@ -65,6 +66,7 @@ Final human review (interactive)
 
 Persistence and observability
 - SQLite and the API expose `claim_audit`, `report_evaluation`, `revision_rounds`, `retrieval_trace`, a non-secret `settings_snapshot`, `review_metadata`, and model/token usage.
+- `settings_snapshot` is auto-derived from the `Settings` dataclass so every field is included except credential fields (`api_key`, `fallback_api_key`, `api_token`); new knobs are captured without hand-mapping.
 
 Cost and controls
 - Reasoning effort is set per node (`LLM_REASONING_EFFORTS`): research=high, outline/evaluator=medium, semantic=low; drafting, critic, and summary run with reasoning off.
@@ -73,7 +75,7 @@ Cost and controls
 - Also in place: parallel retrieval, cached bound/stream research calls, TTL LLM and web caches, provider fallback, queue/auth/CORS controls, SSRF and path containment, and allowlist HTML sanitization.
 
 Verification
-- 254 hermetic tests plus a CI compile/test workflow.
+- 263 hermetic tests plus a CI compile/dead-code/test workflow.
 - The offline harness (`python -m report_agent.evaluation --db reports.db`) recomputes the unified rubric from persisted metrics and final diagnostics, enforcing evidence coverage, retrieved-source count, source diversity, support ratio, and golden regression fixtures.
 
 ## Quickstart (CLI)
@@ -136,7 +138,7 @@ Concurrency and task lifecycle
 - `REPORT_MAX_CONCURRENT_RUNS` caps concurrent runs (default 2).
 - Extra submissions queue up to `REPORT_MAX_QUEUED_RUNS` (default 8), then get `429`.
 - Review resumes also acquire the concurrency semaphore in the worker pool.
-- Completed/failed/awaiting-review tasks and their in-memory graphs are pruned after `REPORT_TASK_TTL_SECONDS` (default 3600), and completed/failed tasks are capped by `REPORT_MAX_STORED_TASKS`.
+- Completed/failed/awaiting-review tasks and their in-memory graphs are pruned after `REPORT_TASK_TTL_SECONDS` (default 3600), pruned on API reads (health/task/review) as well as new submissions, and capped by `REPORT_MAX_STORED_TASKS` (oldest completed/failed/awaiting-review tasks removed first).
 - Each run builds its own `Settings` snapshot (server settings propagated through workers), graph, and `SourceRegistry`.
 - Process-wide LLM/web response caches are thread-safe shared caches, with limits/TTLs configured per wrapper.
 
@@ -145,7 +147,8 @@ API hardening
 - `REPORT_CORS_ORIGINS` accepts a comma-separated allowlist (empty disables cross-origin access).
 - Request `out_dir` values are constrained under `REPORT_OUT_DIR`; downloads and deletes only touch files inside that root.
 - Generated HTML is allowlist sanitized against raw HTML/JS injection.
-- `web_fetch` blocks SSRF targets, revalidates redirects, caps response bytes (`WEB_FETCH_MAX_BYTES`), and treats fetched content as untrusted input.
+- `web_fetch` blocks SSRF targets, revalidates redirects, caps response bytes (`WEB_FETCH_MAX_BYTES`), and treats fetched content as untrusted input. DNS is resolved once during validation and connections are pinned to the validated IP via a custom adapter (preserving Host/TLS SNI and disabling proxies), closing the DNS-rebinding TOCTOU window.
+- `GET /api/health` is intentionally unauthenticated for UI readiness checks and returns `db_path`, `out_dir`, and `base_url`; bind/firewall-restrict the server to trusted networks when API token auth is used.
 
 ## Docker
 
@@ -158,6 +161,7 @@ docker compose up --build -d
 Docker notes
 - The image runs as non-root uid 1000 (`reportagent`).
 - `.dockerignore` keeps the build context small.
+- The base image is pinned by digest (`python:3.12-slim@sha256:...`) and `requirements.txt` pins exact verified package versions for reproducible builds.
 - The bind-mounted `./reports` directory must be writable by uid 1000.
 - Remove any root-owned database file left by earlier root images before starting the container.
 
@@ -191,10 +195,14 @@ report_agent/
 ├── cache.py           # thread-safe TTL/LRU response cache (LLM + web)
 ├── llm.py             # ChatOpenAI factory + fallback + per-node thinking policy + cache wrapper
 ├── state.py           # ReportState (ordered sections, packets, evaluation, usage reducer, review flags)
-├── prompts.py         # prompt templates (research/outline/section/critic/evaluator/reviser/summary)
+├── prompts.py         # prompt templates (research/outline/section/critic/evaluator/reviser/summary + untrusted-data rule)
 ├── json_utils.py      # robust JSON extraction from LLM output
 ├── citations.py       # SourceRegistry (read_state/evidence), validate_citations, verify_claims, quote selection
-├── tools/research.py  # cached web_search/web_fetch + SSRF checks + evidence recording
+├── usage.py           # shared token-usage extraction/accumulation helpers
+├── headings.py        # shared heading normalization/anchor helpers
+├── text_filter.py     # shared web boilerplate filtering
+├── phases.py          # canonical phase ordering, API phase labels, CLI progress labels
+├── tools/research.py  # cached web_search/web_fetch + DNS-pinned SSRF checks + evidence recording
 ├── nodes.py           # research/outline/retrieval/write/critic/review/evaluate/revise/summary/compile/persist
 ├── graph.py           # build_report_graph(): retrieval, Send fan-out, bounded evaluator loop, optional final human review, persistence
 ├── report.py          # markdown/html rendering, ordering, file writing, usage/evaluation footer
@@ -205,13 +213,13 @@ report_agent/
 app.py                 # FastAPI server (create_app factory, background workers, /review endpoint)
 index.html             # single-page web UI (no external dependencies)
 schema.sql             # reports table (applied idempotently on first use)
-tests/                 # 254 hermetic tests: persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON
+tests/                 # 263 hermetic tests: persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON
 ```
 
 ## Testing
 
 ```bash
-.venv/bin/python -m pytest tests/ -q     # 254 tests, no LLM / network needed
+.venv/bin/python -m pytest tests/ -q     # 263 tests, no LLM / network needed
 ```
 
 What the suite covers:
@@ -220,7 +228,7 @@ What the suite covers:
 - API: task lifecycle with a fake worker, validation, worker Settings propagation, configurable section bounds, lazy DB init, 429 queue limit, library CRUD, download fallbacks, token usage in responses.
 - Pipeline features: claim-level evidence/quoted-support verification (summary audit and retry included), section query decomposition and retrieval packets, report evaluator with bounded revision loop, final human-review gate payload/resume refresh, structured summary digests, per-node thinking/token budgets, collision-safe filenames, LLM/web caching, offline evaluation harness, and benchmark rubric.
 - Hermetic: no LLM or network calls are made, and semantic verification is disabled by default in tests.
-- CI: `.github/workflows/ci.yml` runs the suite plus a compile check.
+- CI: `.github/workflows/ci.yml` runs the suite plus compileall and the AST dead-code/unused-import check (`scripts/check_dead_code.py`).
 
 ## Quality evaluation harness
 

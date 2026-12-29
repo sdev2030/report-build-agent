@@ -5,7 +5,7 @@
 > verifier, human-in-the-loop review (CLI `--interactive` + API review endpoint),
 > section retrieval packets, report evaluator + bounded revision loop, unified rubric,
 > structured persistence, multi-provider fallback, and token/cost accounting.
-> 254-test hermetic suite + offline benchmark harness. See §8 (backlog) for remaining ideas.
+> 263-test hermetic suite + offline benchmark harness. See §8 (backlog) for remaining ideas.
 
 ## 1. Goal
 
@@ -153,9 +153,13 @@ report_agent/
 ├── config.py            # Settings dataclass; .env / env-var driven
 ├── llm.py               # ChatOpenAI factory + get_llm_with_fallback (multi-provider failover)
 ├── state.py             # ReportState (index-aware sections reducer, usage reducer, review_feedback)
-├── prompts.py           # every prompt template (research, outline, section, critic, summary)
+├── prompts.py           # every prompt template (research, outline, section, critic, summary + untrusted-data rule)
 ├── json_utils.py        # robust JSON extraction (fences / brace balance / repair)
 ├── citations.py         # SourceRegistry + validate_citations (deterministic [S#] audit)
+├── usage.py             # shared token-usage helpers
+├── headings.py          # shared heading normalization/anchor helpers
+├── text_filter.py       # shared web boilerplate filtering
+├── phases.py            # canonical phase ordering/labels
 ├── tools/
 │   ├── __init__.py
 │   └── research.py      # web_search, web_fetch ReAct tools + html→text
@@ -169,7 +173,7 @@ report_agent/
 app.py                   # FastAPI server: task API, background worker threads, static UI
 index.html               # web UI (vanilla JS + hand-written CSS; no CDN deps, works offline)
 schema.sql               # `reports` table DDL (single source of truth; embedded fallback in persistence.py)
-tests/                   # pytest suite (254 tests): persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON
+tests/                   # pytest suite (263 tests): persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON
 Dockerfile, docker-compose.yml   # non-root uid 1000 containerized API server (ports + host-gateway extra_hosts)
 ```
 
@@ -271,7 +275,7 @@ enough to land without a redesign of the pipeline.
 
 ## 9. Pipeline Quality — Implementation Plan (v0.3.0) ✅ Shipped
 
-> **Status: all five items implemented; 254-test suite green.**
+> **Status: all five items implemented; 263-test suite green.**
 > As-built notes where the design evolved during implementation:
 > - §9.5 HITL: instead of `interrupt_before=["synthesize_summary"]`, we added
 >   a dedicated `human_review` node that calls `interrupt()` itself, wired in
@@ -427,7 +431,7 @@ then compiles and persists. Reject terminates without writing files or a row.
 | `tests/test_usage.py` | `_merge_usage` reducer; `render_markdown` includes token footer. |
 | `tests/test_hitl.py` | Graph structure/interrupt node payload, final-review routing, approve/edit/reject semantics and provenance, edit refresh/resume paths, reducer merging, CLI resume streaming, reject path marks task failed. |
 
-All existing tests must still pass after each item is landed (current: 254 tests
+All existing tests must still pass after each item is landed (current: 263 tests
 hermetic + green). SOTA additions: claim-level evidence gate, section retrieval packets,
 report evaluator/revision loop, structured summary digest, per-node thinking/token budgets
 + LLM/web caches, and offline evaluation harness/benchmarks.
