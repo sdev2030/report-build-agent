@@ -961,9 +961,12 @@ def build_section_packets(
         else:
             relevant_lines = brief_lines[:8]
         if relevant_lines:
-            lines.append("Relevant brief extracts:")
+            lines.append(
+                "Research brief context (NOT citable evidence; citations stripped; "
+                "use only for orientation and do not cite ids from this section):"
+            )
             for line in relevant_lines:
-                clipped = line[:400]
+                clipped = re.sub(r"\[S\d+\]", "", line).strip()[:400]
                 if used_chars + len(clipped) + 3 > budget:
                     break
                 lines.append(f"- {clipped}")

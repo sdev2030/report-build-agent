@@ -209,7 +209,14 @@ Writing requirements:
 lists where they genuinely improve readability.
 - Specific, factual, professional; no filler, no marketing tone, no hedging \
 stacks.
-- Cite [S#] inline for claims supported by evidence-backed Quote entries in the packet; aim for at least half of prose sentences to be supported by Quote-backed citations, not merely declared [unverified].
+- HARD GROUNDING TARGET: at least 60% of prose sentences must carry inline [S#] \
+citations supported by Evidence-backed Quote entries in the packet. Copy named \
+entities, figures, dates, and percentages exactly as written in the Quotes \
+(no rounding, derivation, or invented detail). Build paragraphs around Quote \
+facts first; keep uncited sentences to brief analysis/transitions and limit \
+[unverified] claims to genuinely unsupported statements.
+- Cite [S#] inline ONLY for sources listed under evidence-backed Quote entries; \
+never cite discovery-only snippet ids or research-brief context ids as evidence.
 - Mark claims not backed by a packet Quote as [unverified] and avoid inventing statistics or citations.
 - Output ONLY the section body in markdown."""
 
@@ -455,6 +462,7 @@ Editor feedback to fix:
 
 Writing requirements:
 - Output ONLY the revised section body in markdown; do NOT repeat the heading.
-- Keep all claims grounded in evidence-backed Quote entries with inline [S#] citations; aim for at least half of prose sentences to be Quote-supported rather than [unverified].
+- HARD GROUNDING TARGET: at least 60% of prose sentences must carry inline [S#] citations supported by Evidence-backed Quote entries in the packet. Copy entities/figures/dates exactly from Quotes; do not round, derive, or invent figures. Build from Quote facts first and keep [unverified] claims/uncited prose minimal.
+- Never cite discovery-only snippet ids or research-brief context ids as evidence.
 - Stay within {word_min}-{word_max} words; 2-5 paragraphs; specific and factual.
 - Fix the editor feedback while preserving accurate material from the draft."""

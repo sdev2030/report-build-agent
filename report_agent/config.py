@@ -281,7 +281,7 @@ class Settings:
         default_factory=lambda: _env_int("EVALUATOR_OVERVIEW_CHAR_BUDGET", 8000)
     )
     evaluator_max_revision_rounds: int = field(
-        default_factory=lambda: _env_int("EVALUATOR_MAX_REVISION_ROUNDS", 1)
+        default_factory=lambda: _env_int("EVALUATOR_MAX_REVISION_ROUNDS", 2)
     )
     evaluator_max_sections_to_revise: int = field(
         default_factory=lambda: _env_int("EVALUATOR_MAX_SECTIONS_TO_REVISE", 3)
