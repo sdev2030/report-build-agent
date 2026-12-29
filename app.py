@@ -29,6 +29,7 @@ import time
 import uuid
 from collections import deque
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -388,7 +389,7 @@ def _worker(
             _log(task, "pipeline started")
 
         try:
-            run_settings = Settings()
+            run_settings = replace(state.settings)
             run_settings.db_path = state.settings.db_path
             run_settings.out_dir = _resolve_out_dir(state.settings.out_dir, out_dir)
             if sections is not None:
@@ -396,6 +397,7 @@ def _worker(
                     run_settings.min_sections,
                     min(run_settings.max_sections, sections),
                 )
+            interactive = bool(interactive or run_settings.interactive_review)
 
             graph = build_report_graph(run_settings, interactive=interactive)
             cfg = {"configurable": {"thread_id": f"api-{task_id}"}}

@@ -629,8 +629,68 @@ def test_worker_removes_graph_and_tracks_active_runs(tmp_path, monkeypatch):
     assert app.state.active_runs == 0
 
 
-def test_real_worker_builds_settings_overrides(tmp_path, monkeypatch):
-    """The *real* worker must honor request overrides (sections/out_dir/db)."""
+def test_real_worker_propagates_server_settings_and_interactive_review(tmp_path, monkeypatch):
+    """The worker must run with the server Settings, not fresh env defaults."""
+    settings = Settings(
+        db_path=str(tmp_path / "prop.db"),
+        out_dir=str(tmp_path / "prop-out"),
+        model="CustomModel",
+        base_url="http://custom/v1",
+        target_sections=7,
+        interactive_review=True,
+        max_research_steps=41,
+        section_retrieval_queries=2,
+    )
+    app = create_app(settings)
+    app.state.tasks["prop"] = app_module._new_task("prop", "topic")
+    seen = {}
+
+    class FakeGraph:
+        def stream(self, inp, cfg, stream_mode=None):
+            yield {
+                "research": {
+                    "research_brief": "brief",
+                    "sources": [],
+                    "usage": {
+                        "prompt_tokens": 1,
+                        "completion_tokens": 2,
+                        "total_tokens": 3,
+                    },
+                }
+            }
+
+    def fake_build(s, interactive=False):
+        seen.update(
+            model=s.model,
+            base_url=s.base_url,
+            target_sections=s.target_sections,
+            interactive=interactive,
+            max_research_steps=s.max_research_steps,
+            section_retrieval_queries=s.section_retrieval_queries,
+            out_dir=s.out_dir,
+            db_path=s.db_path,
+        )
+        return FakeGraph()
+
+    monkeypatch.setattr(app_module, "build_report_graph", fake_build)
+    app_module._worker(app, "prop", "topic", 6, "custom-out", False)
+
+    assert seen["model"] == "CustomModel"
+    assert seen["base_url"] == "http://custom/v1"
+    assert seen["target_sections"] == 6
+    assert seen["interactive"] is True
+    assert seen["max_research_steps"] == 41
+    assert seen["section_retrieval_queries"] == 2
+    assert seen["db_path"] == str(tmp_path / "prop.db")
+    assert Path(seen["out_dir"]).resolve() == (
+        Path(tmp_path / "prop-out") / "custom-out"
+    ).resolve()
+    assert app.state.tasks["prop"]["status"] == "completed"
+    assert app.state.active_runs == 0
+
+
+def test_endpoint_passes_request_overrides_to_worker(tmp_path, monkeypatch):
+    """The API endpoint forwards sections/out_dir to the worker."""
     seen = {}
 
     def capture_worker(app, task_id, topic, sections, out_dir, interactive=False):
