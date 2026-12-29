@@ -21,7 +21,6 @@ from .config import Settings
 from .persistence import ReportStore
 from .rubric import (
     compute_rubric,
-    grade as _grade,
     heading_metrics as _heading_metrics,
     section_word_compliance as _section_word_compliance,
     source_metrics as _source_metrics,
@@ -232,15 +231,12 @@ def evaluate_report_record(
         diagnostic_count=len(errors),
     )
     if stored_evaluation_score is not None:
-        rubric_score = round(stored_evaluation_score, 2)
         breakdown = stored_rubric.get("breakdown") or computed_rubric["breakdown"]
-        rubric_grade = _grade(rubric_score)
-        rubric_source = "persisted_evaluation"
     else:
-        rubric_score = computed_rubric["score"]
         breakdown = computed_rubric["breakdown"]
-        rubric_grade = computed_rubric["grade"]
-        rubric_source = "recomputed"
+    rubric_score = computed_rubric["score"]
+    rubric_grade = computed_rubric["grade"]
+    rubric_source = "recomputed"
 
     criteria: dict[str, bool] = {
         "section_count": section_count_ok,

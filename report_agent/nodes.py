@@ -21,7 +21,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 from langchain.agents import create_agent
@@ -2283,16 +2283,41 @@ def compile_report_node(state: ReportState, settings: Settings) -> dict:
             )
             _note(state["errors"], summary[:1600])
 
-    md = render_markdown(state, settings)
-    paths = write_report_files(md, state, settings)
+    evaluation = state.get("report_evaluation")
+    updated_evaluation: dict | None = None
+    render_state = cast(ReportState, dict(state))
+    if isinstance(evaluation, dict):
+        final_errors = state.get("errors") or []
+        refreshed = _deterministic_evaluation(
+            audit,
+            order_sections(state.get("sections") or []),
+            state.get("sources") or [],
+            settings,
+            diagnostic_count=len(final_errors),
+        )
+        updated_evaluation = {
+            **evaluation,
+            "score": refreshed["score"],
+            "deterministic_score": refreshed["score"],
+            "rubric": refreshed["rubric"],
+            "metrics": refreshed["metrics"],
+            "diagnostic_count": len(final_errors),
+        }
+        render_state["report_evaluation"] = updated_evaluation
+
+    md = render_markdown(render_state, settings)
+    paths = write_report_files(md, render_state, settings)
     for p in paths:
         _say(f"  wrote {p}")
-    return {
+    out = {
         "report_markdown": md,
         "output_paths": paths,
         "claim_audit": audit if settings.claim_audit_enabled else {},
         "usage": semantic_usage,
     }
+    if updated_evaluation is not None:
+        out["report_evaluation"] = updated_evaluation
+    return out
 
 
 # ---------------------------------------------------------------------------

@@ -348,6 +348,39 @@ def test_graph_includes_evaluator_and_revision_nodes():
         assert "compile_report" in graph.nodes
 
 
+def test_compile_refreshes_evaluation_with_final_diagnostics():
+    settings = _settings()
+    state = {
+        "topic": "quantum",
+        "outline": {"report_title": "Quantum Report", "sections": []},
+        "sections": [
+            {
+                "heading": "1. Quantum processors",
+                "body": "Uncited prose about quantum processors without citations.",
+                "index": 0,
+            }
+        ],
+        "sources": SUPPORTED_SOURCES,
+        "errors": [],
+        "report_evaluation": {
+            "enabled": True,
+            "score": 8.5,
+            "llm_score": 7.0,
+            "rubric": {"score": 8.5, "grade": "B"},
+            "diagnostic_count": 0,
+        },
+    }
+    with patch.object(nodes, "render_markdown", return_value="# Report\n"), patch.object(
+        nodes, "write_report_files", return_value=["out/report.md"]
+    ):
+        out = nodes.compile_report_node(state, settings)
+    evaluation = out["report_evaluation"]
+    assert evaluation["diagnostic_count"] == len(state["errors"])
+    assert evaluation["score"] == evaluation["rubric"]["score"]
+    assert evaluation["score"] != 8.5
+    assert evaluation["llm_score"] == 7.0
+
+
 def test_render_markdown_includes_quality_evaluation_footer():
     state = {
         "topic": "T",

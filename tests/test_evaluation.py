@@ -218,14 +218,36 @@ def test_persisted_evaluation_and_audit_drive_unified_rubric():
         },
     }
     result = evaluate_report_record(record, Settings(), BENCHMARK_TOPICS[1])
-    assert result["rubric"]["score"] == 8.5
-    assert result["rubric"]["grade"] == "B"
-    assert result["rubric"]["source"] == "persisted_evaluation"
+    assert result["rubric"]["score"] == 10.0
+    assert result["rubric"]["grade"] == "A"
+    assert result["rubric"]["source"] == "recomputed"
     assert result["metrics"]["stored_evaluation_score"] == 8.5
     assert result["metrics"]["stored_llm_score"] == 4.0
     assert result["metrics"]["evaluator_score"] == 8.5
     assert result["metrics"]["evidence_coverage"] == 1.0
     assert result["passed"] is True
+
+
+def test_harness_recomputes_rubric_with_final_diagnostics():
+    topic = BENCHMARK_TOPICS[1].topic
+    base_record = _clean_record(topic)
+    base_record["sections"][0]["body"] = " ".join(
+        ["Uncited quantum outlook sentence."] * 120
+    )
+    base_result = evaluate_report_record(base_record, Settings(), BENCHMARK_TOPICS[1])
+    base_score = base_result["rubric"]["score"]
+
+    record = dict(base_record)
+    record["errors"] = ["compile diagnostic"]
+    record["report_evaluation"] = {
+        "enabled": True,
+        "score": base_score,
+        "rubric": {"score": base_score, "grade": "B"},
+    }
+    result = evaluate_report_record(record, Settings(), BENCHMARK_TOPICS[1])
+    assert result["rubric"]["source"] == "recomputed"
+    assert result["rubric"]["score"] == round(base_score - 0.1, 2)
+    assert result["metrics"]["stored_evaluation_score"] == base_score
 
 
 def test_summary_prose_is_audited_when_audit_is_recomputed():
