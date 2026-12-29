@@ -5,17 +5,17 @@ professional report. Powered by the locally hosted model
 (`DeepSeek-V4.1-Flash-1214`, OpenAI-compatible API on `localhost:8888`).
 
 Built with LangChain 1.x + LangGraph 1.x. The pipeline is evidence-first:
-research decomposes the topic into queries, the outline emits per-section
-retrieval queries, targeted pages are fetched in parallel into a verbatim
-evidence ledger, and each section writer receives a section-specific evidence
-packet ranked by relevance, authority/freshness and deduplicated content. A
-deterministic claim audit verifies citations, quotes, figures, provenance and
-evidence coverage; an LLM semantic verifier confirms entailment with an
-exact-quote ledger; a unified rubric governs evaluator and harness scoring;
-bounded revisions protect human-edited sections; and per-node reasoning effort,
-run token/deadline guards and LLM/web response caches control cost. Finished
-reports are stored in SQLite (structured audit/evaluation/retrieval/review
-metadata), served by FastAPI, and scored offline by a benchmark harness.
+
+- Research decomposes the topic into queries.
+- The outline emits per-section retrieval queries.
+- Targeted pages are fetched in parallel into a verbatim evidence ledger.
+- Each section writer receives a section-specific evidence packet ranked by relevance, authority/freshness, and deduplicated content.
+- A deterministic claim audit verifies citations, quotes, figures, provenance, and evidence coverage.
+- An LLM semantic verifier confirms entailment using an exact-quote ledger.
+- A unified rubric governs evaluator and harness scoring.
+- Bounded revisions protect human-edited sections.
+- Per-node reasoning effort, run token/deadline guards, and LLM/web response caches control cost.
+- Finished reports are stored in SQLite (structured audit/evaluation/retrieval/review metadata), served by FastAPI, and scored offline by a benchmark harness.
 
 ## SOTA design
 
@@ -35,12 +35,37 @@ END
 ```
 
 Key points:
-  Evidence ledger + semantic verification: sources track discovered/partial/retrieved/unavailable plus verbatim text (12k char evidence). `verify_claims` requires quotes, rejects invented figures, enforces citation and evidence-coverage gates, and audits the executive summary as an additional pseudo-section; the LLM verifier validates entailment and exact verbatim quotes, degrading to deterministic audit on failure or budget skip.
-  Retrieval packets: parallel section retrieval (default 3 queries/3 fetched per section) fetches targeted pages, ranks sources by relevance + authority/freshness, deduplicates mirrored content and penalizes repeated domains; packets separate evidence-backed Quote sources (cite only these) from discovery-only snippets.
-  Unified quality rubric: evaluator deterministic rubric, LLM advisory score/flags and harness share weights — grounding = citation coverage 25% (2.5) + quote-backed evidence coverage 30% (3.0) + supported-cited ratio 15% (1.5), plus structure, word budget, heading, source diversity and diagnostic penalty. The unified deterministic score governs report quality; LLM is advisory. Compile refreshes the score with final diagnostics and the harness recomputes the rubric authoritatively from persisted metrics/final diagnostics (persisted evaluator score remains metadata). Revisions preserve human-edited sections (`REPORT_REVISE_HUMAN_EDITS=false` default); revision provenance is recorded.
-  Persistence/observability: SQLite schema and API expose `claim_audit`, `report_evaluation`, `revision_rounds`, `retrieval_trace`, non-secret `settings_snapshot`, `review_metadata`, model and token usage.
-  Cost/control: per-node reasoning effort (`LLM_REASONING_EFFORTS`: research=high, outline/evaluator=medium, semantic=low; drafting/critic/summary off), raised local-model budgets (`LLM_MAX_TOKENS=8192`, outline=8192, section=4096, research=16384, summary=1200, revise=4096, evaluator=12288, semantic=12288), run token/deadline guards (`RUN_TOKEN_BUDGET=500000`, `RUN_DEADLINE_S=2400`), parallel retrieval, cached bound/stream research calls, TTL LLM/web caches, provider fallback, queue/auth/CORS, SSRF/path containment, allowlist HTML sanitization.
-  Verification: 238 hermetic tests + CI compile/test workflow; offline harness (`python -m report_agent.evaluation --db reports.db`) recomputes the unified rubric from persisted metrics/final diagnostics and enforces evidence coverage, retrieved-source count, source diversity, support ratio and golden regression fixtures.
+
+Evidence and verification
+- Sources are tracked as discovered, partial, retrieved, or unavailable, with verbatim text kept in a 12k-char evidence ledger.
+- `verify_claims` checks that claims cite sources and carry quotes. It rejects invented figures, enforces citation and evidence-coverage gates, and treats the executive summary as an extra section for auditing.
+- The optional LLM semantic verifier checks entailment and exact verbatim quotes. If it fails or hits a budget skip, it falls back to the deterministic audit.
+
+Retrieval packets
+- Each section runs its own parallel retrieval: 3 queries and 3 fetched pages by default.
+- Sources are ranked by relevance plus authority and freshness, mirrored content is deduplicated, and repeated domains are penalized.
+- Packets list evidence-backed Quote sources separately from discovery-only snippets. Writers may cite only the Quote sources.
+
+Unified quality rubric
+- The evaluator, LLM advisory scoring, and harness use the same weights:
+  - Grounding (6.0): citation coverage 25% (2.5), quote-backed evidence coverage 30% (3.0), supported-cited ratio 15% (1.5)
+  - Structure 1.5, word budget 1.0, heading 0.5, source diversity up to 1.0 minus a diagnostic penalty
+- The deterministic score is authoritative; the LLM evaluator score and flags are advisory.
+- Compile refreshes the score with final diagnostics. The harness recomputes the rubric from persisted metrics and final diagnostics; the persisted evaluator score stays as metadata.
+- Revisions leave human-edited sections alone by default (`REPORT_REVISE_HUMAN_EDITS=false`), and revision provenance is recorded.
+
+Persistence and observability
+- SQLite and the API expose `claim_audit`, `report_evaluation`, `revision_rounds`, `retrieval_trace`, a non-secret `settings_snapshot`, `review_metadata`, and model/token usage.
+
+Cost and controls
+- Reasoning effort is set per node (`LLM_REASONING_EFFORTS`): research=high, outline/evaluator=medium, semantic=low; drafting, critic, and summary run with reasoning off.
+- Budgets are raised for the local model: `LLM_MAX_TOKENS=8192`, outline=8192, section=4096, research=16384, summary=1200, revise=4096, evaluator=12288, semantic=12288.
+- Run guards: `RUN_TOKEN_BUDGET=500000`, `RUN_DEADLINE_S=2400`.
+- Also in place: parallel retrieval, cached bound/stream research calls, TTL LLM and web caches, provider fallback, queue/auth/CORS controls, SSRF and path containment, and allowlist HTML sanitization.
+
+Verification
+- 238 hermetic tests plus a CI compile/test workflow.
+- The offline harness (`python -m report_agent.evaluation --db reports.db`) recomputes the unified rubric from persisted metrics and final diagnostics, enforcing evidence coverage, retrieved-source count, source diversity, support ratio, and golden regression fixtures.
 
 ## Quickstart (CLI)
 
@@ -90,25 +115,20 @@ When enabled, cumulative token usage is printed at the end of the run.
 | `GET /api/reports/{id}/download?format=md\|html` | Download (file on disk, DB copy as fallback) |
 | `DELETE /api/reports/{id}` | Remove row + generated files |
 
-Concurrent runs are capped by `REPORT_MAX_CONCURRENT_RUNS` (default 2);
-further submissions queue up to `REPORT_MAX_QUEUED_RUNS` (default 8) and
-then get `429`. Review resumes also acquire the concurrency semaphore in the
-worker pool. Completed/failed/awaiting-review tasks and their in-memory graphs
-are pruned after `REPORT_TASK_TTL_SECONDS` (default 3600) and completed/failed
-tasks are capped by `REPORT_MAX_STORED_TASKS`. Each run builds its own
-`Settings` snapshot (server settings propagated through workers), graph and
-`SourceRegistry`; process-wide LLM/web response caches are thread-safe shared
-caches whose limits/TTLs are configured per wrapper.
+Concurrency and task lifecycle
+- `REPORT_MAX_CONCURRENT_RUNS` caps concurrent runs (default 2).
+- Extra submissions queue up to `REPORT_MAX_QUEUED_RUNS` (default 8), then get `429`.
+- Review resumes also acquire the concurrency semaphore in the worker pool.
+- Completed/failed/awaiting-review tasks and their in-memory graphs are pruned after `REPORT_TASK_TTL_SECONDS` (default 3600), and completed/failed tasks are capped by `REPORT_MAX_STORED_TASKS`.
+- Each run builds its own `Settings` snapshot (server settings propagated through workers), graph, and `SourceRegistry`.
+- Process-wide LLM/web response caches are thread-safe shared caches, with limits/TTLs configured per wrapper.
 
-API hardening: `REPORT_API_TOKEN` optionally requires `Authorization: Bearer <token>`
-or `X-API-Token` on `/api` data endpoints; the web UI has an optional token
-input and sends the bearer header on data/download/delete calls. `REPORT_CORS_ORIGINS`
-accepts a comma-separated allowlist (empty disables cross-origin access).
-Request `out_dir` values are constrained under `REPORT_OUT_DIR`, downloads and
-deletes only touch files inside that root, and generated HTML is allowlist
-sanitized against raw HTML/JS injection. `web_fetch` blocks SSRF targets,
-revalidates redirects, caps response bytes (`WEB_FETCH_MAX_BYTES`), and fetched
-content is treated as untrusted input.
+API hardening
+- `REPORT_API_TOKEN` optionally requires `Authorization: Bearer <token>` or `X-API-Token` on `/api` data endpoints. The web UI has an optional token input and sends the bearer header on data/download/delete calls.
+- `REPORT_CORS_ORIGINS` accepts a comma-separated allowlist (empty disables cross-origin access).
+- Request `out_dir` values are constrained under `REPORT_OUT_DIR`; downloads and deletes only touch files inside that root.
+- Generated HTML is allowlist sanitized against raw HTML/JS injection.
+- `web_fetch` blocks SSRF targets, revalidates redirects, caps response bytes (`WEB_FETCH_MAX_BYTES`), and treats fetched content as untrusted input.
 
 ## Docker
 
@@ -118,10 +138,11 @@ docker compose up --build -d
 # generated reports + reports.db persisted under ./reports
 ```
 
-The image drops to non-root uid 1000 (`reportagent`) and `.dockerignore` keeps
-the build context small. The bind-mounted `./reports` directory must be
-writable by uid 1000 (remove any root-owned database file left by earlier root
-images before starting the container).
+Docker notes
+- The image runs as non-root uid 1000 (`reportagent`).
+- `.dockerignore` keeps the build context small.
+- The bind-mounted `./reports` directory must be writable by uid 1000.
+- Remove any root-owned database file left by earlier root images before starting the container.
 
 ## How it works
 
@@ -176,17 +197,13 @@ tests/                 # 238 hermetic tests: persistence, API, citations, claims
 .venv/bin/python -m pytest tests/ -q     # 238 tests, no LLM / network needed
 ```
 
-Covers `ReportStore` (roundtrip, paging, delete, concurrency, schema incl.
-`token_usage`), the API (task lifecycle with a fake worker, validation, worker
-Settings propagation, configurable section bounds, lazy DB init, 429 queue
-limit, library CRUD, download fallbacks, token-usage in responses), plus
-the SOTA pipeline features: claim-level evidence/quoted-support verification
-(including summary audit and summary retry), section query decomposition and
-retrieval packets, report evaluator + bounded revision loop, structured summary
-digests, per-node thinking/token budgets, collision-safe filenames,
-LLM/web caching, and the offline evaluation harness/benchmark rubric (238 tests,
-hermetic — no LLM or network calls). CI runs the suite plus a compile check via
-`.github/workflows/ci.yml`.
+What the suite covers:
+
+- `ReportStore`: roundtrip, paging, delete, concurrency, schema including `token_usage`.
+- API: task lifecycle with a fake worker, validation, worker Settings propagation, configurable section bounds, lazy DB init, 429 queue limit, library CRUD, download fallbacks, token usage in responses.
+- Pipeline features: claim-level evidence/quoted-support verification (summary audit and retry included), section query decomposition and retrieval packets, report evaluator with bounded revision loop, structured summary digests, per-node thinking/token budgets, collision-safe filenames, LLM/web caching, offline evaluation harness, and benchmark rubric.
+- Hermetic: no LLM or network calls are made, and semantic verification is disabled by default in tests.
+- CI: `.github/workflows/ci.yml` runs the suite plus a compile check.
 
 ## Quality evaluation harness
 
@@ -195,46 +212,70 @@ hermetic — no LLM or network calls). CI runs the suite plus a compile check vi
 .venv/bin/python -m report_agent.evaluation --db reports.db --compact
 ```
 
-Scores every saved report offline against deterministic rubric metrics:
-citation/evidence coverage (sections + executive summary), supported-claim ratio,
-retrieved-source count, source diversity, section-count compliance, word-budget
-compliance, heading duplication, topic keyword coverage, diagnostics and the
-recomputed unified rubric (persisted evaluator score is retained as metadata).
-Benchmark topics (solid-state batteries, quantum computing 2025) require the
-report to pass the rubric threshold and all criteria; golden regression tests
-cover unverified-heavy reports and low-retrieval/low-diversity sources; exit
-code is 0 only when all benchmark topics pass.
+Scores every saved report offline using deterministic rubric metrics:
 
-All 238 tests are hermetic — no LLM or network calls are made (semantic
-verification is disabled by default in tests). CI runs the suite plus a compile
-check via `.github/workflows/ci.yml`.
+- Citation/evidence coverage (sections plus executive summary)
+- Supported-claim ratio
+- Retrieved-source count and source diversity
+- Section-count compliance and word-budget compliance
+- Heading duplication and topic keyword coverage
+- Diagnostics and the recomputed unified rubric (the persisted evaluator score stays as metadata)
+
+Benchmarks:
+
+- Benchmark topics (solid-state batteries, quantum computing 2025) must pass the rubric threshold and all criteria.
+- Golden regression tests cover unverified-heavy reports and low-retrieval/low-diversity sources.
+- Exit code is 0 only when all benchmark topics pass.
 
 ## Environment
 
-All knobs (endpoint, model, token budgets, section counts, timeouts,
-`REPORT_DB_PATH`, `REPORT_MAX_CONCURRENT_RUNS`, `REPORT_MAX_QUEUED_RUNS`,
-`REPORT_TASK_TTL_SECONDS`, `REPORT_MAX_STORED_TASKS`, `REPORT_API_TOKEN`,
-`REPORT_CORS_ORIGINS`, critic/evaluator settings, claim audit thresholds
-(`REPORT_ENABLE_CLAIM_AUDIT`, `CITATION_MIN_COVERAGE`, `EVIDENCE_MIN_OVERLAP`,
-`EVIDENCE_MIN_COVERAGE`, `REQUIRE_SOURCE_EVIDENCE`), semantic verifier settings
-(`REPORT_ENABLE_SEMANTIC_VERIFICATION`, `SEMANTIC_VERIFICATION_MAX_TOKENS`,
-`SEMANTIC_VERIFICATION_MAX_CLAIMS`,
-`SEMANTIC_VERIFICATION_EVIDENCE_CHAR_BUDGET`), retrieval packet settings
-(`SECTION_RETRIEVAL_ENABLED`, `SECTION_RETRIEVAL_QUERIES`,
-`SECTION_RETRIEVAL_FETCH_TOP`, `SECTION_RETRIEVAL_MAX_PARALLEL`,
-`SECTION_PACKET_CHAR_BUDGET`, `SECTION_PACKET_SOURCE_LIMIT`,
-`SECTION_PACKET_QUOTES_PER_SOURCE`), per-node reasoning effort/token budgets
-(`LLM_THINKING_NODES`, `LLM_REASONING_EFFORTS`, `LLM_MAX_TOKENS`,
-`LLM_OUTLINE_MAX_TOKENS`, `LLM_SECTION_MAX_TOKENS`, `RESEARCH_MAX_TOKENS`,
-`SUMMARY_MAX_TOKENS`, `REVISE_MAX_TOKENS`, `EVALUATOR_MAX_TOKENS`,
-`RESEARCH_MAX_STEPS` (default 48)), run guards
-(`RUN_TOKEN_BUDGET`, `RUN_DEADLINE_S`), caches (`LLM_CACHE_ENABLED`,
-`WEB_CACHE_ENABLED`, TTL/max entries), fallback endpoint,
-`REPORT_REVISE_HUMAN_EDITS`, `SECTION_WORD_MIN` / `SECTION_WORD_MAX`,
-`SUMMARY_DIGEST_CHAR_BUDGET`, `SUMMARY_WORD_MIN` / `SUMMARY_WORD_MAX`,
-`REPORT_MIN_SECTIONS` / `REPORT_MAX_SECTIONS`, `HEALTH_PROBE_TIMEOUT_S`,
-`REPORT_INTERACTIVE_REVIEW`, …) can be set via `.env` —
-start from [`.env.example`](.env.example). Python 3.10+, packages in
-[`requirements.txt`](requirements.txt). A reachable local model endpoint and
-outbound web access for research (the agent degrades gracefully and notes
-gaps if the web is unavailable).
+All knobs can be set via `.env`. Start from [`.env.example`](.env.example).
+
+Model and endpoint
+- Primary endpoint: `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY`, `LLM_TEMPERATURE`
+- Fallback endpoint: `LLM_FALLBACK_BASE_URL`, `LLM_FALLBACK_MODEL`, `LLM_FALLBACK_API_KEY`
+- Timeouts and retries: `LLM_TIMEOUT_S`, `LLM_MAX_RETRIES`
+- Thinking policy: `LLM_ENABLE_THINKING`, `LLM_THINKING_NODES`, `LLM_REASONING_EFFORTS`
+
+Token budgets and run guards
+- Per-node budgets: `LLM_MAX_TOKENS`, `LLM_OUTLINE_MAX_TOKENS`, `LLM_SECTION_MAX_TOKENS`, `RESEARCH_MAX_TOKENS`, `SUMMARY_MAX_TOKENS`, `REVISE_MAX_TOKENS`
+- Semantic verifier budgets: `SEMANTIC_VERIFICATION_MAX_TOKENS`, `SEMANTIC_VERIFICATION_MAX_CLAIMS`, `SEMANTIC_VERIFICATION_EVIDENCE_CHAR_BUDGET`
+- Critic/evaluator budgets: `CRITIC_MAX_TOKENS`, `EVALUATOR_MAX_TOKENS`, `EVALUATOR_OVERVIEW_CHAR_BUDGET`
+- Run guards: `RUN_TOKEN_BUDGET`, `RUN_DEADLINE_S`
+
+Research and web
+- `RESEARCH_MAX_STEPS` (default 48), `WEB_SEARCH_RESULTS`, `WEB_SEARCH_TIMEOUT_S`
+- `WEB_FETCH_MAX_CHARS`, `WEB_FETCH_MAX_BYTES`, `WEB_FETCH_TIMEOUT_S`
+- `BRIEF_CHAR_BUDGET`
+
+Retrieval packets
+- `SECTION_RETRIEVAL_ENABLED`, `SECTION_RETRIEVAL_QUERIES`, `SECTION_RETRIEVAL_FETCH_TOP`, `SECTION_RETRIEVAL_MAX_PARALLEL`
+- `SECTION_PACKET_CHAR_BUDGET`, `SECTION_PACKET_SOURCE_LIMIT`, `SECTION_PACKET_QUOTES_PER_SOURCE`
+
+Claim audit and semantic verification
+- Claim audit thresholds: `REPORT_ENABLE_CLAIM_AUDIT`, `CITATION_MIN_COVERAGE`, `EVIDENCE_MIN_OVERLAP`, `EVIDENCE_MIN_COVERAGE`, `REQUIRE_SOURCE_EVIDENCE`
+- Semantic verifier toggle: `REPORT_ENABLE_SEMANTIC_VERIFICATION`
+
+Critic, evaluator, and revisions
+- Critic: `REPORT_ENABLE_CRITIC`, `CRITIC_MIN_SCORE`
+- Evaluator: `REPORT_ENABLE_EVALUATOR`, `EVALUATOR_MIN_SCORE`, `EVALUATOR_MAX_REVISION_ROUNDS`, `EVALUATOR_MAX_SECTIONS_TO_REVISE`
+- Human edits: `REPORT_REVISE_HUMAN_EDITS`
+
+Sections and word budgets
+- `REPORT_TARGET_SECTIONS`, `REPORT_MIN_SECTIONS`, `REPORT_MAX_SECTIONS`, `SECTION_MAX_PARALLEL`
+- Section word budget: `SECTION_WORD_MIN` / `SECTION_WORD_MAX`
+- Summary: `SUMMARY_DIGEST_CHAR_BUDGET`, `SUMMARY_WORD_MIN` / `SUMMARY_WORD_MAX`
+
+Caches
+- LLM: `LLM_CACHE_ENABLED`, `LLM_CACHE_TTL_S`, `LLM_CACHE_MAX_ENTRIES`
+- Web: `WEB_CACHE_ENABLED`, `WEB_CACHE_TTL_S`, `WEB_CACHE_MAX_ENTRIES`
+
+Persistence, output, and API
+- Persistence: `REPORT_DB_PATH` (empty disables persistence)
+- Output: `REPORT_OUT_DIR`, `REPORT_HTML`
+- API server: `API_HOST`, `API_PORT`, `REPORT_MAX_CONCURRENT_RUNS`, `REPORT_MAX_QUEUED_RUNS`, `REPORT_TASK_TTL_SECONDS`, `REPORT_MAX_STORED_TASKS`, `REPORT_API_TOKEN`, `REPORT_CORS_ORIGINS`, `HEALTH_PROBE_TIMEOUT_S`
+- Interactive review: `REPORT_INTERACTIVE_REVIEW`
+
+Requirements
+- Python 3.10+; packages in [`requirements.txt`](requirements.txt).
+- A reachable local model endpoint and outbound web access for research. The agent degrades gracefully and notes gaps if the web is unavailable.
