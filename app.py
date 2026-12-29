@@ -156,7 +156,7 @@ def _probe_model_status(settings: Settings) -> dict:
 
 class ReportRequest(BaseModel):
     topic: str = Field(..., min_length=3, max_length=500, description="Topic to research and report on")
-    sections: int | None = Field(None, ge=3, le=8, description="Target section count (default from config)")
+    sections: int | None = Field(None, description="Target section count (validated against configured bounds)")
     out_dir: str | None = Field(None, max_length=256, description="Override output directory for this run")
     interactive: bool = Field(False, description="Pause after drafting for human review before final compile")
 
@@ -586,6 +586,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "out_dir": s.out_dir,
             "min_sections": s.min_sections,
             "max_sections": s.max_sections,
+            "target_sections": s.target_sections,
             "max_concurrent_runs": s.max_concurrent_runs,
             "active_runs": active_runs,
             "queued": queued,
@@ -597,6 +598,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/reports", status_code=202)
     def start_report(req: ReportRequest, request: Request) -> dict:
         _require_auth(app.state.settings, request)
+        if req.sections is not None:
+            lo = app.state.settings.min_sections
+            hi = app.state.settings.max_sections
+            if not lo <= req.sections <= hi:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"sections must be between {lo} and {hi}",
+                )
         if req.out_dir is not None:
             try:
                 _resolve_out_dir(app.state.settings.out_dir, req.out_dir)

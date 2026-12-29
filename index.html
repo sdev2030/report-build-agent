@@ -127,15 +127,22 @@ border-radius:8px;background:var(--panel2);color:var(--txt);font:13px/1.5 ui-mon
 const $=id=>document.getElementById(id);
 const PHASES_BASE=["research","outline","sections","summary","compile","persist"];
 const PHASES_INTER=["research","outline","sections","review","summary","compile","persist"];
-let taskId=null,timer=null,runInteractive=false,reviewSections=[];
+let taskId=null,timer=null,runInteractive=false,reviewSections=[],secsReady=false;
 
 async function j(url,opts){const r=await fetch(url,opts);
   if(!r.ok){let d="";try{d=(await r.json()).detail||""}catch(e){}
     throw new Error(d||r.status+" "+r.statusText)}
   return r.json()}
 
+function fillSecs(min,max,target){
+  if(secsReady||min==null||max==null)return;
+  const sel=$("secs"),opts=['<option value="">default</option>'];
+  for(let n=min;n<=max;n++)opts.push(`<option${n===target?" selected":""}>${n}</option>`);
+  sel.innerHTML=opts.join("");secsReady=true}
+
 async function health(){
   try{const h=await j("/api/health");
+    fillSecs(h.min_sections,h.max_sections,h.target_sections);
     $("dot").className="dot ok";$("ver").textContent="v"+h.version;
     $("llm").textContent=h.model+" · "+h.active_runs+" running";
   }catch(e){$("dot").className="dot bad";$("ver").textContent="offline"}}

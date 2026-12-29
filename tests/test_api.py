@@ -126,6 +126,7 @@ def test_health(client, app_env):
     assert body["status"] == "ok"
     assert "version" in body
     assert body["db_path"] == app_env.db_path
+    assert body["target_sections"] == app_env.target_sections
     assert body["active_runs"] == 0
 
 
@@ -153,6 +154,26 @@ def test_post_validation(client):
     assert client.post("/api/reports", json={"topic": "x" * 501}).status_code == 422
     assert client.post("/api/reports", json={"topic": "topic", "sections": 2}).status_code == 422
     assert client.post("/api/reports", json={"topic": "topic", "sections": 9}).status_code == 422
+
+
+def test_section_bounds_follow_server_settings(tmp_path, monkeypatch):
+    settings = Settings(
+        db_path=str(tmp_path / "bounds.db"),
+        out_dir=str(tmp_path / "bounds-out"),
+        min_sections=1,
+        max_sections=12,
+    )
+
+    def noop_worker(app, task_id, topic, sections, out_dir, interactive=False):
+        return
+
+    monkeypatch.setattr(app_module, "_worker", noop_worker)
+    monkeypatch.setattr(app_module, "_probe_model_status", _stub_probe)
+    with TestClient(create_app(settings)) as c:
+        assert c.post("/api/reports", json={"topic": "bounds", "sections": 9}).status_code == 202
+        assert c.post("/api/reports", json={"topic": "bounds", "sections": 1}).status_code == 202
+        assert c.post("/api/reports", json={"topic": "bounds", "sections": 0}).status_code == 422
+        assert c.post("/api/reports", json={"topic": "bounds", "sections": 13}).status_code == 422
 
 
 def test_topic_is_stripped(client):
