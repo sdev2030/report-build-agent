@@ -66,10 +66,17 @@ def test_sota_budget_and_overlap_defaults():
     assert s.section_packet_char_budget == 9000
     assert s.section_packet_source_limit == 8
     assert s.section_packet_quotes_per_source == 3
+    assert s.section_retrieval_max_parallel == 4
     assert s.web_fetch_max_chars == 12000
     assert s.semantic_max_tokens == 12288
     assert s.semantic_max_claims == 25
     assert s.semantic_evidence_char_budget == 12000
+    assert s.run_token_budget == 500_000
+    assert s.run_deadline_s == 2400
+    assert "research=high" in s.reasoning_efforts
+    assert "plan_outline=medium" in s.reasoning_efforts
+    assert "evaluate_report=medium" in s.reasoning_efforts
+    assert "semantic_verify=low" in s.reasoning_efforts
 
 
 def test_settings_min_greater_than_max_is_normalized():

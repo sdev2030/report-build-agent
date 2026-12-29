@@ -13,8 +13,10 @@ from report_agent.citations import SourceRegistry
 from report_agent.config import Settings
 from report_agent.llm import (
     LLM_CACHE,
+    _CachedBoundRunnable,
     _CachedChatModel,
     _FallbackChatModel,
+    _resolve_reasoning_effort,
     _resolve_thinking,
     clear_llm_cache,
     get_llm,
@@ -54,18 +56,26 @@ def test_settings_node_budgets_and_cache_fields_clamped():
     s = Settings(
         db_path="",
         thinking_nodes="Research, research, PLAN_OUTLINE,,",
+        reasoning_efforts="Research=HIGH, PLAN_OUTLINE=low, bad=extreme, write_section=none",
         research_max_tokens=0,
         summary_max_tokens=0,
         revise_max_tokens=0,
+        run_token_budget=-10,
+        run_deadline_s=-2,
+        section_retrieval_max_parallel=0,
         llm_cache_ttl_s=0,
         llm_cache_max_entries=0,
         web_cache_ttl_s=0,
         web_cache_max_entries=0,
     )
     assert s.thinking_nodes == "research,plan_outline"
+    assert s.reasoning_efforts == "research=high,plan_outline=low,write_section=none"
     assert s.research_max_tokens == 1
     assert s.summary_max_tokens == 1
     assert s.revise_max_tokens == 1
+    assert s.run_token_budget == 0
+    assert s.run_deadline_s == 0
+    assert s.section_retrieval_max_parallel == 1
     assert s.llm_cache_ttl_s == 1
     assert s.llm_cache_max_entries == 1
     assert s.web_cache_ttl_s == 1
@@ -81,11 +91,18 @@ def test_per_node_thinking_policy_defaults():
     assert _resolve_thinking(s, "write_section") is False
     assert _resolve_thinking(s, "critic") is False
     assert _resolve_thinking(s, "synthesize_summary") is False
+    assert _resolve_thinking(s, "semantic_verify") is True
 
     research_client = get_llm(s, node="research")
     assert research_client.extra_body["chat_template_kwargs"]["enable_thinking"] is True
+    assert research_client.extra_body["reasoning_effort"] == "high"
     drafting_client = get_llm(s, node="write_section")
     assert drafting_client.extra_body["chat_template_kwargs"]["enable_thinking"] is False
+    assert drafting_client.extra_body["reasoning_effort"] == "none"
+    evaluator_client = get_llm(s, node="evaluate_report")
+    assert evaluator_client.extra_body["reasoning_effort"] == "medium"
+    semantic_client = get_llm(s, node="semantic_verify")
+    assert semantic_client.extra_body["reasoning_effort"] == "low"
 
     # Empty per-node policy falls back to the global enable_thinking flag.
     s.thinking_nodes = ""
@@ -180,6 +197,75 @@ def test_llm_cache_is_keyed_by_node_policy_and_serializes_messages():
     # Ensure cache payload remains JSON-serializable.
     key = client_a._key(msgs, {})
     json.loads(key)
+
+
+def test_reasoning_effort_resolution_and_explicit_override():
+    s = Settings()
+    assert _resolve_reasoning_effort(s, "research") == "high"
+    assert _resolve_reasoning_effort(s, "plan_outline") == "medium"
+    assert _resolve_reasoning_effort(s, "evaluate_report") == "medium"
+    assert _resolve_reasoning_effort(s, "semantic_verify") == "low"
+    assert _resolve_reasoning_effort(s, "write_section") == "none"
+    assert _resolve_reasoning_effort(s, "research", reasoning_effort="none") == "none"
+    assert _resolve_reasoning_effort(s, "write_section", thinking=True) == "high"
+
+
+class _FakeTool:
+    name = "web_search"
+
+
+def test_bound_tool_stream_cache_reuses_chunks():
+    s = _settings(llm_cache_enabled=True)
+    base = MagicMock()
+    fake_bound = MagicMock()
+    fake_bound.stream.return_value = iter(["chunk-a", "chunk-b"])
+    base.bind_tools.return_value = fake_bound
+    client = _CachedChatModel(
+        base, s, node="research", thinking=True, reasoning_effort="high", max_tokens=100
+    )
+    bound = client.bind_tools([_FakeTool()])
+    assert isinstance(bound, _CachedBoundRunnable)
+    msgs = [HumanMessage(content="research turn")]
+    assert list(bound.stream(msgs)) == ["chunk-a", "chunk-b"]
+    assert list(bound.stream([HumanMessage(content="research turn")])) == [
+        "chunk-a",
+        "chunk-b",
+    ]
+    assert fake_bound.stream.call_count == 1
+    # Cache payload with bound signature remains JSON-serializable.
+    json.loads(bound._key(msgs, {}))
+
+
+def test_fallback_bound_stream_cache_preserves_failover():
+    s = _settings(llm_cache_enabled=True)
+    primary = MagicMock()
+    fallback = MagicMock()
+    fallback.openai_api_base = "http://fallback/v1"
+    primary_bound = MagicMock()
+    fallback_bound = MagicMock()
+    primary_bound.stream.return_value = iter(["primary-chunk"])
+    fallback_bound.stream.return_value = iter(["fallback-chunk"])
+    primary.bind_tools.return_value = primary_bound
+    fallback.bind_tools.return_value = fallback_bound
+    client = _FallbackChatModel(
+        primary,
+        fallback,
+        cache_settings=s,
+        node="research",
+        thinking=True,
+        reasoning_effort="high",
+        temperature=0.0,
+        max_tokens=100,
+    )
+    bound = client.bind_tools([_FakeTool()])
+    assert isinstance(bound, _CachedBoundRunnable)
+    msgs = [HumanMessage(content="research turn")]
+    assert list(bound.stream(msgs)) == ["primary-chunk"]
+    assert list(bound.stream([HumanMessage(content="research turn")])) == [
+        "primary-chunk",
+    ]
+    assert primary_bound.stream.call_count == 1
+    assert fallback_bound.stream.call_count == 0
 
 
 def test_ttl_cache_prunes_and_expires(monkeypatch):

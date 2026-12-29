@@ -243,6 +243,73 @@ def test_retrieve_evidence_searches_queries_and_fetches_top_new_source(monkeypat
     assert out["errors"] == []
 
 
+def test_retrieve_evidence_runs_sections_in_parallel_with_trace(monkeypatch):
+    calls = {"search": [], "fetch": []}
+
+    def fake_search(query, settings, registry):
+        calls["search"].append(query)
+        slug = query.split()[0].lower().strip(",")
+        url = f"https://example.com/{slug}/page"
+        registry.register(
+            f"{slug} source",
+            url,
+            "Quantum processors reached 100 qubits in 2025."
+            if slug == "quantum"
+            else "Ceramic electrolytes improve battery safety.",
+        )
+        return (
+            "Web search results:\n\n"
+            f"[S1] {slug} source\nURL: {url}\n"
+            "Relevant evidence snippet."
+        )
+
+    def fake_fetch(url, settings, registry):
+        calls["fetch"].append(url)
+        evidence = (
+            "Quantum processors reached 100 qubits in 2025. Quantum roadmap targets 1000 qubits."
+            if "quantum" in url
+            else "Ceramic electrolytes improve battery safety. Solid-state batteries avoid liquid electrolytes."
+        )
+        registry.record_fetch(url, evidence, read_state="retrieved")
+        return evidence
+
+    monkeypatch.setattr(nodes, "search_web_query", fake_search)
+    monkeypatch.setattr(nodes, "fetch_web_page", fake_fetch)
+    settings = _settings(
+        section_retrieval_enabled=True,
+        section_retrieval_queries=1,
+        section_retrieval_fetch_top=1,
+        section_retrieval_max_parallel=2,
+        section_packet_char_budget=2000,
+        section_packet_source_limit=3,
+        section_packet_quotes_per_source=2,
+    )
+    out = nodes.retrieve_evidence_node(
+        {
+            "topic": "energy storage",
+            "research_brief": "brief",
+            "outline": {"sections": [QUANTUM_SECTION, BATTERY_SECTION]},
+            "sources": [],
+        },
+        settings,
+    )
+    trace = out["retrieval_trace"]
+    assert trace["enabled"] is True
+    assert trace["config"]["max_parallel"] == 2 or trace["config"]["max_parallel"] == settings.section_retrieval_max_parallel
+    assert trace["search_count"] == 2
+    assert trace["fetch_count"] == 2
+    assert trace["fetch_attempt_count"] == 2
+    assert trace["failed_fetch_count"] == 0
+    assert [s["index"] for s in trace["sections"]] == [0, 1]
+    assert sorted(calls["search"]) == sorted(
+        [QUANTUM_SECTION["queries"][0], BATTERY_SECTION["queries"][0]]
+    )
+    assert len(calls["fetch"]) == 2
+    assert out["errors"] == []
+    assert "Quantum processors reached 100 qubits in 2025." in out["section_packets"]["0"]
+    assert "Ceramic electrolytes improve battery safety." in out["section_packets"]["1"]
+
+
 def test_retrieve_evidence_survives_search_failure(monkeypatch):
     def raising_search(query, settings, registry):
         raise RuntimeError("search backend down")

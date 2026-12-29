@@ -31,6 +31,7 @@ from langgraph.types import Command, Send, interrupt
 
 from .config import Settings
 from .nodes import (
+    _run_budget_status,
     compile_report_node,
     evaluate_report_node,
     human_review_node,
@@ -66,6 +67,7 @@ def route_after_outline(state: ReportState, settings: Settings):
     if not sections:
         return "synthesize_summary"
 
+    budget_reasons = _run_budget_status(state, settings)[0]
     topic = state.get("topic", "")
     title = outline.get("report_title") or topic
     brief = (state.get("research_brief") or "")[: settings.brief_char_budget]
@@ -91,6 +93,7 @@ def route_after_outline(state: ReportState, settings: Settings):
                     "word_min": word_min,
                     "word_max": word_max,
                     "sources": state.get("sources") or [],
+                    "budget_reasons": budget_reasons,
                 },
             )
         )

@@ -38,29 +38,77 @@ def _thinking_node_set(settings: Settings) -> set[str]:
     }
 
 
+def _reasoning_effort_map(settings: Settings) -> dict[str, str]:
+    effort_map: dict[str, str] = {}
+    for token in (settings.reasoning_efforts or "").split(","):
+        if "=" not in token:
+            continue
+        name, effort = token.split("=", 1)
+        name = name.strip().lower()
+        effort = effort.strip().lower()
+        if name and effort in {"none", "low", "medium", "high"}:
+            effort_map[name] = effort
+    return effort_map
+
+
+def _resolve_reasoning_effort(
+    settings: Settings,
+    node: str = "",
+    thinking: bool | None = None,
+    reasoning_effort: str | None = None,
+) -> str:
+    """Resolve per-node reasoning effort (none|low|medium|high)."""
+    if reasoning_effort is not None:
+        effort = str(reasoning_effort).strip().lower()
+        if effort in {"none", "low", "medium", "high"}:
+            return effort
+    if thinking is not None:
+        return "high" if thinking else "none"
+    configured = _reasoning_effort_map(settings)
+    node_key = node.strip().lower()
+    if node_key and node_key in configured:
+        return configured[node_key]
+    configured_nodes = _thinking_node_set(settings)
+    if configured_nodes and node_key:
+        return "high" if node_key in configured_nodes else "none"
+    return "high" if settings.enable_thinking else "none"
+
+
 def _resolve_thinking(
     settings: Settings, node: str = "", thinking: bool | None = None
 ) -> bool:
-    """Resolve reasoning mode for one node from the per-node policy."""
+    """Resolve reasoning mode for one node from the reasoning-effort policy."""
     if thinking is not None:
         return bool(thinking)
-    configured = _thinking_node_set(settings)
-    if configured and node:
-        return node.strip().lower() in configured
-    return bool(settings.enable_thinking)
+    return _resolve_reasoning_effort(settings, node) != "none"
 
 
-def _thinking_kwargs(settings: Settings, thinking: bool | None = None) -> dict:
+def _thinking_kwargs(
+    settings: Settings,
+    thinking: bool | None = None,
+    reasoning_effort: str | None = None,
+) -> dict:
     """Extra request body kwargs enabling/disabling reasoning mode."""
-    effective = (
-        bool(settings.enable_thinking) if thinking is None else bool(thinking)
-    )
-    if effective:
-        # DeepSeek returns reasoning separately in reasoning_content.
-        return {"extra_body": {"chat_template_kwargs": {"enable_thinking": True}}}
-    # Suppress reasoning mode so structured generation stays clean and fast.
-    # Verified against the local DeepSeek-V4.1 endpoint.
-    return {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
+    effort = reasoning_effort
+    if effort is None:
+        effort = (
+            "high"
+            if (settings.enable_thinking if thinking is None else bool(thinking))
+            else "none"
+        )
+    effort = str(effort).strip().lower()
+    if effort not in {"none", "low", "medium", "high"}:
+        effort = "none"
+    effective = effort != "none"
+    # DeepSeek returns reasoning separately in reasoning_content; explicit
+    # reasoning_effort bounds structured nodes while research/evaluator use
+    # higher effort. Verified against the local DeepSeek-V4.1 endpoint.
+    return {
+        "extra_body": {
+            "chat_template_kwargs": {"enable_thinking": effective},
+            "reasoning_effort": effort,
+        }
+    }
 
 
 def get_llm(
@@ -70,10 +118,14 @@ def get_llm(
     max_tokens: int | None = None,
     node: str = "",
     thinking: bool | None = None,
+    reasoning_effort: str | None = None,
 ) -> ChatOpenAI:
     """Create a ChatOpenAI client pointed at the local model endpoint."""
-    effective_thinking = _resolve_thinking(settings, node, thinking)
-    kwargs = _thinking_kwargs(settings, effective_thinking)
+    effective_effort = _resolve_reasoning_effort(
+        settings, node, thinking, reasoning_effort
+    )
+    effective_thinking = effective_effort != "none"
+    kwargs = _thinking_kwargs(settings, effective_thinking, effective_effort)
     resolved_temperature = (
         settings.temperature if temperature is None else temperature
     )
@@ -99,6 +151,7 @@ def get_llm_with_fallback(
     max_tokens: int | None = None,
     node: str = "",
     thinking: bool | None = None,
+    reasoning_effort: str | None = None,
 ):
     """Return an LLM client that transparently falls back to a secondary endpoint.
 
@@ -113,7 +166,10 @@ def get_llm_with_fallback(
     This is a *per-call* failover (not sticky): every invoke() re-checks the
     primary first, so a recovering primary is picked up automatically.
     """
-    effective_thinking = _resolve_thinking(settings, node, thinking)
+    effective_effort = _resolve_reasoning_effort(
+        settings, node, thinking, reasoning_effort
+    )
+    effective_thinking = effective_effort != "none"
     resolved_temperature = (
         settings.temperature if temperature is None else temperature
     )
@@ -126,6 +182,7 @@ def get_llm_with_fallback(
         max_tokens=resolved_max_tokens,
         node=node,
         thinking=effective_thinking,
+        reasoning_effort=effective_effort,
     )
     if not settings.fallback_base_url:
         if settings.llm_cache_enabled:
@@ -134,6 +191,7 @@ def get_llm_with_fallback(
                 settings,
                 node=node,
                 thinking=effective_thinking,
+                reasoning_effort=effective_effort,
                 temperature=resolved_temperature,
                 max_tokens=resolved_max_tokens,
             )
@@ -147,7 +205,7 @@ def get_llm_with_fallback(
         max_tokens=resolved_max_tokens,
         timeout=settings.llm_timeout_s,
         max_retries=settings.llm_max_retries,
-        **_thinking_kwargs(settings, effective_thinking),
+        **_thinking_kwargs(settings, effective_thinking, effective_effort),
     )
 
     return _FallbackChatModel(
@@ -156,6 +214,7 @@ def get_llm_with_fallback(
         cache_settings=settings if settings.llm_cache_enabled else None,
         node=node,
         thinking=effective_thinking,
+        reasoning_effort=effective_effort,
         temperature=resolved_temperature,
         max_tokens=resolved_max_tokens,
     )
@@ -195,6 +254,7 @@ def _cache_key(
     *,
     node: str,
     thinking: bool,
+    reasoning_effort: str = "none",
     temperature: float,
     max_tokens: int,
     inp: Any,
@@ -205,6 +265,7 @@ def _cache_key(
         "model": settings.model,
         "node": node or "",
         "thinking": bool(thinking),
+        "reasoning_effort": reasoning_effort,
         "temperature": round(float(temperature), 4),
         "max_tokens": int(max_tokens),
         "input": _serialize_for_cache(inp),
@@ -237,6 +298,182 @@ async def _ainvoke_one(runnable: Any, inp: Any, config: Any, kwargs: dict) -> An
     return await runnable.ainvoke(inp, config, **kwargs)
 
 
+def _bind_signature(tools: Any, kwargs: dict | None = None) -> str:
+    """Stable cache-key component describing bound tools and bind kwargs."""
+    tool_items = tools if isinstance(tools, (list, tuple, set)) else [tools]
+    names = []
+    for tool in tool_items:
+        names.append(
+            str(getattr(tool, "name", getattr(tool, "__name__", type(tool).__name__)))
+        )
+    payload = {"tools": sorted(names), "bind_kwargs": _serialize_for_cache(kwargs or {})}
+    try:
+        return json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    except Exception:  # noqa: BLE001
+        return repr(payload)
+
+
+class _CachedBoundRunnable:
+    """Cache wrapper for bound tool/stream runnables (ReAct research calls).
+
+    Caches both invoke/ainvoke responses and streamed chunk lists so repeated
+    research turns with identical message histories reuse the cached model
+    output while tools still execute once per agent turn.
+    """
+
+    def __init__(
+        self,
+        base: Any,
+        settings: Settings,
+        *,
+        node: str = "",
+        thinking: bool | None = None,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        bind_signature: str = "",
+    ) -> None:
+        self._base = base
+        self._settings = settings
+        self._node = node or ""
+        self._reasoning_effort = _resolve_reasoning_effort(
+            settings, node, thinking, reasoning_effort
+        )
+        self._thinking = self._reasoning_effort != "none"
+        self._temperature = (
+            settings.temperature if temperature is None else temperature
+        )
+        self._max_tokens = (
+            settings.max_tokens if max_tokens is None else max_tokens
+        )
+        self._bind_signature = bind_signature
+        self._cache_enabled = bool(settings.llm_cache_enabled)
+        if self._cache_enabled:
+            _configure_cache(settings)
+
+    def _key(self, inp: Any, kwargs: dict) -> str:
+        return _cache_key(
+            self._settings,
+            node=self._node,
+            thinking=self._thinking,
+            reasoning_effort=self._reasoning_effort,
+            temperature=self._temperature,
+            max_tokens=self._max_tokens,
+            inp=inp,
+            kwargs={
+                "bind_signature": self._bind_signature,
+                "call_kwargs": kwargs,
+            },
+        )
+
+    def invoke(self, inp: Any, config: Any = None, **kwargs: Any) -> Any:
+        key = None
+        if self._cache_enabled:
+            key = self._key(inp, kwargs)
+            hit = LLM_CACHE.get(key)
+            if hit is not None:
+                return hit
+        result = _invoke_one(self._base, inp, config, kwargs)
+        if key is not None:
+            LLM_CACHE.set(key, result)
+        return result
+
+    async def ainvoke(self, inp: Any, config: Any = None, **kwargs: Any) -> Any:
+        key = None
+        if self._cache_enabled:
+            key = self._key(inp, kwargs)
+            hit = LLM_CACHE.get(key)
+            if hit is not None:
+                return hit
+        result = await _ainvoke_one(self._base, inp, config, kwargs)
+        if key is not None:
+            LLM_CACHE.set(key, result)
+        return result
+
+    def stream(self, inp: Any, config: Any = None, **kwargs: Any):
+        key = None
+        if self._cache_enabled:
+            key = self._key(inp, kwargs)
+            hit = LLM_CACHE.get(key)
+            if hit is not None:
+                for chunk in hit:
+                    yield chunk
+                return
+        iterator = (
+            self._base.stream(inp, config, **kwargs)
+            if config is not None
+            else self._base.stream(inp, **kwargs)
+        )
+        chunks: list[Any] = []
+        for chunk in iterator:
+            chunks.append(chunk)
+            yield chunk
+        if key is not None:
+            LLM_CACHE.set(key, chunks)
+
+    async def astream(self, inp: Any, config: Any = None, **kwargs: Any):
+        key = None
+        if self._cache_enabled:
+            key = self._key(inp, kwargs)
+            hit = LLM_CACHE.get(key)
+            if hit is not None:
+                for chunk in hit:
+                    yield chunk
+                return
+        iterator = (
+            self._base.astream(inp, config, **kwargs)
+            if config is not None
+            else self._base.astream(inp, **kwargs)
+        )
+        chunks: list[Any] = []
+        async for chunk in iterator:
+            chunks.append(chunk)
+            yield chunk
+        if key is not None:
+            LLM_CACHE.set(key, chunks)
+
+    def bind(self, **kwargs: Any) -> Any:
+        bound = self._base.bind(**kwargs)
+        return _wrap_cached_bound(
+            bound,
+            self._settings,
+            node=self._node,
+            thinking=self._thinking,
+            reasoning_effort=self._reasoning_effort,
+            temperature=self._temperature,
+            max_tokens=self._max_tokens,
+            bind_signature=_bind_signature([], kwargs),
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base, name)
+
+
+def _wrap_cached_bound(
+    base: Any,
+    settings: Settings | None,
+    *,
+    node: str = "",
+    thinking: bool | None = None,
+    reasoning_effort: str | None = None,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    bind_signature: str = "",
+) -> Any:
+    if settings is None or not settings.llm_cache_enabled:
+        return base
+    return _CachedBoundRunnable(
+        base,
+        settings,
+        node=node,
+        thinking=thinking,
+        reasoning_effort=reasoning_effort,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        bind_signature=bind_signature,
+    )
+
+
 class _CachedChatModel:
     """Cache wrapper around a plain ChatOpenAI client (invoke/ainvoke only)."""
 
@@ -247,13 +484,17 @@ class _CachedChatModel:
         *,
         node: str = "",
         thinking: bool | None = None,
+        reasoning_effort: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
     ) -> None:
         self._base = base
         self._settings = settings
         self._node = node or ""
-        resolved_thinking = _resolve_thinking(settings, node, thinking)
+        self._reasoning_effort = _resolve_reasoning_effort(
+            settings, node, thinking, reasoning_effort
+        )
+        resolved_thinking = self._reasoning_effort != "none"
         self._thinking = resolved_thinking
         self._temperature = (
             settings.temperature if temperature is None else temperature
@@ -270,6 +511,7 @@ class _CachedChatModel:
             self._settings,
             node=self._node,
             thinking=self._thinking,
+            reasoning_effort=self._reasoning_effort,
             temperature=self._temperature,
             max_tokens=self._max_tokens,
             inp=inp,
@@ -311,10 +553,30 @@ class _CachedChatModel:
         return self._base.astream(inp, config, **kwargs)
 
     def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
-        return self._base.bind_tools(tools, **kwargs)
+        bound = self._base.bind_tools(tools, **kwargs)
+        return _wrap_cached_bound(
+            bound,
+            self._settings,
+            node=self._node,
+            thinking=self._thinking,
+            reasoning_effort=self._reasoning_effort,
+            temperature=self._temperature,
+            max_tokens=self._max_tokens,
+            bind_signature=_bind_signature(tools, kwargs),
+        )
 
     def bind(self, **kwargs: Any) -> Any:
-        return self._base.bind(**kwargs)
+        bound = self._base.bind(**kwargs)
+        return _wrap_cached_bound(
+            bound,
+            self._settings,
+            node=self._node,
+            thinking=self._thinking,
+            reasoning_effort=self._reasoning_effort,
+            temperature=self._temperature,
+            max_tokens=self._max_tokens,
+            bind_signature=_bind_signature([], kwargs),
+        )
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._base, name)
@@ -427,6 +689,7 @@ class _FallbackChatModel:
         cache_settings: Settings | None = None,
         node: str = "",
         thinking: bool | None = None,
+        reasoning_effort: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
     ) -> None:
@@ -438,7 +701,15 @@ class _FallbackChatModel:
             else None
         )
         self._node = node or ""
-        self._thinking = bool(thinking) if thinking is not None else False
+        effort_settings = cache_settings or Settings()
+        self._reasoning_effort = _resolve_reasoning_effort(
+            effort_settings, node, thinking, reasoning_effort
+        )
+        self._thinking = (
+            bool(thinking)
+            if thinking is not None
+            else self._reasoning_effort != "none"
+        )
         self._temperature = (
             cache_settings.temperature
             if cache_settings is not None and temperature is None
@@ -458,6 +729,7 @@ class _FallbackChatModel:
             self._cache_settings,
             node=self._node,
             thinking=self._thinking,
+            reasoning_effort=self._reasoning_effort,
             temperature=self._temperature,
             max_tokens=self._max_tokens,
             inp=inp,
@@ -561,16 +833,36 @@ class _FallbackChatModel:
             async for chunk in iterator:
                 yield chunk
 
-    def bind_tools(self, tools: Any, **kwargs: Any) -> _FallbackRunnable:
+    def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
         """Bind tools on both clients so ReAct tool-calling keeps failover."""
         primary_bound = self._primary.bind_tools(tools, **kwargs)
         fallback_bound = self._fallback.bind_tools(tools, **kwargs)
-        return _FallbackRunnable(primary_bound, fallback_bound)
+        inner = _FallbackRunnable(primary_bound, fallback_bound)
+        return _wrap_cached_bound(
+            inner,
+            self._cache_settings,
+            node=self._node,
+            thinking=self._thinking,
+            reasoning_effort=self._reasoning_effort,
+            temperature=self._temperature,
+            max_tokens=self._max_tokens,
+            bind_signature=_bind_signature(tools, kwargs),
+        )
 
-    def bind(self, **kwargs: Any) -> _FallbackRunnable:
+    def bind(self, **kwargs: Any) -> Any:
         primary_bound = self._primary.bind(**kwargs)
         fallback_bound = self._fallback.bind(**kwargs)
-        return _FallbackRunnable(primary_bound, fallback_bound)
+        inner = _FallbackRunnable(primary_bound, fallback_bound)
+        return _wrap_cached_bound(
+            inner,
+            self._cache_settings,
+            node=self._node,
+            thinking=self._thinking,
+            reasoning_effort=self._reasoning_effort,
+            temperature=self._temperature,
+            max_tokens=self._max_tokens,
+            bind_signature=_bind_signature([], kwargs),
+        )
 
     # Forward attribute access for anything else.
     def __getattr__(self, name: str) -> Any:

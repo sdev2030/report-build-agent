@@ -18,6 +18,7 @@ import json
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -87,13 +88,41 @@ def _add_usage(acc: dict, usage: dict) -> dict:
     return acc
 
 
+def _run_budget_status(
+    state: ReportState, settings: Settings
+) -> tuple[list[str], int, float]:
+    """Return (exceeded_reasons, total_tokens, elapsed_s) for run guards."""
+    reasons: list[str] = []
+    usage = state.get("usage") or {}
+    total_tokens = int(usage.get("total_tokens") or 0)
+    if settings.run_token_budget > 0 and total_tokens >= settings.run_token_budget:
+        reasons.append(
+            f"run token budget exceeded ({total_tokens:,} >= "
+            f"{settings.run_token_budget:,} tokens)"
+        )
+    elapsed = 0.0
+    started = float(state.get("run_started_at") or 0.0)
+    if started > 0:
+        elapsed = max(0.0, time.time() - started)
+        if settings.run_deadline_s > 0 and elapsed >= settings.run_deadline_s:
+            reasons.append(
+                f"run deadline exceeded ({elapsed:.0f}s >= {settings.run_deadline_s}s)"
+            )
+    return reasons, total_tokens, elapsed
+
+
 def _claims_audit_with_semantics(
-    sections: list, sources: list, settings: Settings
+    sections: list,
+    sources: list,
+    settings: Settings,
+    *,
+    semantic_skip_reason: str = "",
 ) -> tuple[dict, dict, list[str]]:
     """Run the deterministic claim audit and optional LLM entailment pass.
 
     Returns ``(audit, semantic_usage, semantic_errors)``. Semantic verification
-    degrades gracefully to the deterministic audit on LLM failure/invalid JSON.
+    degrades gracefully to the deterministic audit on LLM failure/invalid JSON
+    or when the run budget/deadline guard skips optional LLM calls.
     """
     audit = verify_claims(
         sections,
@@ -106,10 +135,22 @@ def _claims_audit_with_semantics(
     usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     errors: list[str] = []
     if settings.claim_audit_enabled and settings.semantic_verification_enabled:
-        result = verify_claims_semantically(sections, sources, audit, settings)
-        audit = result["audit"]
-        usage = result["usage"]
-        errors = list(result["errors"])
+        if semantic_skip_reason:
+            audit["semantic_verification"] = {
+                "enabled": True,
+                "status": "budget-skipped",
+                "checked": 0,
+                "supported": 0,
+                "rejected": 0,
+                "invalid": 0,
+                "exact_quotes": 0,
+                "reason": semantic_skip_reason,
+            }
+        else:
+            result = verify_claims_semantically(sections, sources, audit, settings)
+            audit = result["audit"]
+            usage = result["usage"]
+            errors = list(result["errors"])
     else:
         audit["semantic_verification"] = {
             "enabled": False,
@@ -230,6 +271,7 @@ def research_node(state: ReportState, settings: Settings) -> dict:
     errors: list[str] = []
     registry = SourceRegistry()
     usage: dict = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    run_started_at = float(state.get("run_started_at") or time.time())
 
     llm = get_llm_with_fallback(
         settings, max_tokens=settings.research_max_tokens, node="research"
@@ -244,6 +286,7 @@ def research_node(state: ReportState, settings: Settings) -> dict:
     started = time.time()
     last_brief: str | None = None
     tool_notes: list[str] = []  # (tool, short text) for the partial-brief rescue
+    budget_stopped = False
     try:
         for update in agent.stream(
             {"messages": [HumanMessage(prompts.research_task(topic))]},
@@ -266,6 +309,29 @@ def research_node(state: ReportState, settings: Settings) -> dict:
                         note = str(m.content)[:800]
                         tool_notes.append(f"[{getattr(m, 'name', 'tool')}]: {note}")
                         _say(f"  <- {getattr(m, 'name', 'tool')}: {note[:90]}")
+            if (
+                settings.run_token_budget > 0
+                and usage.get("total_tokens", 0) >= settings.run_token_budget
+            ):
+                budget_stopped = True
+                _note(
+                    errors,
+                    f"research stopped: run token budget exceeded "
+                    f"({usage.get('total_tokens', 0):,} >= "
+                    f"{settings.run_token_budget:,} tokens)",
+                )
+                break
+            if (
+                settings.run_deadline_s > 0
+                and time.time() - run_started_at >= settings.run_deadline_s
+            ):
+                budget_stopped = True
+                _note(
+                    errors,
+                    f"research stopped: run deadline exceeded "
+                    f"({settings.run_deadline_s}s)",
+                )
+                break
     except Exception as exc:  # noqa: BLE001 - degrade, don't crash the pipeline
         _note(errors, f"research agent stopped early: {type(exc).__name__}: {str(exc)[:200]}")
         _say(f"  !! research agent error: {exc}")
@@ -278,26 +344,27 @@ def research_node(state: ReportState, settings: Settings) -> dict:
         material = "\n\n".join(tool_notes[-8:])
         _say("distilling partial research material into a structured brief")
         distilled = ""
-        try:
-            llm2 = get_llm_with_fallback(
-                settings, max_tokens=settings.research_max_tokens, node="research"
-            )
-            resp = llm2.invoke(
-                [
-                    SystemMessage(prompts.DISTILL_SYSTEM),
-                    HumanMessage(
-                        f"Topic: {topic}\n\n"
-                        "Raw material collected by the research agent so far:\n"
-                        "---\n"
-                        f"{material}\n"
-                        "---\n\nWrite the final research brief now."
-                    ),
-                ]
-            )
-            distilled = content_text(resp).strip()
-            _add_usage(usage, _usage_of(resp))
-        except Exception:  # noqa: BLE001
-            pass
+        if not budget_stopped:
+            try:
+                llm2 = get_llm_with_fallback(
+                    settings, max_tokens=settings.research_max_tokens, node="research"
+                )
+                resp = llm2.invoke(
+                    [
+                        SystemMessage(prompts.DISTILL_SYSTEM),
+                        HumanMessage(
+                            f"Topic: {topic}\n\n"
+                            "Raw material collected by the research agent so far:\n"
+                            "---\n"
+                            f"{material}\n"
+                            "---\n\nWrite the final research brief now."
+                        ),
+                    ]
+                )
+                distilled = content_text(resp).strip()
+                _add_usage(usage, _usage_of(resp))
+            except Exception:  # noqa: BLE001
+                pass
         if distilled:
             brief = distilled
             _note(errors, "research brief was cut off; distilled from partial tool results")
@@ -318,7 +385,13 @@ def research_node(state: ReportState, settings: Settings) -> dict:
 
     sources = registry.items()
     _say(f"brief: {len(brief)} chars, {len(sources)} sources, {time.time() - started:.0f}s")
-    return {"research_brief": brief, "sources": sources, "usage": usage, "errors": errors}
+    return {
+        "research_brief": brief,
+        "sources": sources,
+        "usage": usage,
+        "errors": errors,
+        "run_started_at": run_started_at,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -549,6 +622,12 @@ def plan_outline_node(state: ReportState, settings: Settings) -> dict:
 
     outline: dict | None = None
     usage: dict = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    budget_reasons = _run_budget_status(state, settings)[0]
+    if budget_reasons:
+        _note(errors, f"outline LLM skipped: {'; '.join(budget_reasons)}; using fallback outline")
+        outline = fallback_outline(topic, settings.target_sections)
+        _say(f"outline: {outline['report_title']!r} ({len(outline['sections'])} sections)")
+        return {"outline": outline, "sections": [], "usage": usage, "errors": errors}
     prompt_base = prompts.outline_prompt(
         topic,
         brief,
@@ -809,10 +888,6 @@ def retrieve_evidence_node(state: ReportState, settings: Settings) -> dict:
     registry = SourceRegistry.from_items(state.get("sources") or [])
     errors: list[str] = []
     trace_sections: list[dict] = []
-    search_count = 0
-    fetch_count = 0
-    fetch_attempt_count = 0
-    failed_fetch_count = 0
 
     if sections and settings.section_retrieval_enabled:
         existing = registry.items()
@@ -823,13 +898,15 @@ def retrieve_evidence_node(state: ReportState, settings: Settings) -> dict:
             and str(src.get("read_state") or "") in ("retrieved", "partial")
         }
         attempted_urls: set[str] = set()
-        for idx, spec in enumerate(sections):
-            queries = _section_query_list(topic, spec if isinstance(spec, dict) else {}, settings)
+        shared_lock = threading.Lock()
+
+        def process_section(idx: int, spec: object) -> dict:
+            spec_dict = spec if isinstance(spec, dict) else {}
+            queries = _section_query_list(topic, spec_dict, settings)
             remaining_fetch = max(0, settings.section_retrieval_fetch_top)
             section_trace = {
                 "index": idx,
-                "heading": str((spec or {}).get("heading") or f"Section {idx + 1}")
-                if isinstance(spec, dict) else f"Section {idx + 1}",
+                "heading": str(spec_dict.get("heading") or f"Section {idx + 1}"),
                 "queries": queries,
                 "searches": 0,
                 "fetch_attempts": [],
@@ -840,13 +917,13 @@ def retrieve_evidence_node(state: ReportState, settings: Settings) -> dict:
                 if not query:
                     continue
                 _say(f"  retrieval section {idx + 1}: search {query!r}")
-                before_urls = {
-                    canonicalize_url(str(src.get("url") or ""))
-                    for src in registry.items()
-                }
+                with shared_lock:
+                    before_urls = {
+                        canonicalize_url(str(src.get("url") or ""))
+                        for src in registry.items()
+                    }
                 try:
                     result_text = search_web_query(query, settings, registry)
-                    search_count += 1
                     section_trace["searches"] += 1
                 except Exception as exc:  # noqa: BLE001 - retrieval must not crash
                     _note(
@@ -860,10 +937,7 @@ def retrieve_evidence_node(state: ReportState, settings: Settings) -> dict:
                 urls = re.findall(r"URL:\s*(\S+)", str(result_text or ""))
                 candidates: list[str] = []
                 if urls:
-                    for url in urls:
-                        canon = canonicalize_url(url)
-                        if canon and canon not in fetched_urls and canon not in attempted_urls:
-                            candidates.append(url)
+                    candidates = list(urls)
                 else:
                     for src in registry.items():
                         url = str(src.get("url") or "")
@@ -871,22 +945,28 @@ def retrieve_evidence_node(state: ReportState, settings: Settings) -> dict:
                         if (
                             canon
                             and canon not in before_urls
-                            and canon not in fetched_urls
-                            and canon not in attempted_urls
                             and str(src.get("read_state") or "discovered") == "discovered"
                         ):
                             candidates.append(url)
-                for url in candidates[:remaining_fetch]:
+                selected_urls: list[str] = []
+                with shared_lock:
+                    for url in candidates[:remaining_fetch]:
+                        canon = canonicalize_url(url)
+                        if (
+                            canon
+                            and canon not in fetched_urls
+                            and canon not in attempted_urls
+                        ):
+                            attempted_urls.add(canon)
+                            section_trace["fetch_attempts"].append(url)
+                            selected_urls.append(url)
+                for url in selected_urls:
                     canon = canonicalize_url(url)
-                    if not canon or canon in fetched_urls or canon in attempted_urls:
+                    if not canon or canon in fetched_urls:
                         continue
-                    attempted_urls.add(canon)
-                    fetch_attempt_count += 1
-                    section_trace["fetch_attempts"].append(url)
                     _say(f"  retrieval section {idx + 1}: fetch {url}")
                     try:
                         fetch_web_page(url, settings, registry)
-                        fetched_urls.add(canon)
                         fetched_item = next(
                             (
                                 src
@@ -896,22 +976,50 @@ def retrieve_evidence_node(state: ReportState, settings: Settings) -> dict:
                             None,
                         )
                         state_after = str((fetched_item or {}).get("read_state") or "")
-                        if state_after in ("retrieved", "partial"):
-                            fetch_count += 1
-                            section_trace["fetched"].append(url)
-                        else:
-                            failed_fetch_count += 1
+                        with shared_lock:
+                            fetched_urls.add(canon)
+                            if state_after in ("retrieved", "partial"):
+                                section_trace["fetched"].append(url)
+                            else:
+                                _note(
+                                    errors,
+                                    f"section {idx + 1} retrieval fetch unavailable: {url}",
+                                )
                     except Exception as exc:  # noqa: BLE001
-                        failed_fetch_count += 1
-                        _note(
-                            errors,
-                            f"section {idx + 1} retrieval fetch failed: "
-                            f"{type(exc).__name__}: {str(exc)[:120]}",
-                        )
+                        with shared_lock:
+                            _note(
+                                errors,
+                                f"section {idx + 1} retrieval fetch failed: "
+                                f"{type(exc).__name__}: {str(exc)[:120]}",
+                            )
                     remaining_fetch -= 1
                     if remaining_fetch <= 0:
                         break
-            trace_sections.append(section_trace)
+            return section_trace
+
+        workers = max(
+            1, min(settings.section_retrieval_max_parallel, len(sections))
+        )
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                trace_sections = list(
+                    pool.map(
+                        lambda pair: process_section(pair[0], pair[1]),
+                        enumerate(sections),
+                    )
+                )
+        else:
+            trace_sections = [
+                process_section(idx, spec) for idx, spec in enumerate(sections)
+            ]
+        trace_sections.sort(key=lambda t: int(t.get("index") or 0))
+
+    search_count = sum(int(t.get("searches") or 0) for t in trace_sections)
+    fetch_attempt_count = sum(
+        len(t.get("fetch_attempts") or []) for t in trace_sections
+    )
+    fetch_count = sum(len(t.get("fetched") or []) for t in trace_sections)
+    failed_fetch_count = max(0, fetch_attempt_count - fetch_count)
 
     sources = registry.items()
     packets = build_section_packets(
@@ -933,6 +1041,7 @@ def retrieve_evidence_node(state: ReportState, settings: Settings) -> dict:
             "packet_char_budget": settings.section_packet_char_budget,
             "packet_source_limit": settings.section_packet_source_limit,
             "quotes_per_source": settings.section_packet_quotes_per_source,
+            "max_parallel": settings.section_retrieval_max_parallel,
         },
         "search_count": search_count,
         "fetch_count": fetch_count,
@@ -1188,58 +1297,66 @@ def write_section_node(
 
     body = ""
     packet = state.get("packet") or state.get("brief") or ""
-    if semaphore is not None:
-        semaphore.acquire()
-    try:
-        llm = get_llm_with_fallback(
-            settings, max_tokens=settings.section_max_tokens, node="write_section"
+    budget_reasons = state.get("budget_reasons") or []
+    if budget_reasons:
+        _note(
+            errors,
+            f"section {idx + 1} LLM skipped: {'; '.join(budget_reasons)}; "
+            "using template fallback",
         )
-        base_prompt = prompts.section_prompt(
-            topic,
-            state.get("report_title", topic),
-            idx,
-            total,
-            spec,
-            other_headings,
-            brief,
-            word_min,
-            word_max,
-            packet=packet,
-        )
-        resp = llm.invoke(
-            [
-                SystemMessage(prompts.SECTION_SYSTEM),
-                HumanMessage(base_prompt),
-            ]
-        )
-        _add_usage(usage, _usage_of(resp))
-        body = _clean_section_body(content_text(resp), heading)
-
-        # Optional critic pass: score the draft and retry once if it's weak.
-        if settings.critic_enabled and len(body) >= 120:
-            try:
-                critic_body = _critic_maybe_retry(
-                    llm,
-                    base_prompt,
-                    spec,
-                    body,
-                    word_min,
-                    word_max,
-                    settings,
-                    errors,
-                    usage=usage,
-                    sources=state.get("sources") or [],
-                )
-                if critic_body != body:
-                    body = critic_body
-                    _say(f"  section {idx + 1}: critic improved draft")
-            except Exception as exc:  # noqa: BLE001
-                _note(errors, f"section {idx + 1} critic failed: {type(exc).__name__}: {str(exc)[:120]}")
-    except Exception as exc:  # noqa: BLE001
-        _note(errors, f"section {idx + 1} writing failed: {type(exc).__name__}: {str(exc)[:160]}")
-    finally:
+    else:
         if semaphore is not None:
-            semaphore.release()
+            semaphore.acquire()
+        try:
+            llm = get_llm_with_fallback(
+                settings, max_tokens=settings.section_max_tokens, node="write_section"
+            )
+            base_prompt = prompts.section_prompt(
+                topic,
+                state.get("report_title", topic),
+                idx,
+                total,
+                spec,
+                other_headings,
+                brief,
+                word_min,
+                word_max,
+                packet=packet,
+            )
+            resp = llm.invoke(
+                [
+                    SystemMessage(prompts.SECTION_SYSTEM),
+                    HumanMessage(base_prompt),
+                ]
+            )
+            _add_usage(usage, _usage_of(resp))
+            body = _clean_section_body(content_text(resp), heading)
+
+            # Optional critic pass: score the draft and retry once if it's weak.
+            if settings.critic_enabled and len(body) >= 120:
+                try:
+                    critic_body = _critic_maybe_retry(
+                        llm,
+                        base_prompt,
+                        spec,
+                        body,
+                        word_min,
+                        word_max,
+                        settings,
+                        errors,
+                        usage=usage,
+                        sources=state.get("sources") or [],
+                    )
+                    if critic_body != body:
+                        body = critic_body
+                        _say(f"  section {idx + 1}: critic improved draft")
+                except Exception as exc:  # noqa: BLE001
+                    _note(errors, f"section {idx + 1} critic failed: {type(exc).__name__}: {str(exc)[:120]}")
+        except Exception as exc:  # noqa: BLE001
+            _note(errors, f"section {idx + 1} writing failed: {type(exc).__name__}: {str(exc)[:160]}")
+        finally:
+            if semaphore is not None:
+                semaphore.release()
 
     if len(body) < 120:
         body = fallback_section_body(spec)
@@ -1348,24 +1465,32 @@ def synthesize_summary_node(state: ReportState, settings: Settings) -> dict:
     )
 
     summary = ""
-    try:
-        llm = get_llm_with_fallback(
-            settings,
-            max_tokens=settings.summary_max_tokens,
-            node="synthesize_summary",
+    budget_reasons = _run_budget_status(state, settings)[0]
+    if budget_reasons:
+        _note(
+            errors,
+            f"summary LLM skipped: {'; '.join(budget_reasons)}; "
+            "using deterministic structured fallback",
         )
-        resp = llm.invoke(
-            [
-                SystemMessage(prompts.SUMMARY_SYSTEM),
-                HumanMessage(
-                    prompts.summary_prompt(topic, outline.get("report_title", topic), digest)
-                ),
-            ]
-        )
-        _add_usage(usage, _usage_of(resp))
-        summary = content_text(resp).strip()
-    except Exception as exc:  # noqa: BLE001
-        _note(errors, f"summary generation failed: {type(exc).__name__}: {str(exc)[:160]}")
+    else:
+        try:
+            llm = get_llm_with_fallback(
+                settings,
+                max_tokens=settings.summary_max_tokens,
+                node="synthesize_summary",
+            )
+            resp = llm.invoke(
+                [
+                    SystemMessage(prompts.SUMMARY_SYSTEM),
+                    HumanMessage(
+                        prompts.summary_prompt(topic, outline.get("report_title", topic), digest)
+                    ),
+                ]
+            )
+            _add_usage(usage, _usage_of(resp))
+            summary = content_text(resp).strip()
+        except Exception as exc:  # noqa: BLE001
+            _note(errors, f"summary generation failed: {type(exc).__name__}: {str(exc)[:160]}")
 
     if not summary and sections:
         summary = _deterministic_summary_fallback(sections, outline, 900)
@@ -1536,11 +1661,17 @@ def evaluate_report_node(state: ReportState, settings: Settings) -> dict:
     rounds = int(state.get("revision_rounds") or 0)
 
     audit, semantic_usage, semantic_errors = _claims_audit_with_semantics(
-        sections, sources, settings
+        sections,
+        sources,
+        settings,
+        semantic_skip_reason="; ".join(_run_budget_status(state, settings)[0]),
     )
+    budget_reasons = _run_budget_status(state, settings)[0]
     _add_usage(usage, semantic_usage)
     for err in semantic_errors:
         _note(errors, err)
+    if budget_reasons:
+        _note(errors, f"optional LLM stages skipped: {'; '.join(budget_reasons)}")
     diagnostic_count = len(state.get("errors") or []) + len(errors)
     deterministic = _deterministic_evaluation(
         audit,
@@ -1581,44 +1712,47 @@ def evaluate_report_node(state: ReportState, settings: Settings) -> dict:
     llm_flags: list[int] = []
     llm_suggestions = ""
     status = "llm"
-    try:
-        overview = _build_summary_digest(
-            sections, outline, settings.evaluator_overview_char_budget
-        )
-        audit_summary = _format_audit_summary(audit)
-        llm = get_llm_with_fallback(
-            settings,
-            temperature=0.0,
-            max_tokens=settings.evaluator_max_tokens,
-            node="evaluate_report",
-        )
-        resp = llm.invoke(
-            [
-                SystemMessage(prompts.REPORT_EVALUATOR_SYSTEM),
-                HumanMessage(
-                    prompts.report_evaluator_prompt(
-                        topic, title, overview, summary, audit_summary
-                    )
-                ),
-            ]
-        )
-        _add_usage(usage, _usage_of(resp))
-        parsed = extract_json(content_text(resp))
-        parsed_eval = _parse_evaluator_response(parsed, len(sections), settings)
-        if parsed_eval is None:
-            status = "fallback"
-            _note(errors, "report evaluator returned invalid JSON; using deterministic score")
-        else:
-            llm_score = float(parsed_eval["score"])
-            llm_issues = list(parsed_eval["issues"])
-            llm_flags = list(parsed_eval["revise_sections"])
-            llm_suggestions = str(parsed_eval["suggestions"])
-    except Exception as exc:  # noqa: BLE001 - evaluator degrades to deterministic
+    if budget_reasons:
         status = "fallback"
-        _note(
-            errors,
-            f"report evaluator failed: {type(exc).__name__}: {str(exc)[:160]}",
-        )
+    else:
+        try:
+            overview = _build_summary_digest(
+                sections, outline, settings.evaluator_overview_char_budget
+            )
+            audit_summary = _format_audit_summary(audit)
+            llm = get_llm_with_fallback(
+                settings,
+                temperature=0.0,
+                max_tokens=settings.evaluator_max_tokens,
+                node="evaluate_report",
+            )
+            resp = llm.invoke(
+                [
+                    SystemMessage(prompts.REPORT_EVALUATOR_SYSTEM),
+                    HumanMessage(
+                        prompts.report_evaluator_prompt(
+                            topic, title, overview, summary, audit_summary
+                        )
+                    ),
+                ]
+            )
+            _add_usage(usage, _usage_of(resp))
+            parsed = extract_json(content_text(resp))
+            parsed_eval = _parse_evaluator_response(parsed, len(sections), settings)
+            if parsed_eval is None:
+                status = "fallback"
+                _note(errors, "report evaluator returned invalid JSON; using deterministic score")
+            else:
+                llm_score = float(parsed_eval["score"])
+                llm_issues = list(parsed_eval["issues"])
+                llm_flags = list(parsed_eval["revise_sections"])
+                llm_suggestions = str(parsed_eval["suggestions"])
+        except Exception as exc:  # noqa: BLE001 - evaluator degrades to deterministic
+            status = "fallback"
+            _note(
+                errors,
+                f"report evaluator failed: {type(exc).__name__}: {str(exc)[:160]}",
+            )
 
     # Unified rubric score governs report quality; the LLM evaluator score is
     # advisory (issues/flags/feedback) and cannot override deterministic
@@ -1744,7 +1878,14 @@ def revise_report_sections_node(state: ReportState, settings: Settings) -> dict:
     updated = [dict(sec) for sec in sections]
     word_min, word_max = settings.section_words
     revised_count = 0
-    if targets:
+    budget_reasons = _run_budget_status(state, settings)[0]
+    if targets and budget_reasons:
+        _note(
+            errors,
+            f"revision LLM skipped: {'; '.join(budget_reasons)}; "
+            "keeping drafted sections",
+        )
+    if targets and not budget_reasons:
         llm = get_llm_with_fallback(
             settings,
             max_tokens=settings.revise_max_tokens,
@@ -1837,6 +1978,9 @@ def compile_report_node(state: ReportState, settings: Settings) -> dict:
     existing_audit = state.get("claim_audit")
     semantic_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     semantic_errors: list[str] = []
+    budget_reasons = _run_budget_status(state, settings)[0]
+    semantic_skip_reason = "; ".join(budget_reasons)
+    ran_helper = False
     if (
         isinstance(existing_audit, dict)
         and existing_audit.get("metrics")
@@ -1848,6 +1992,13 @@ def compile_report_node(state: ReportState, settings: Settings) -> dict:
             state.get("sections") or [],
             state.get("sources") or [],
             settings,
+            semantic_skip_reason=semantic_skip_reason,
+        )
+        ran_helper = True
+    if ran_helper and budget_reasons and settings.semantic_verification_enabled:
+        _note(
+            state["errors"],
+            f"compile optional verification skipped: {semantic_skip_reason}",
         )
     for err in semantic_errors:
         _note(state["errors"], err)
@@ -1892,7 +2043,10 @@ def _settings_snapshot(settings: Settings) -> dict:
         "fallback_model": settings.fallback_model,
         "enable_thinking": settings.enable_thinking,
         "thinking_nodes": settings.thinking_nodes,
+        "reasoning_efforts": settings.reasoning_efforts,
         "temperature": settings.temperature,
+        "run_token_budget": settings.run_token_budget,
+        "run_deadline_s": settings.run_deadline_s,
         "token_budgets": {
             "max_tokens": settings.max_tokens,
             "outline_max_tokens": settings.outline_max_tokens,
@@ -1921,6 +2075,7 @@ def _settings_snapshot(settings: Settings) -> dict:
             "packet_char_budget": settings.section_packet_char_budget,
             "packet_source_limit": settings.section_packet_source_limit,
             "packet_quotes_per_source": settings.section_packet_quotes_per_source,
+            "max_parallel": settings.section_retrieval_max_parallel,
         },
         "evaluator": {
             "enabled": settings.evaluator_enabled,

@@ -100,6 +100,17 @@ class Settings:
             "LLM_THINKING_NODES", "research,plan_outline,evaluate_report"
         )
     )
+    # Per-node reasoning effort mapping: comma-separated node=effort pairs
+    # (none|low|medium|high). Explicit entries override the thinking_nodes
+    # boolean policy and are passed to the local DeepSeek endpoint as
+    # `reasoning_effort` so structured nodes can use bounded thinking while
+    # research gets high reasoning.
+    reasoning_efforts: str = field(
+        default_factory=lambda: _env(
+            "LLM_REASONING_EFFORTS",
+            "research=high,plan_outline=medium,evaluate_report=medium,semantic_verify=low",
+        )
+    )
     research_max_tokens: int = field(
         default_factory=lambda: _env_int("RESEARCH_MAX_TOKENS", 16384)
     )
@@ -170,6 +181,16 @@ class Settings:
         )
     )
 
+    # --- run-level budget/deadline guard -----------------------------------
+    # 0 disables the corresponding guard. Remaining nodes degrade to
+    # deterministic fallbacks/evaluation rather than issuing more LLM calls.
+    run_token_budget: int = field(
+        default_factory=lambda: _env_int("RUN_TOKEN_BUDGET", 500_000)
+    )
+    run_deadline_s: int = field(
+        default_factory=lambda: _env_int("RUN_DEADLINE_S", 2400)
+    )
+
     # --- research (ReAct stage) -------------------------------------------
     max_research_steps: int = field(
         default_factory=lambda: _env_int("RESEARCH_MAX_STEPS", 32)
@@ -231,6 +252,10 @@ class Settings:
     )
     section_packet_quotes_per_source: int = field(
         default_factory=lambda: _env_int("SECTION_PACKET_QUOTES_PER_SOURCE", 3)
+    )
+    # Parallel section retrieval workers (1 = sequential).
+    section_retrieval_max_parallel: int = field(
+        default_factory=lambda: _env_int("SECTION_RETRIEVAL_MAX_PARALLEL", 4)
     )
 
     # --- per-section critic / retry (optional quality gate) -----------------
@@ -321,6 +346,21 @@ class Settings:
             if token.strip()
         ]
         self.thinking_nodes = ",".join(dict.fromkeys(thinking_list))
+        valid_efforts = {"none", "low", "medium", "high"}
+        effort_map: dict[str, str] = {}
+        for token in (self.reasoning_efforts or "").split(","):
+            if "=" not in token:
+                continue
+            name, effort = token.split("=", 1)
+            name = name.strip().lower()
+            effort = effort.strip().lower()
+            if name and effort in valid_efforts:
+                effort_map[name] = effort
+        self.reasoning_efforts = ",".join(
+            f"{name}={effort}" for name, effort in effort_map.items()
+        )
+        self.run_token_budget = _clamp_int(self.run_token_budget, 0)
+        self.run_deadline_s = _clamp_int(self.run_deadline_s, 0)
         self.research_max_tokens = _clamp_int(self.research_max_tokens, 1)
         self.summary_max_tokens = _clamp_int(self.summary_max_tokens, 1)
         self.revise_max_tokens = _clamp_int(self.revise_max_tokens, 1)
@@ -372,6 +412,9 @@ class Settings:
         self.section_packet_source_limit = _clamp_int(self.section_packet_source_limit, 1)
         self.section_packet_quotes_per_source = _clamp_int(
             self.section_packet_quotes_per_source, 1
+        )
+        self.section_retrieval_max_parallel = _clamp_int(
+            self.section_retrieval_max_parallel, 1
         )
 
         self.critic_min_score = _clamp_float(self.critic_min_score, 0.0, 10.0)

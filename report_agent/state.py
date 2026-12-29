@@ -89,6 +89,7 @@ class SectionDraft(TypedDict, total=False):
 class ReportState(TypedDict, total=False):
     # inputs
     topic: str
+    run_started_at: float  # epoch timestamp of run start for deadline guards
     # research stage
     research_brief: str
     sources: list[Source]
