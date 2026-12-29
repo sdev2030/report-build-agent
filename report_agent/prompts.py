@@ -192,9 +192,13 @@ parallel; for continuity only — do NOT repeat their content or introduce
 material that belongs to them):
 {others}
 
-Section evidence packet (ground every claim in this packet; cite inline as \
-[S#] using the source ids shown; mark claims not supported by packet evidence \
-as [unverified] and never invent statistics or citations):
+Section evidence packet (ground every claim in this packet):
+- Cite inline as [S#] ONLY for sources listed under "Evidence-backed sources"
+  with a Quote; each cited claim must be supported by that verbatim quote.
+- Do NOT cite "Discovery-only snippet" ids as supporting evidence; if you
+  mention them, mark the claim [unverified].
+- Claims not backed by a packet Quote must be marked [unverified]; never invent
+  statistics or citations.
 ---
 {evidence}
 ---
@@ -383,8 +387,10 @@ Section specification:
 Other section headings (do not repeat their content):
 {others}
 
-Section evidence packet (cite inline as [S#] from this packet; mark unsupported \
-claims [unverified]; never invent statistics or citations):
+Section evidence packet (cite inline as [S#] ONLY for sources listed under
+"Evidence-backed sources" with a Quote; do NOT cite discovery-only snippet ids
+as evidence — mark claims from snippets [unverified]; claims not backed by a
+Quote must be [unverified]; never invent statistics or citations):
 ---
 {evidence}
 ---

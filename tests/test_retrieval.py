@@ -265,6 +265,100 @@ def test_route_after_outline_puts_packets_into_send_payloads():
         assert payload["word_min"] == 300 and payload["word_max"] == 500
 
 
+def test_build_section_packets_separates_evidence_and_discovery_snippets():
+    sources = [
+        {
+            "id": 1,
+            "title": "Quantum evidence page",
+            "url": "https://example.com/q1",
+            "snippet": "quantum processors",
+            "read_state": "retrieved",
+            "evidence": "Quantum processors reached 100 qubits in 2025.",
+        },
+        {
+            "id": 2,
+            "title": "Quantum discovery page",
+            "url": "https://example.com/q2",
+            "snippet": "Quantum processors roadmap snippet from search results.",
+            "read_state": "discovered",
+            "evidence": "",
+        },
+    ]
+    packet = nodes.build_section_packets(
+        [QUANTUM_SECTION], "", sources, budget=2000, source_limit=5
+    )["0"]
+    assert "Evidence-backed sources" in packet
+    assert "Discovery-only snippets" in packet
+    assert packet.index("Evidence-backed sources") < packet.index("Discovery-only snippets")
+    evidence_part = packet.split("Discovery-only snippets")[0]
+    snippet_part = packet.split("Discovery-only snippets")[1]
+    assert "[S1]" in evidence_part and "Quote:" in evidence_part
+    assert "[S2]" in snippet_part and "Snippet:" in snippet_part
+    assert "[S2]" not in evidence_part
+
+
+def test_retrieve_evidence_fetches_existing_discovered_url_from_search_results(monkeypatch):
+    calls = {"search": [], "fetch": []}
+
+    def fake_search(query, settings, registry):
+        calls["search"].append(query)
+        registry.register(
+            "Existing quantum source",
+            "https://example.com/existing",
+            "quantum processors snippet",
+        )
+        return (
+            "Web search results:\n\n"
+            "[S1] Existing quantum source\n"
+            "URL: https://example.com/existing\n"
+            "Quantum processors reached 100 qubits in 2025."
+        )
+
+    def fake_fetch(url, settings, registry):
+        calls["fetch"].append(url)
+        registry.record_fetch(
+            url,
+            "Quantum processors reached 100 qubits in 2025.",
+            read_state="retrieved",
+        )
+        return "page text"
+
+    monkeypatch.setattr(nodes, "search_web_query", fake_search)
+    monkeypatch.setattr(nodes, "fetch_web_page", fake_fetch)
+    settings = _settings(
+        section_retrieval_enabled=True,
+        section_retrieval_queries=2,
+        section_retrieval_fetch_top=1,
+        section_packet_char_budget=1800,
+        section_packet_source_limit=3,
+    )
+    existing = {
+        "id": 1,
+        "title": "Existing quantum source",
+        "url": "https://example.com/existing",
+        "snippet": "quantum processors snippet",
+        "read_state": "discovered",
+        "evidence": "",
+    }
+    out = nodes.retrieve_evidence_node(
+        {
+            "topic": "quantum processors",
+            "research_brief": "Quantum processors reached 100 qubits in 2025.",
+            "outline": {"sections": [QUANTUM_SECTION]},
+            "sources": [existing],
+        },
+        settings,
+    )
+    assert calls["fetch"] == ["https://example.com/existing"]
+    items = out["sources"]
+    assert items[0]["read_state"] == "retrieved"
+    assert "Quantum processors reached 100 qubits in 2025." in items[0]["evidence"]
+    packet = out["section_packets"]["0"]
+    assert "Evidence-backed sources" in packet
+    assert "Quantum processors reached 100 qubits in 2025." in packet
+    assert out["errors"] == []
+
+
 def test_write_section_prompt_uses_section_packet():
     settings = _settings(critic_enabled=False)
     captured = []
@@ -301,6 +395,8 @@ def test_write_section_prompt_uses_section_packet():
     prompt = next(m.content for m in captured[0] if isinstance(m, HumanMessage))
     assert "Section evidence packet" in prompt
     assert "Quantum processors reached 100 qubits in 2025." in prompt
+    assert "Evidence-backed sources" in prompt
+    assert "ONLY for sources listed" in prompt
     assert "global brief text" not in prompt
     assert out["sections"][0]["body"].startswith("grounded")
 

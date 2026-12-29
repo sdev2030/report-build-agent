@@ -599,7 +599,7 @@ def _rank_sources_for_section(spec: dict, sources: list, limit: int) -> list[tup
         if overlap <= 0:
             continue
         read_state = str(src.get("read_state") or "discovered")
-        bonus = 0.15 if read_state == "retrieved" else 0.08 if read_state == "partial" else 0.0
+        bonus = 0.45 if read_state == "retrieved" else 0.25 if read_state == "partial" else 0.0
         ranked.append((overlap + bonus, int(src.get("id") or 0), src))
     ranked.sort(key=lambda item: (-item[0], item[1]))
     return [(score, src) for score, _, src in ranked[: max(1, int(limit))]]
@@ -643,11 +643,12 @@ def build_section_packets(
             f"Objective: {objective}",
             f"Key points: {'; '.join(points) or '(none)'}",
             "",
-            "Relevant sources (cite inline with their [S#] ids):",
         ]
         used_chars = sum(len(line) + 1 for line in lines)
 
         ranked = _rank_sources_for_section(spec, sources, source_limit)
+        evidence_blocks: list[str] = []
+        snippet_blocks: list[str] = []
         for score, src in ranked:
             source_id = int(src.get("id") or 0)
             evidence = str(src.get("evidence") or "").strip()
@@ -658,25 +659,55 @@ def build_section_packets(
                 if evidence
                 else []
             )
-            entry = [
+            header = (
                 f"[S{source_id}] {str(src.get('title') or src.get('url') or '')} — "
                 f"{src.get('url') or ''} ({state})"
-            ]
-            if quotes:
+            )
+            if evidence and quotes:
+                entry = [header]
                 for quote in quotes[:2]:
                     if len(quote) > 400:
                         quote = quote[:397].rstrip() + "..."
                     entry.append(f'  Quote: "{quote}"')
+                evidence_blocks.append("\n".join(entry))
             elif snippet:
-                entry.append(f'  Snippet: "{snippet[:300]}"')
-            else:
-                entry.append("  (no evidence captured; do not cite as evidence)")
-            block = "\n".join(entry)
-            if used_chars + len(block) + 2 > budget:
-                break
-            lines.append(block)
-            lines.append("")
-            used_chars += len(block) + 2
+                snippet_blocks.append(
+                    header + f'\n  Snippet: "{snippet[:300]}"'
+                )
+
+        evidence_header = (
+            "Evidence-backed sources (cite inline as [S#] ONLY from these Quote entries):"
+        )
+        snippet_header = (
+            "Discovery-only snippets (do NOT cite these ids as evidence; mark claims "
+            "from them [unverified]):"
+        )
+        if evidence_blocks and used_chars + len(evidence_header) + 1 <= budget:
+            lines.append(evidence_header)
+            used_chars += len(evidence_header) + 1
+            for block in evidence_blocks:
+                if used_chars + len(block) + 2 > budget:
+                    break
+                lines.append(block)
+                lines.append("")
+                used_chars += len(block) + 2
+        if snippet_blocks and used_chars + len(snippet_header) + 1 <= budget:
+            lines.append(snippet_header)
+            used_chars += len(snippet_header) + 1
+            for block in snippet_blocks:
+                if used_chars + len(block) + 2 > budget:
+                    break
+                lines.append(block)
+                lines.append("")
+                used_chars += len(block) + 2
+        if not evidence_blocks:
+            note = (
+                "No retrieved-evidence sources matched this section; mark claims "
+                "[unverified] unless backed by packet quotes."
+            )
+            if used_chars + len(note) + 1 <= budget:
+                lines.append(note)
+                used_chars += len(note) + 1
 
         relevant_lines: list[str] = []
         if keyword_set:
@@ -742,7 +773,7 @@ def retrieve_evidence_node(state: ReportState, settings: Settings) -> dict:
                     for src in registry.items()
                 }
                 try:
-                    search_web_query(query, settings, registry)
+                    result_text = search_web_query(query, settings, registry)
                 except Exception as exc:  # noqa: BLE001 - retrieval must not crash
                     _note(
                         errors,
@@ -752,24 +783,34 @@ def retrieve_evidence_node(state: ReportState, settings: Settings) -> dict:
                     continue
                 if remaining_fetch <= 0:
                     continue
-                new_candidates = [
-                    src
-                    for src in registry.items()
-                    if canonicalize_url(str(src.get("url") or "")) not in before_urls
-                    and canonicalize_url(str(src.get("url") or "")) not in fetched_urls
-                    and canonicalize_url(str(src.get("url") or "")) not in attempted_urls
-                    and str(src.get("read_state") or "discovered") == "discovered"
-                ]
-                new_candidates.sort(key=lambda src: int(src.get("id") or 0))
-                for candidate in new_candidates[:remaining_fetch]:
-                    url = str(candidate.get("url") or "")
-                    if not url:
+                urls = re.findall(r"URL:\s*(\S+)", str(result_text or ""))
+                candidates: list[str] = []
+                if urls:
+                    for url in urls:
+                        canon = canonicalize_url(url)
+                        if canon and canon not in fetched_urls and canon not in attempted_urls:
+                            candidates.append(url)
+                else:
+                    for src in registry.items():
+                        url = str(src.get("url") or "")
+                        canon = canonicalize_url(url)
+                        if (
+                            canon
+                            and canon not in before_urls
+                            and canon not in fetched_urls
+                            and canon not in attempted_urls
+                            and str(src.get("read_state") or "discovered") == "discovered"
+                        ):
+                            candidates.append(url)
+                for url in candidates[:remaining_fetch]:
+                    canon = canonicalize_url(url)
+                    if not canon or canon in fetched_urls or canon in attempted_urls:
                         continue
-                    attempted_urls.add(canonicalize_url(url))
+                    attempted_urls.add(canon)
                     _say(f"  retrieval section {idx + 1}: fetch {url}")
                     try:
                         fetch_web_page(url, settings, registry)
-                        fetched_urls.add(canonicalize_url(url))
+                        fetched_urls.add(canon)
                     except Exception as exc:  # noqa: BLE001
                         _note(
                             errors,

@@ -79,7 +79,7 @@ class Settings:
     temperature: float = field(default_factory=lambda: _env_float("LLM_TEMPERATURE", 0.2))
     max_tokens: int = field(default_factory=lambda: _env_int("LLM_MAX_TOKENS", 4096))
     outline_max_tokens: int = field(
-        default_factory=lambda: _env_int("LLM_OUTLINE_MAX_TOKENS", 2048)
+        default_factory=lambda: _env_int("LLM_OUTLINE_MAX_TOKENS", 4096)
     )
     section_max_tokens: int = field(
         default_factory=lambda: _env_int("LLM_SECTION_MAX_TOKENS", 2600)
@@ -145,7 +145,7 @@ class Settings:
         default_factory=lambda: _env_float("CITATION_MIN_COVERAGE", 0.6)
     )
     evidence_min_overlap: float = field(
-        default_factory=lambda: _env_float("EVIDENCE_MIN_OVERLAP", 0.45)
+        default_factory=lambda: _env_float("EVIDENCE_MIN_OVERLAP", 0.35)
     )
     require_source_evidence: bool = field(
         default_factory=lambda: _env_bool("REQUIRE_SOURCE_EVIDENCE", True)
@@ -202,7 +202,7 @@ class Settings:
         default_factory=lambda: _env_int("SECTION_RETRIEVAL_QUERIES", 2)
     )
     section_retrieval_fetch_top: int = field(
-        default_factory=lambda: _env_int("SECTION_RETRIEVAL_FETCH_TOP", 1)
+        default_factory=lambda: _env_int("SECTION_RETRIEVAL_FETCH_TOP", 2)
     )
     section_packet_char_budget: int = field(
         default_factory=lambda: _env_int("SECTION_PACKET_CHAR_BUDGET", 4500)
@@ -228,7 +228,7 @@ class Settings:
         default_factory=lambda: _env_float("EVALUATOR_MIN_SCORE", 7.0)
     )
     evaluator_max_tokens: int = field(
-        default_factory=lambda: _env_int("EVALUATOR_MAX_TOKENS", 768)
+        default_factory=lambda: _env_int("EVALUATOR_MAX_TOKENS", 4096)
     )
     evaluator_max_revision_rounds: int = field(
         default_factory=lambda: _env_int("EVALUATOR_MAX_REVISION_ROUNDS", 1)
