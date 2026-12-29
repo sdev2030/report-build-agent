@@ -198,6 +198,10 @@ report_agent/
 ├── prompts.py         # prompt templates (research/outline/section/critic/evaluator/reviser/summary + untrusted-data rule)
 ├── json_utils.py      # robust JSON extraction from LLM output
 ├── citations.py       # SourceRegistry (read_state/evidence), validate_citations, verify_claims, quote selection
+├── outline.py         # OutlineSpec/OutlineSectionSpec validation, fallback_outline, normalize_outline
+├── retrieval_helpers.py  # section queries/keywords, source ranking/dedupe, evidence packet builder
+├── summary_helpers.py # salient sentence selection, summary digest, deterministic fallback
+├── writing_helpers.py # section fencing/heading cleanup, fallback section scaffold
 ├── usage.py           # shared token-usage extraction/accumulation helpers
 ├── headings.py        # shared heading normalization/anchor helpers
 ├── text_filter.py     # shared web boilerplate filtering

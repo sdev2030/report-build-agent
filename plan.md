@@ -156,6 +156,10 @@ report_agent/
 ├── prompts.py           # every prompt template (research, outline, section, critic, summary + untrusted-data rule)
 ├── json_utils.py        # robust JSON extraction (fences / brace balance / repair)
 ├── citations.py         # SourceRegistry + validate_citations (deterministic [S#] audit)
+├── outline.py           # OutlineSpec validation + fallback/normalize outline
+├── retrieval_helpers.py # section queries/keywords, source ranking/dedupe, evidence packets
+├── summary_helpers.py   # salient sentence selection + summary digest/fallback
+├── writing_helpers.py   # section fence/heading cleanup + fallback scaffold
 ├── usage.py             # shared token-usage helpers
 ├── headings.py          # shared heading normalization/anchor helpers
 ├── text_filter.py       # shared web boilerplate filtering
