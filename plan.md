@@ -157,7 +157,7 @@ report_agent/
 app.py                   # FastAPI server: task API, background worker threads, static UI
 index.html               # web UI (vanilla JS + hand-written CSS; no CDN deps, works offline)
 schema.sql               # `reports` table DDL (single source of truth; embedded fallback in persistence.py)
-tests/                   # pytest suite (71 tests): persistence, API, citations, critic, fallback, usage, HITL
+tests/                   # pytest suite (131 tests): persistence, API, citations, critic, fallback, usage, HITL, research/tools, security, renderer, config/outline, JSON
 Dockerfile, docker-compose.yml   # containerized API server (network_mode: host)
 ```
 
@@ -398,7 +398,7 @@ On approval, the pipeline resumes to summary + compile + persist.
 | `tests/test_usage.py` | `_merge_usage` reducer; `render_markdown` includes token footer. |
 | `tests/test_hitl.py` | Interrupt fires at correct node; resume completes; reject cancels. |
 
-All existing tests must still pass after each item is landed (v0.3.0: 71 tests
+All existing tests must still pass after each item is landed (current: 131 tests
 hermetic + green).
 
 ### 8.3 Ops & testing

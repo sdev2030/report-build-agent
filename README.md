@@ -57,10 +57,10 @@ When enabled, cumulative token usage is printed at the end of the run.
 | Endpoint | Description |
 |---|---|
 | `GET /` | Web UI (submit a topic, watch progress, browse the library) |
-| `GET /api/health` | Service/model status, queue depth |
+| `GET /api/health` | Service + model readiness probe (`llm_reachable`, `model_served`), queue depth |
 | `POST /api/reports` | Start a report → `202 {task_id}` (body: `topic`, optional `sections` 3–8, `out_dir`, `interactive`) |
 | `GET /api/tasks/{task_id}` | Task lifecycle: `queued/running/awaiting_review/completed/failed`, phase, `sections_done/total`, log tail, `report_id`, `token_usage` |
-| `POST /api/tasks/{task_id}/review` | Resume an `awaiting_review` task: `{"action": "approve"|"reject", "feedback": "...", "sections": [{"index":0,"body":"..."}]}` |
+| `POST /api/tasks/{task_id}/review` | Queue resume of an `awaiting_review` task in the worker pool: `{"action": "approve"|"edit"|"reject", "feedback": "...", "sections": [{"index":0,"body":"..."}]}`; poll `GET /api/tasks/{task_id}` for completion/rejection |
 | `GET /api/reports` | Persisted library (newest first, `?limit=&offset=`) |
 | `GET /api/reports/{id}` | Full report: markdown, html, outline, sections, sources, errors, `token_usage` |
 | `GET /api/reports/{id}/download?format=md\|html` | Download (file on disk, DB copy as fallback) |
@@ -68,15 +68,27 @@ When enabled, cumulative token usage is printed at the end of the run.
 
 Concurrent runs are capped by `REPORT_MAX_CONCURRENT_RUNS` (default 2);
 further submissions queue up to `REPORT_MAX_QUEUED_RUNS` (default 8) and
-then get `429`. Each run builds its own `Settings`, graph and `SourceRegistry`,
-so parallel runs never share mutable state.
+then get `429`. Review resumes also acquire the concurrency semaphore in the
+worker pool. Completed/failed/awaiting-review tasks and their in-memory graphs
+are pruned after `REPORT_TASK_TTL_SECONDS` (default 3600) and completed/failed
+tasks are capped by `REPORT_MAX_STORED_TASKS`. Each run builds its own
+`Settings`, graph and `SourceRegistry`, so parallel runs never share mutable state.
+
+API hardening: `REPORT_API_TOKEN` optionally requires `Authorization: Bearer
+<token>` or `X-API-Token` on `/api` data endpoints; `REPORT_CORS_ORIGINS`
+accepts a comma-separated allowlist (empty disables cross-origin access).
+Request `out_dir` values are constrained under `REPORT_OUT_DIR`, downloads and
+deletes only touch files inside that root, and generated HTML is allowlist
+sanitized against raw HTML/JS injection. `web_fetch` blocks SSRF targets,
+revalidates redirects, caps response bytes (`WEB_FETCH_MAX_BYTES`), and fetched
+content is treated as untrusted input.
 
 ## Docker
 
 ```bash
 docker compose up --build -d
 # UI/API on :8000; LLM reached at host.docker.internal:8888 (host-gateway)
-# reports/ + reports.db persisted in ./reports
+# generated reports + reports.db persisted under ./reports
 ```
 
 ## How it works
@@ -119,13 +131,13 @@ report_agent/
 app.py                 # FastAPI server (create_app factory, background workers, /review endpoint)
 index.html             # single-page web UI (no external dependencies)
 schema.sql             # reports table (applied idempotently on first use)
-tests/                 # 71 hermetic tests: persistence, API, citations, critic, fallback, usage, HITL
+tests/                 # 131 hermetic tests: persistence, API, citations, critic, fallback, usage, HITL, research/tools, security, renderer, config/outline, JSON
 ```
 
 ## Testing
 
 ```bash
-.venv/bin/python -m pytest tests/ -q     # 71 tests, no LLM / network needed
+.venv/bin/python -m pytest tests/ -q     # 131 tests, no LLM / network needed
 ```
 
 Covers `ReportStore` (roundtrip, paging, delete, concurrency, schema incl.
@@ -135,13 +147,17 @@ the v0.3.0 pipeline-quality features: citation validation, critic retry logic,
 LLM multi-provider fallback, the `usage` reducer, and HITL (graph structure,
 `human_review_node` decisions, `_merge_sections` resume semantics).
 
-All 71 tests are hermetic — no LLM or network calls are made.
+All 131 tests are hermetic — no LLM or network calls are made. CI runs the
+suite plus a compile check via `.github/workflows/ci.yml`.
 
 ## Environment
 
 All knobs (endpoint, model, token budgets, section counts, timeouts,
-`REPORT_DB_PATH`, `REPORT_MAX_CONCURRENT_RUNS`, critic settings,
-fallback endpoint, `REPORT_INTERACTIVE_REVIEW`, …) can be set via `.env` —
+`REPORT_DB_PATH`, `REPORT_MAX_CONCURRENT_RUNS`, `REPORT_MAX_QUEUED_RUNS`,
+`REPORT_TASK_TTL_SECONDS`, `REPORT_MAX_STORED_TASKS`, `REPORT_API_TOKEN`,
+`REPORT_CORS_ORIGINS`, critic settings, fallback endpoint, `SECTION_WORD_MIN` /
+`SECTION_WORD_MAX`, `SUMMARY_DIGEST_CHAR_BUDGET`, `HEALTH_PROBE_TIMEOUT_S`,
+`REPORT_INTERACTIVE_REVIEW`, …) can be set via `.env` —
 start from [`.env.example`](.env.example). Python 3.10+, packages in
 [`requirements.txt`](requirements.txt). A reachable local model endpoint and
 outbound web access for research (the agent degrades gracefully and notes

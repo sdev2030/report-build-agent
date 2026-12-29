@@ -9,7 +9,7 @@ COPY app.py schema.sql index.html ./
 COPY report_agent ./report_agent
 
 ENV REPORT_OUT_DIR=/app/reports \
-    REPORT_DB_PATH=/app/reports.db \
+    REPORT_DB_PATH=/app/reports/reports.db \
     API_HOST=0.0.0.0 \
     API_PORT=8000
 
