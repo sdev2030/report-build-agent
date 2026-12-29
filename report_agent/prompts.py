@@ -346,6 +346,50 @@ Return ONLY valid JSON:
 }}"""
 
 
+# ---------------------------------------------------------------------------
+# Semantic claim-evidence verifier (LLM entailment + exact-quote ledger)
+# ---------------------------------------------------------------------------
+
+SEMANTIC_VERIFIER_SYSTEM = (
+    "You are a rigorous fact-checking verifier. For each claim you check "
+    "whether the cited source evidence directly entails it, and you return "
+    "strict JSON only — no prose, no markdown fences, no commentary."
+)
+
+
+def semantic_verification_prompt(payload_json: str) -> str:
+    return f"""\
+Verify each claim against its cited source evidence.
+
+Claim/evidence payload (JSON):
+---
+{payload_json}
+---
+
+For each claim:
+- supported=true ONLY when the cited evidence excerpt or candidate quote
+  directly entails the claim (same entities, figures, dates, and meaning).
+- quote must be an exact verbatim sentence copied from that cited source's
+  evidence_excerpt or quote_candidates; do not paraphrase or use ellipsis.
+- If evidence is missing, irrelevant, contradictory, or only a snippet,
+  return supported=false with quote "".
+- Conflicting numbers/dates must make supported=false.
+- Never invent evidence or citations.
+
+Return ONLY valid JSON in this shape:
+{{
+  "verifications": [
+    {{
+      "claim_index": <int>,
+      "supported": true,
+      "quote": "<verbatim sentence from cited evidence or empty>",
+      "reason": "<short justification>"
+    }}
+  ]
+}}
+Include one entry for every claim_index in the payload."""
+
+
 REVISER_SYSTEM = (
     "You are a professional technical writer revising a report section after "
     "an editor review. Output only the revised section body in markdown — no "

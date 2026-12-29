@@ -154,6 +154,22 @@ class Settings:
         default_factory=lambda: _env_bool("REQUIRE_SOURCE_EVIDENCE", True)
     )
 
+    # --- semantic claim-evidence verifier (LLM entailment pass) -------------
+    semantic_verification_enabled: bool = field(
+        default_factory=lambda: _env_bool("REPORT_ENABLE_SEMANTIC_VERIFICATION", True)
+    )
+    semantic_max_tokens: int = field(
+        default_factory=lambda: _env_int("SEMANTIC_VERIFICATION_MAX_TOKENS", 12288)
+    )
+    semantic_max_claims: int = field(
+        default_factory=lambda: _env_int("SEMANTIC_VERIFICATION_MAX_CLAIMS", 25)
+    )
+    semantic_evidence_char_budget: int = field(
+        default_factory=lambda: _env_int(
+            "SEMANTIC_VERIFICATION_EVIDENCE_CHAR_BUDGET", 12000
+        )
+    )
+
     # --- research (ReAct stage) -------------------------------------------
     max_research_steps: int = field(
         default_factory=lambda: _env_int("RESEARCH_MAX_STEPS", 32)
@@ -319,6 +335,11 @@ class Settings:
         self.citation_min_coverage = _clamp_float(self.citation_min_coverage, 0.0, 1.0)
         self.evidence_min_overlap = _clamp_float(self.evidence_min_overlap, 0.0, 1.0)
         self.evidence_min_coverage = _clamp_float(self.evidence_min_coverage, 0.0, 1.0)
+        self.semantic_max_tokens = _clamp_int(self.semantic_max_tokens, 1)
+        self.semantic_max_claims = _clamp_int(self.semantic_max_claims, 1)
+        self.semantic_evidence_char_budget = _clamp_int(
+            self.semantic_evidence_char_budget, 400
+        )
 
         self.max_research_steps = _clamp_int(self.max_research_steps, 1)
         self.web_search_results = _clamp_int(self.web_search_results, 1)

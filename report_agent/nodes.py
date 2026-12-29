@@ -50,6 +50,7 @@ from .report import order_sections, render_markdown, report_title, write_report_
 from .state import ReportState
 from .tools import make_research_tools
 from .tools.research import _web_fetch as fetch_web_page, _web_search as search_web_query
+from .verification import verify_claims_semantically
 
 
 def _say(msg: str) -> None:
@@ -78,6 +79,42 @@ def _add_usage(acc: dict, usage: dict) -> dict:
     acc["completion_tokens"] = acc.get("completion_tokens", 0) + usage.get("completion_tokens", 0)
     acc["total_tokens"] = acc.get("total_tokens", 0) + usage.get("total_tokens", 0)
     return acc
+
+
+def _claims_audit_with_semantics(
+    sections: list, sources: list, settings: Settings
+) -> tuple[dict, dict, list[str]]:
+    """Run the deterministic claim audit and optional LLM entailment pass.
+
+    Returns ``(audit, semantic_usage, semantic_errors)``. Semantic verification
+    degrades gracefully to the deterministic audit on LLM failure/invalid JSON.
+    """
+    audit = verify_claims(
+        sections,
+        sources,
+        min_coverage=settings.citation_min_coverage,
+        require_source_evidence=settings.require_source_evidence,
+        min_overlap=settings.evidence_min_overlap,
+        min_evidence_coverage=settings.evidence_min_coverage,
+    )
+    usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    errors: list[str] = []
+    if settings.claim_audit_enabled and settings.semantic_verification_enabled:
+        result = verify_claims_semantically(sections, sources, audit, settings)
+        audit = result["audit"]
+        usage = result["usage"]
+        errors = list(result["errors"])
+    else:
+        audit["semantic_verification"] = {
+            "enabled": False,
+            "status": "disabled",
+            "checked": 0,
+            "supported": 0,
+            "rejected": 0,
+            "invalid": 0,
+            "exact_quotes": 0,
+        }
+    return audit, usage, errors
 
 
 def _critic_maybe_retry(
@@ -1402,14 +1439,12 @@ def evaluate_report_node(state: ReportState, settings: Settings) -> dict:
     sources = state.get("sources") or []
     rounds = int(state.get("revision_rounds") or 0)
 
-    audit = verify_claims(
-        sections,
-        sources,
-        min_coverage=settings.citation_min_coverage,
-        require_source_evidence=settings.require_source_evidence,
-        min_overlap=settings.evidence_min_overlap,
-        min_evidence_coverage=settings.evidence_min_coverage,
+    audit, semantic_usage, semantic_errors = _claims_audit_with_semantics(
+        sections, sources, settings
     )
+    _add_usage(usage, semantic_usage)
+    for err in semantic_errors:
+        _note(errors, err)
     deterministic = _deterministic_evaluation(audit, sections, settings)
     det_score = float(deterministic["score"])
     det_issues = list(deterministic["issues"])
@@ -1683,18 +1718,23 @@ def revise_report_sections_node(state: ReportState, settings: Settings) -> dict:
 def compile_report_node(state: ReportState, settings: Settings) -> dict:
     _say("compiling final report")
 
-    # Deterministic claim-level grounding audit: orphan/missing citations,
-    # cited sources without fetched evidence, claims without verbatim support,
-    # and citation coverage below the configured threshold. Issues surface in
-    # the report's data-quality footer; compilation still completes.
-    audit = verify_claims(
-        state.get("sections") or [],
-        state.get("sources") or [],
-        min_coverage=settings.citation_min_coverage,
-        require_source_evidence=settings.require_source_evidence,
-        min_overlap=settings.evidence_min_overlap,
-        min_evidence_coverage=settings.evidence_min_coverage,
-    )
+    existing_audit = state.get("claim_audit")
+    semantic_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    semantic_errors: list[str] = []
+    if (
+        isinstance(existing_audit, dict)
+        and existing_audit.get("metrics")
+        and "semantic_verification" in existing_audit
+    ):
+        audit = existing_audit
+    else:
+        audit, semantic_usage, semantic_errors = _claims_audit_with_semantics(
+            state.get("sections") or [],
+            state.get("sources") or [],
+            settings,
+        )
+    for err in semantic_errors:
+        _note(state["errors"], err)
     if settings.claim_audit_enabled and audit.get("issues"):
         _note(state["errors"], "; ".join(audit["issues"]))
 
@@ -1706,6 +1746,7 @@ def compile_report_node(state: ReportState, settings: Settings) -> dict:
         "report_markdown": md,
         "output_paths": paths,
         "claim_audit": audit if settings.claim_audit_enabled else {},
+        "usage": semantic_usage,
     }
 
 
