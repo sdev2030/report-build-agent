@@ -42,6 +42,17 @@ def heading_anchor(heading: str) -> str:
     return anchor
 
 
+def dedupe_anchors(anchors: list[str]) -> list[str]:
+    """Apply GitHub-style -1/-2 suffixes to duplicate heading anchors."""
+    seen: dict[str, int] = {}
+    result: list[str] = []
+    for anchor in anchors:
+        count = seen.get(anchor, 0)
+        result.append(anchor if count == 0 else f"{anchor}-{count}")
+        seen[anchor] = count + 1
+    return result
+
+
 def _md_link(text: str, url: str) -> str:
     """Inline Markdown link; plain text when there is no usable URL.
 
@@ -84,9 +95,12 @@ def render_markdown(state: ReportState, settings: Settings) -> str:
 
     if sections:
         lines += ["## Table of Contents", ""]
+        anchors = dedupe_anchors(
+            [heading_anchor(s.get("heading", "")) for s in sections]
+        )
         lines += [
-            f"- [{s.get('heading', '')}](#{heading_anchor(s.get('heading', ''))})"
-            for s in sections
+            f"- [{s.get('heading', '')}](#{anchor})"
+            for s, anchor in zip(sections, anchors)
         ]
         lines.append("")
 

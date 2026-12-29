@@ -82,6 +82,7 @@ def route_after_outline(state: ReportState, settings: Settings):
                     "brief": brief,
                     "word_min": word_min,
                     "word_max": word_max,
+                    "sources": state.get("sources") or [],
                 },
             )
         )

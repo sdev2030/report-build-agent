@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
-from report_agent.report import markdown_to_html, _sanitize_html_fragment
+import re
+
+from report_agent.config import Settings
+from report_agent.nodes import (
+    _clean_section_body,
+    _strip_leading_section_heading,
+)
+from report_agent.report import markdown_to_html, render_markdown, _sanitize_html_fragment
 
 
 def test_sanitizer_strips_scripts_and_dangerous_tags():
@@ -48,3 +55,33 @@ def test_markdown_to_html_preserves_safe_report_markup():
 def test_markdown_to_html_title_is_escaped():
     html = markdown_to_html("# Body", title="<script>Report & Co</script>")
     assert "<title>&lt;script&gt;Report &amp; Co&lt;/script&gt;</title>" in html
+
+
+def test_strip_leading_section_heading():
+    heading = "2. Key Milestones and Corporate Roadmaps"
+    body = f"### {heading}\n\nBody text."
+    assert _strip_leading_section_heading(body, heading) == "Body text."
+    assert _strip_leading_section_heading("### Subheading\n\nBody.", heading) == "### Subheading\n\nBody."
+    fenced = f"```markdown\n### {heading}\n\nBody text.\n```"
+    assert _clean_section_body(fenced, heading) == "Body text."
+
+
+def test_duplicate_section_headings_get_unique_resolvable_toc_anchors():
+    state = {
+        "topic": "T",
+        "outline": {"report_title": "Report", "sections": []},
+        "sections": [
+            {"heading": "1. Same", "body": "A", "index": 0},
+            {"heading": "1. Same", "body": "B", "index": 1},
+        ],
+        "summary": "S",
+        "sources": [],
+        "errors": [],
+        "usage": {},
+    }
+    md = render_markdown(state, Settings())
+    anchors = re.findall(r"\]\(#([^)]+)\)", md)
+    assert anchors == ["1-same", "1-same-1"]
+    html = markdown_to_html(md, title="Report")
+    ids = set(re.findall(r'<h[1-3] id="([^"]+)"', html))
+    assert all(anchor in ids for anchor in anchors)

@@ -79,10 +79,13 @@ def _critic_maybe_retry(
     word_max: int,
     settings: Settings,
     errors: list,
+    usage: dict | None = None,
+    sources: list | None = None,
 ) -> str:
     """Run the critic on a draft section; retry once if the score is low.
 
-    Returns the (possibly improved) body string.
+    Returns the (possibly improved) body string. Token usage for critic and
+    retry LLM calls is added to ``usage`` when provided.
     """
     critic_llm = get_llm_with_fallback(settings, temperature=0.0, max_tokens=settings.critic_max_tokens)
     critique_resp = critic_llm.invoke(
@@ -91,6 +94,8 @@ def _critic_maybe_retry(
             HumanMessage(prompts.critic_prompt(spec, body, word_min, word_max)),
         ]
     )
+    if usage is not None:
+        _add_usage(usage, _usage_of(critique_resp))
     critique = extract_json(content_text(critique_resp))
     if not isinstance(critique, dict):
         return body
@@ -113,6 +118,7 @@ def _critic_maybe_retry(
         + str(critique.get("suggestions") or "").strip()
     )
     _note(errors, f"section critic retried (score {score:.2f})")
+    heading = str(spec.get("heading") or "").strip()
     try:
         retry_resp = llm.invoke(
             [
@@ -120,8 +126,31 @@ def _critic_maybe_retry(
                 HumanMessage(retry_prompt),
             ]
         )
-        retry_body = _strip_code_fences(content_text(retry_resp)).strip()
+        if usage is not None:
+            _add_usage(usage, _usage_of(retry_resp))
+        retry_body = _clean_section_body(content_text(retry_resp), heading)
         if len(retry_body) >= 120:
+            words = len(retry_body.split())
+            min_words = max(1, int(word_min * 0.8))
+            max_words = max(min_words, int(word_max * 1.2))
+            if not (min_words <= words <= max_words):
+                _note(
+                    errors,
+                    f"section critic retry rejected: {words} words outside "
+                    f"{min_words}-{max_words} budget",
+                )
+                return body
+            if sources is not None:
+                cit_issues = [
+                    issue
+                    for issue in validate_citations(
+                        [{"heading": heading, "body": retry_body}], sources
+                    )
+                    if issue.startswith("error:")
+                ]
+                if cit_issues:
+                    _note(errors, f"section critic retry rejected: {cit_issues[0]}")
+                    return body
             return retry_body
     except Exception:  # noqa: BLE001
         pass
@@ -400,11 +429,99 @@ def plan_outline_node(state: ReportState, settings: Settings) -> dict:
 # ---------------------------------------------------------------------------
 
 _FENCE_RE = re.compile(r"^```[a-zA-Z0-9]*\s*\n(.*)\n?```\s*$", re.DOTALL)
+_HEADING_LINE_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 
 
 def _strip_code_fences(text: str) -> str:
     m = _FENCE_RE.match(text.strip())
     return m.group(1) if m else text
+
+
+def _normalize_heading_text(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
+def _strip_leading_section_heading(body: str, heading: str) -> str:
+    """Remove a duplicated leading heading line from a generated section body.
+
+    Models occasionally repeat the section heading (sometimes as an H2/H3
+    line) despite instructions not to. Rendering adds its own ``## heading``,
+    so strip a matching leading heading deterministically.
+    """
+    lines = (body or "").strip().splitlines()
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    if not lines:
+        return ""
+    match = _HEADING_LINE_RE.match(lines[0].strip())
+    if match and heading:
+        title_norm = _normalize_heading_text(match.group(2))
+        heading_norm = _normalize_heading_text(heading)
+        if heading_norm and (
+            title_norm == heading_norm
+            or title_norm.endswith(heading_norm)
+            or title_norm.startswith(heading_norm)
+            or heading_norm in title_norm
+            or title_norm in heading_norm
+        ):
+            lines = lines[1:]
+            while lines and not lines[0].strip():
+                lines.pop(0)
+            return "\n".join(lines).strip()
+    return "\n".join(lines).strip()
+
+
+def _clean_section_body(text: str, heading: str) -> str:
+    """Strip fences and any duplicated leading section heading."""
+    cleaned = _strip_code_fences(text).strip()
+    return _strip_leading_section_heading(cleaned, heading)
+
+
+def _sample_body_for_summary(body: str, max_chars: int) -> str:
+    """Head+tail sample so long sections are not reduced to only their opening."""
+    body = (body or "").strip()
+    max_chars = max(1, int(max_chars or 1))
+    if len(body) <= max_chars:
+        return body
+    marker = "\n[... middle omitted ...]\n"
+    if max_chars <= len(marker) + 20:
+        return body[:max_chars]
+    head_len = max(1, (max_chars - len(marker)) * 2 // 3)
+    tail_len = max(1, max_chars - len(marker) - head_len)
+    return body[:head_len].rstrip() + marker + body[-tail_len:].lstrip()
+
+
+def _build_summary_digest(sections: list, outline: Any, budget: int) -> str:
+    """Build a budgeted digest covering objectives, key points, heads and tails."""
+    sections = list(sections or [])
+    budget = max(400, int(budget or 12000))
+    if not sections:
+        return ""
+    specs_by_idx = {
+        i: spec for i, spec in enumerate(outline.get("sections") or []) if isinstance(spec, dict)
+    }
+    separators = 2 * (len(sections) - 1)
+    available = max(len(sections) * 50, budget - separators)
+    per_section = max(50, available // len(sections))
+    parts: list[str] = []
+    for pos, sec in enumerate(sections):
+        idx = sec.get("index")
+        spec: dict = specs_by_idx.get(idx) or {} if isinstance(idx, int) else {}
+        heading = sec.get("heading") or (spec.get("heading") if spec else f"Section {pos + 1}")
+        header = f"## {heading}"
+        objective = str(spec.get("objective") or "").strip()
+        if objective:
+            header += f"\nObjective: {objective}"
+        key_points = [str(p).strip() for p in (spec.get("key_points") or []) if str(p).strip()]
+        if key_points:
+            header += "\nKey points: " + "; ".join(key_points[:5])
+        header_budget = max(30, per_section // 3)
+        header = header[:header_budget].rstrip()
+        body_budget = max(20, per_section - len(header) - 1)
+        body_text = _sample_body_for_summary(sec.get("body") or "", body_budget)
+        parts.append(header + "\n" + body_text)
+    digest = "\n\n".join(parts)
+    return digest[:budget]
 
 
 def fallback_section_body(spec: dict) -> str:
@@ -472,13 +589,22 @@ def write_section_node(
             ]
         )
         _add_usage(usage, _usage_of(resp))
-        body = _strip_code_fences(content_text(resp)).strip()
+        body = _clean_section_body(content_text(resp), heading)
 
         # Optional critic pass: score the draft and retry once if it's weak.
         if settings.critic_enabled and len(body) >= 120:
             try:
                 critic_body = _critic_maybe_retry(
-                    llm, base_prompt, spec, body, word_min, word_max, settings, errors
+                    llm,
+                    base_prompt,
+                    spec,
+                    body,
+                    word_min,
+                    word_max,
+                    settings,
+                    errors,
+                    usage=usage,
+                    sources=state.get("sources") or [],
                 )
                 if critic_body != body:
                     body = critic_body
@@ -593,9 +719,9 @@ def synthesize_summary_node(state: ReportState, settings: Settings) -> dict:
     usage: dict = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     _say("synthesizing executive summary")
 
-    digest = "\n\n".join(
-        f"{s.get('heading', '')}\n{(s.get('body') or '')[:600]}" for s in sections
-    )[:8000]
+    digest = _build_summary_digest(
+        sections, outline, settings.summary_digest_char_budget
+    )
 
     summary = ""
     try:
@@ -614,7 +740,7 @@ def synthesize_summary_node(state: ReportState, settings: Settings) -> dict:
         _note(errors, f"summary generation failed: {type(exc).__name__}: {str(exc)[:160]}")
 
     if not summary and sections:
-        summary = (sections[0].get("body") or "")[:300]
+        summary = _sample_body_for_summary(sections[0].get("body") or "", 300)
         _note(errors, "executive summary fell back to deterministic excerpt")
 
     return {"summary": summary, "usage": usage, "errors": errors}

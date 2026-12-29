@@ -107,6 +107,9 @@ class Settings:
     brief_char_budget: int = field(
         default_factory=lambda: _env_int("BRIEF_CHAR_BUDGET", 4500)
     )
+    summary_digest_char_budget: int = field(
+        default_factory=lambda: _env_int("SUMMARY_DIGEST_CHAR_BUDGET", 12000)
+    )
     section_words: tuple[int, int] = (350, 600)
     # Concurrency cap for parallel section writing (Send fan-out). 0 = one
     # in-flight LLM call per section (fully parallel).
@@ -119,7 +122,8 @@ class Settings:
     # if the score is below `critic_min_score`, rewritten once with the
     # critique attached. Off by default so it does not add latency/cost.
     critic_enabled: bool = field(default_factory=lambda: _env_bool("REPORT_ENABLE_CRITIC", False))
-    critic_min_score: float = field(default_factory=lambda: _env_float("CRITIC_MIN_SCORE", 0.5))
+    # Critic prompt scores sections 0-10; retry below this threshold.
+    critic_min_score: float = field(default_factory=lambda: _env_float("CRITIC_MIN_SCORE", 5.0))
     critic_max_tokens: int = field(default_factory=lambda: _env_int("CRITIC_MAX_TOKENS", 512))
 
     # --- output ------------------------------------------------------------

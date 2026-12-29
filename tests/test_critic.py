@@ -14,19 +14,24 @@ def _make_settings(**overrides) -> Settings:
     s = Settings()
     s.db_path = ""  # disable persistence in tests
     s.critic_enabled = True
-    s.critic_min_score = 0.5
+    s.critic_min_score = 5.0
     s.critic_max_tokens = 256
     for k, v in overrides.items():
         setattr(s, k, v)
     return s
 
 
-def _fake_resp(text: str):
+def _fake_resp(text: str, usage: dict | None = None):
     """Create a mock LLM response with .content and .usage_metadata."""
     msg = MagicMock()
     msg.content = text
-    msg.usage_metadata = {}
+    msg.usage_metadata = usage or {}
     return msg
+
+
+class TestCriticThreshold:
+    def test_default_threshold_matches_ten_point_scale(self):
+        assert Settings().critic_min_score == 5.0
 
 
 class TestCriticMaybeRetry:
@@ -34,7 +39,7 @@ class TestCriticMaybeRetry:
 
     def test_high_score_no_retry(self):
         """When the critic gives a high score, the original body is returned unchanged."""
-        settings = _make_settings(critic_min_score=0.5)
+        settings = _make_settings(critic_min_score=5.0)
         body = "A perfectly fine section body with enough content. " * 10
         spec = {"heading": "Test", "objective": "test", "key_points": ["p1"]}
 
@@ -61,10 +66,10 @@ class TestCriticMaybeRetry:
 
     def test_low_score_triggers_retry(self):
         """When the critic gives a low score, a retry with critique is attempted."""
-        settings = _make_settings(critic_min_score=0.5)
+        settings = _make_settings(critic_min_score=5.0)
         body = "A decent but not great section. " * 10
         spec = {"heading": "Test", "objective": "test", "key_points": ["p1"]}
-        improved_body = "A much better section with all issues fixed. " * 10  # trailing space stripped by node
+        improved_body = " ".join(["improved"] * 400)
 
         critic_llm = MagicMock()
         critic_llm.invoke.return_value = _fake_resp(
@@ -188,3 +193,89 @@ class TestCriticMaybeRetry:
                 errors=[],
             )
         assert result == body
+
+    def test_critic_and_retry_usage_accounted(self):
+        settings = _make_settings()
+        body = " ".join(["word"] * 400)
+        spec = {"heading": "Test", "objective": "test", "key_points": ["p1"]}
+        critic_llm = MagicMock()
+        critic_llm.invoke.return_value = _fake_resp(
+            '{"score": 2.0, "issues": ["weak"], "suggestions": "expand"}',
+            usage={"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+        )
+        writer_llm = MagicMock()
+        writer_llm.invoke.return_value = _fake_resp(
+            " ".join(["better"] * 400),
+            usage={"input_tokens": 200, "output_tokens": 300, "total_tokens": 500},
+        )
+        usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        with patch("report_agent.nodes.get_llm_with_fallback", return_value=critic_llm):
+            result = _critic_maybe_retry(
+                llm=writer_llm,
+                base_prompt="prompt",
+                spec=spec,
+                body=body,
+                word_min=350,
+                word_max=600,
+                settings=settings,
+                errors=[],
+                usage=usage,
+            )
+        assert result != body
+        assert usage == {
+            "prompt_tokens": 300,
+            "completion_tokens": 320,
+            "total_tokens": 620,
+        }
+
+    def test_retry_outside_word_budget_keeps_original(self):
+        settings = _make_settings()
+        body = " ".join(["word"] * 400)
+        spec = {"heading": "Test", "objective": "test", "key_points": ["p1"]}
+        critic_llm = MagicMock()
+        critic_llm.invoke.return_value = _fake_resp(
+            '{"score": 2.0, "issues": ["weak"], "suggestions": "expand"}'
+        )
+        writer_llm = MagicMock()
+        writer_llm.invoke.return_value = _fake_resp(" ".join(["short"] * 60))
+        errors = []
+        with patch("report_agent.nodes.get_llm_with_fallback", return_value=critic_llm):
+            result = _critic_maybe_retry(
+                llm=writer_llm,
+                base_prompt="prompt",
+                spec=spec,
+                body=body,
+                word_min=350,
+                word_max=600,
+                settings=settings,
+                errors=errors,
+            )
+        assert result == body
+        assert any("retry rejected" in e and "word" in e for e in errors)
+
+    def test_retry_with_orphan_citation_keeps_original(self):
+        settings = _make_settings()
+        body = " ".join(["word"] * 400)
+        spec = {"heading": "Test", "objective": "test", "key_points": ["p1"]}
+        critic_llm = MagicMock()
+        critic_llm.invoke.return_value = _fake_resp(
+            '{"score": 2.0, "issues": ["weak"], "suggestions": "expand"}'
+        )
+        writer_llm = MagicMock()
+        writer_llm.invoke.return_value = _fake_resp(" ".join(["word"] * 400) + " [S99]")
+        sources = [{"id": 1, "title": "S1", "url": "https://x1.com"}]
+        errors = []
+        with patch("report_agent.nodes.get_llm_with_fallback", return_value=critic_llm):
+            result = _critic_maybe_retry(
+                llm=writer_llm,
+                base_prompt="prompt",
+                spec=spec,
+                body=body,
+                word_min=350,
+                word_max=600,
+                settings=settings,
+                errors=errors,
+                sources=sources,
+            )
+        assert result == body
+        assert any("retry rejected" in e and "[S99]" in e for e in errors)
