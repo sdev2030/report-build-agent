@@ -145,12 +145,13 @@ Review payload shape returned by `human_review_node` interrupt:
   "claim_audit_summary": {
     "metrics": {},
     "issues": [],
+    "issue_count": 0,
     "semantic_status": "llm"
   }
 }
 ```
 
-`claim_audit_summary` is intentionally compact (metrics, issue strings, semantic verification status); full claim lists remain in persisted `claim_audit` and are not shipped in the review payload.
+`claim_audit_summary` is intentionally compact (metrics, capped issue strings, total `issue_count`, semantic verification status); full claim lists remain in persisted `claim_audit` and are not shipped in the review payload.
 
 `review_metadata` remains persisted in existing `review_metadata` JSON and gains optional final-review fields: `stage` set to `"final"`, `evaluation_score_at_review`, and `revision_rounds_at_review`. Existing fields (`action`, `feedback`, `edited_indices`, `approved`, `rejected`, `timestamp`) remain unchanged. Report footer rendering keeps existing provenance text and appends final-review details when present.
 
@@ -176,9 +177,9 @@ Not applicable to this change. There are no recurring jobs, cron entries, system
 
 1. Reviewer reject: route to `END`; CLI returns exit code 2 with "Report cancelled during human review."; API `_resume_worker` marks the task `failed` with error "Rejected by reviewer"; no report file and no database row are written.
 2. Invalid review action: `human_review_node` fails closed, sets `review_rejected=true`, records an error, and routes to `END`; CLI/API behavior matches reject handling.
-3. Invalid reviewer edits (bad index, unknown index, malformed entry): ignored and recorded in `errors`; if no valid edits apply, route compiles the evaluated state without refresh. Empty section body is rejected by API validation (`422`) before reaching the node.
+3. Invalid reviewer edits (bad index, unknown index, malformed entry, whitespace-only body): ignored and recorded in `errors`; if no valid edits apply, route compiles the evaluated state without refresh. Empty or whitespace-only section body is rejected by API validation (`422`) before reaching the node.
 4. Reviewer edits accepted: summary regeneration and evaluator rerun use existing fallback paths. LLM failure/invalid JSON degrades evaluation to deterministic scoring; run budget/deadline guards skip optional LLM verification and revisions with recorded errors. Compile still refreshes deterministic rubric score/rubric from final diagnostics.
-5. Reviewer edits after evaluation change sections; summary regeneration and evaluator/audit refresh run before compile. No automatic revision pass runs after the final review (`final_review_completed` guard).
+5. Reviewer edits after evaluation change sections; summary regeneration and evaluator/audit refresh run before compile. No automatic revision pass runs after the final review (`final_review_completed` guard). Compile clears stale `needs_revision`/`revise_sections` metadata after final review and sets `post_review_revision_skipped` when pending revisions were intentionally skipped.
 6. Compile/write/persist failures retain existing best-effort behavior: persistence errors are recorded and non-fatal; report compilation errors remain recorded and surfaced through existing task error/status handling.
 7. API duplicate review requests still return `409` because status is atomically switched from `awaiting_review` to `queued`; unknown task returns `404`; unavailable graph state returns `409`; request validation errors return `422`.
 8. Review state remains in-memory checkpointer; server restart still loses awaiting-review graph state (existing limitation, unchanged).
@@ -210,13 +211,13 @@ Tests to update:
 Acceptance criteria:
 
 1. Interactive approve produces summary + evaluator + bounded revision loop outputs before pausing at `human_review`; resume approve compiles and persists.
-2. Interactive edit applies reviewer edits, regenerates summary, reruns evaluation/claim audit/rubric, skips any post-review automatic revision pass, and compiles/persists with `human_edited` provenance preserved.
+2. Interactive edit applies reviewer edits, regenerates summary, reruns evaluation/claim audit/rubric, skips any post-review automatic revision pass, clears stale revision flags when pending revisions were skipped, and compiles/persists with `human_edited` provenance preserved. Approve/edit submissions carrying section edits refresh summary/evaluation; whitespace-only edits are rejected/ignored.
 3. Interactive reject writes no report files and no DB row; CLI exit code 2 and API task failure behavior match current reject semantics.
-4. `review_payload` contains summary, evaluation score/issues/flags/rounds, revision rounds, compact claim audit summary, outline, and sections, with no secrets.
-5. API/UI phase labels and UI review dialog display summary/evaluation/revision rounds and sections; UI phase arrays include retrieval/evaluate/revise; backend `PHASES` remains consistent.
+4. `review_payload` contains summary, evaluation score/issues/flags/rounds, revision rounds, compact claim audit summary (metrics, capped issue list, total `issue_count`, semantic status), outline, and sections, with no secrets.
+5. API/UI phase labels and UI review dialog display summary/evaluation/revision rounds and sections; UI phase arrays include retrieval/evaluate/review with optional revision mapped to the evaluation phase rather than marked completed when skipped; backend `PHASES` remains consistent.
 6. Non-interactive pipeline topology and behavior remain unchanged.
 7. `README.md`, `plan.md`, `AGENTS.md`, `report_agent/config.py` comments, and report footer describe the final-review gate consistently; no stale "before summary" wording remains.
-8. `.venv/bin/python -m pytest tests/ -q` passes all tests; update expected count if new tests increase it from 238. `.venv/bin/python -m py_compile` changed Python files passes. Harness smoke check `.venv/bin/python -m report_agent.evaluation --db reports.db --compact` remains green if saved-report fixtures are present, with no rubric-weight changes.
+8. `.venv/bin/python -m pytest tests/ -q` passes all tests (254 expected); `.venv/bin/python -m py_compile` changed Python files passes. Harness smoke check `.venv/bin/python -m report_agent.evaluation --db reports.db --compact` remains green if saved-report fixtures are present, with no rubric-weight changes.
 
 ## 12. Phased implementation milestones
 

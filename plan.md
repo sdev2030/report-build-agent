@@ -5,7 +5,7 @@
 > verifier, human-in-the-loop review (CLI `--interactive` + API review endpoint),
 > section retrieval packets, report evaluator + bounded revision loop, unified rubric,
 > structured persistence, multi-provider fallback, and token/cost accounting.
-> 248-test hermetic suite + offline benchmark harness. See §8 (backlog) for remaining ideas.
+> 254-test hermetic suite + offline benchmark harness. See §8 (backlog) for remaining ideas.
 
 ## 1. Goal
 
@@ -169,7 +169,7 @@ report_agent/
 app.py                   # FastAPI server: task API, background worker threads, static UI
 index.html               # web UI (vanilla JS + hand-written CSS; no CDN deps, works offline)
 schema.sql               # `reports` table DDL (single source of truth; embedded fallback in persistence.py)
-tests/                   # pytest suite (248 tests): persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON
+tests/                   # pytest suite (254 tests): persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON
 Dockerfile, docker-compose.yml   # non-root uid 1000 containerized API server (ports + host-gateway extra_hosts)
 ```
 
@@ -271,7 +271,7 @@ enough to land without a redesign of the pipeline.
 
 ## 9. Pipeline Quality — Implementation Plan (v0.3.0) ✅ Shipped
 
-> **Status: all five items implemented; 248-test suite green.**
+> **Status: all five items implemented; 254-test suite green.**
 > As-built notes where the design evolved during implementation:
 > - §9.5 HITL: instead of `interrupt_before=["synthesize_summary"]`, we added
 >   a dedicated `human_review` node that calls `interrupt()` itself, wired in
@@ -386,7 +386,15 @@ then compiles and persists. Reject terminates without writing files or a row.
   evaluation/revision tokens are already consumed before cancellation.
 - **Edit refresh:** Reviewer edits regenerate the summary and rerun
   evaluation/claim audit before compile; `final_review_completed` prevents an
-  automatic revision pass after the reviewer's decision.
+  automatic revision pass after the reviewer's decision. Compile clears stale
+  `needs_revision`/`revise_sections` metadata after final review and marks
+  `post_review_revision_skipped` when pending revisions were intentionally skipped.
+- **Edit validation:** Whitespace-only reviewer edits are rejected by API
+  validation and ignored defensively by `human_review_node`.
+- **Review payload cap:** Compact claim-audit payload issues are capped to 20
+  entries with a total `issue_count`; CLI/UI display the total count.
+- **UI progress strip:** Optional revision is mapped to the evaluation phase and
+  not marked completed when skipped.
 - **Checkpointer lifetime:** The compiled graph (with its `MemorySaver`) is
   stored in `app.state.graphs[task_id]` for the duration of the task. The
   in-memory checkpointer means the review state is lost on server restart —
@@ -419,7 +427,7 @@ then compiles and persists. Reject terminates without writing files or a row.
 | `tests/test_usage.py` | `_merge_usage` reducer; `render_markdown` includes token footer. |
 | `tests/test_hitl.py` | Graph structure/interrupt node payload, final-review routing, approve/edit/reject semantics and provenance, edit refresh/resume paths, reducer merging, CLI resume streaming, reject path marks task failed. |
 
-All existing tests must still pass after each item is landed (current: 248 tests
+All existing tests must still pass after each item is landed (current: 254 tests
 hermetic + green). SOTA additions: claim-level evidence gate, section retrieval packets,
 report evaluator/revision loop, structured summary digest, per-node thinking/token budgets
 + LLM/web caches, and offline evaluation harness/benchmarks.

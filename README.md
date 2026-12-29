@@ -57,8 +57,9 @@ Unified quality rubric
 
 Final human review (interactive)
 - Interactive mode pauses after the evaluator/revision loop, before compile and persist.
-- Reviewer payload includes the summary, evaluation score/issues/flags/revision rounds, compact claim audit metrics/issues/semantic status, outline, and sections.
-- Approve compiles the evaluated report directly. Edits refresh the summary and rerun evaluation/claim audit before compile, and no automatic revision pass runs after the final review.
+- Reviewer payload includes the summary, evaluation score/issues/flags/revision rounds, compact claim audit summary (metrics, capped issue list with total count, semantic status), outline, and sections.
+- Approve with no edits compiles the evaluated report directly. Reviewer edits (including approve submissions carrying section edits) refresh the summary and rerun evaluation/claim audit before compile, and no automatic revision pass runs after the final review.
+- Whitespace-only reviewer edits are rejected or ignored rather than blanking a section.
 - Reject ends the run without writing report files or a database row; evaluation/revision tokens are already consumed by that point.
 - Reviewer edits stay protected from automatic revision by default (`REPORT_REVISE_HUMAN_EDITS=false`).
 
@@ -72,7 +73,7 @@ Cost and controls
 - Also in place: parallel retrieval, cached bound/stream research calls, TTL LLM and web caches, provider fallback, queue/auth/CORS controls, SSRF and path containment, and allowlist HTML sanitization.
 
 Verification
-- 248 hermetic tests plus a CI compile/test workflow.
+- 254 hermetic tests plus a CI compile/test workflow.
 - The offline harness (`python -m report_agent.evaluation --db reports.db`) recomputes the unified rubric from persisted metrics and final diagnostics, enforcing evidence coverage, retrieved-source count, source diversity, support ratio, and golden regression fixtures.
 
 ## Quickstart (CLI)
@@ -119,16 +120,17 @@ run.
 | `GET /` | Web UI (submit a topic, watch progress, browse the library) |
 | `GET /api/health` | Service + model readiness probe (`llm_reachable`, `model_served`), queue depth |
 | `POST /api/reports` | Start a report → `202 {task_id}` (body: `topic`, optional `sections` validated against configured `REPORT_MIN_SECTIONS`/`REPORT_MAX_SECTIONS` (default 3–8), `out_dir`, `interactive`; `REPORT_INTERACTIVE_REVIEW=true` also pauses after evaluation/revisions for final human review before compile) |
-| `GET /api/tasks/{task_id}` | Task lifecycle: `queued/running/awaiting_review/completed/failed`, phase, `sections_done/total`, log tail, `report_id`, `token_usage`, `review_payload` (summary, evaluation, revision rounds, compact claim audit summary, sections) |
-| `POST /api/tasks/{task_id}/review` | Queue resume of an `awaiting_review` final-review task in the worker pool: `{"action": "approve"|"edit"|"reject", "feedback": "...", "sections": [{"index":0,"body":"..."}]}`; approve compiles, edit refreshes summary/evaluation before compile, reject cancels; poll `GET /api/tasks/{task_id}` for completion/rejection |
+| `GET /api/tasks/{task_id}` | Task lifecycle: `queued/running/awaiting_review/completed/failed`, phase, `sections_done/total`, log tail, `report_id`, `token_usage`, `review_payload` (summary, evaluation, revision rounds, compact claim audit summary with capped issues and total count, sections) |
+| `POST /api/tasks/{task_id}/review` | Queue resume of an `awaiting_review` final-review task in the worker pool: `{"action": "approve"|"edit"|"reject", "feedback": "...", "sections": [{"index":0,"body":"..."}]}`; approve with no edits compiles, approve/edit carrying sections refreshes summary/evaluation before compile, reject cancels; poll `GET /api/tasks/{task_id}` for completion/rejection |
 | `GET /api/reports` | Persisted library (newest first, `?limit=&offset=`) |
 | `GET /api/reports/{id}` | Full report: markdown, html, outline, sections, sources, errors, `token_usage`, `claim_audit`, `report_evaluation`, `retrieval_trace`, `settings_snapshot`, `review_metadata`, `revision_rounds`, model |
 | `GET /api/reports/{id}/download?format=md\|html` | Download (file on disk, DB copy as fallback) |
 | `DELETE /api/reports/{id}` | Remove row + generated files |
 
 Final-review UI
-- Dialog shows summary, evaluation score/issues/flags/revision rounds, compact claim audit metrics/issues/semantic status, and editable section textareas.
+- Dialog shows summary, evaluation score/issues/flags/revision rounds, compact claim audit metrics/capped issues with total count/semantic status, and editable section textareas.
 - Approve & Compile collects any reviewer edits and triggers summary/evaluation refresh before compile; Reject cancels without writing files.
+- The progress strip treats revision as part of the evaluation loop and does not mark the optional revision phase as completed when it was skipped.
 
 Concurrency and task lifecycle
 - `REPORT_MAX_CONCURRENT_RUNS` caps concurrent runs (default 2).
@@ -174,7 +176,7 @@ START -> research -> plan_outline -> retrieve_evidence --fan-out-->
 | **plan_outline** | Strict JSON outline validated with Pydantic, including per-section retrieval `queries` |
 | **retrieve_evidence** | Runs section queries, fetches targeted pages, and builds budgeted evidence packets per section |
 | **write_section** | Parallel `Send` fan-out; grounded drafting with inline `[S#]` for Quote-backed sources and `[unverified]` for unsupported claims; optional critic retry |
-| **human_review** | Optional final review gate after evaluation/revisions: payload includes summary/evaluation/revision rounds/compact audit/sections; approve compiles, edit refreshes summary/evaluation then compiles, reject ends the run |
+| **human_review** | Optional final review gate after evaluation/revisions: payload includes summary/evaluation/revision rounds/compact capped audit/sections; approve with no edits compiles, reviewer edits refresh summary/evaluation then compile, reject ends the run |
 | **synthesize_summary** | Structured digest from all sections (full bodies or salient sentences) -> grounded executive summary; hard word budget + one grounding retry |
 | **evaluate_report** | Report-level rubric score capped by deterministic claim/evidence metrics (summary audited too); flags weak sections |
 | **revise_sections** | Rewrites flagged sections from evaluator feedback + evidence packets; bounded rounds |
@@ -203,13 +205,13 @@ report_agent/
 app.py                 # FastAPI server (create_app factory, background workers, /review endpoint)
 index.html             # single-page web UI (no external dependencies)
 schema.sql             # reports table (applied idempotently on first use)
-tests/                 # 248 hermetic tests: persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON
+tests/                 # 254 hermetic tests: persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON
 ```
 
 ## Testing
 
 ```bash
-.venv/bin/python -m pytest tests/ -q     # 248 tests, no LLM / network needed
+.venv/bin/python -m pytest tests/ -q     # 254 tests, no LLM / network needed
 ```
 
 What the suite covers:
