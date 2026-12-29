@@ -1,9 +1,11 @@
 # Report Generation Agent — Design Plan
 
-> **Status (v0.3.0):** All pipeline-quality features implemented: per-section critic/retry,
-> deterministic citation audit, human-in-the-loop review (CLI `--interactive` +
-> API `POST /api/tasks/{id}/review`), multi-provider LLM fallback, and
-> token/cost accounting. 71-test suite. See §8 (backlog) for remaining ideas.
+> **Status (v0.3.0 SOTA pipeline):** All pipeline-quality features implemented:
+> per-section critic/retry, deterministic citation/claim/evidence audit with semantic
+> verifier, human-in-the-loop review (CLI `--interactive` + API review endpoint),
+> section retrieval packets, report evaluator + bounded revision loop, unified rubric,
+> structured persistence, multi-provider fallback, and token/cost accounting.
+> 238-test hermetic suite + offline benchmark harness. See §8 (backlog) for remaining ideas.
 
 ## 1. Goal
 
@@ -25,7 +27,7 @@ tensorfold-dsv41, OpenAI-compatible API) — no external LLM provider required.
 | Model | `DeepSeek-V4.1-Flash-1214` (1M context, tool/reasoning capable) |
 | Server | tensorfold-dsv41, OpenAI-compatible endpoint `http://localhost:8888/v1` |
 | Tool calling | Native tool support (`tools: true` in model capabilities; verified endpoint probe) |
-| Thinking mode | Per-node reasoning policy (`LLM_THINKING_NODES`, default `research,plan_outline,evaluate_report`; empty falls back to `LLM_ENABLE_THINKING=false`). DeepSeek-V4.1 returns reasoning separately in `reasoning_content`; raw curl verified `enable_thinking: false` and `true` both keep `content` clean. Drafting/critic/summary/revise run thinking-off for speed; token budgets: `RESEARCH_MAX_TOKENS=8192`, `SUMMARY_MAX_TOKENS=900`, `REVISE_MAX_TOKENS=2600`, outline/section/critic/evaluator budgets in config. |
+| Thinking mode | Per-node reasoning policy (`LLM_REASONING_EFFORTS`, default `research=high,plan_outline=medium,evaluate_report=medium,semantic_verify=low`; drafting/critic/summary/revise off). DeepSeek-V4.1 returns reasoning separately in `reasoning_content`; raw curl verified `enable_thinking: false` and `true` both keep `content` clean. Token budgets: `RESEARCH_MAX_TOKENS=16384`, `SUMMARY_MAX_TOKENS=1200`, `REVISE_MAX_TOKENS=4096`, outline/section/critic/evaluator budgets in config. |
 | LangChain | `1.4.0` — ReAct agent built with `langchain.agents.create_agent` (the ReAct loop: LLM → tool call → observation → …) |
 | LangGraph | `1.2.11` — pipeline as a typed `StateGraph` |
 | Web access | `ddgs` (search) + `requests` + `lxml` (page text extraction) |
@@ -93,18 +95,18 @@ in both the CLI and the API server.
 | `retrieve_evidence` | Deterministic web retrieval + packet builder | `topic`, `outline` (queries), `research_brief`, `sources` | `section_packets` (`{str(idx): packet}`), updated `sources` | Runs up to `SECTION_RETRIEVAL_QUERIES` per section, fetches up to `SECTION_RETRIEVAL_FETCH_TOP` new sources, records evidence/read_state in registry, builds budgeted per-section packets (relevant sources + verbatim quotes + brief extracts). Failures recorded in `errors`, never fatal. |
 | `write_section` | LLM, **N parallel instances** (`Send` fan-out) | Send payload: `spec`, `other_headings`, evidence `packet`, word limits, `sources` | appends `{heading, body, index}` to `sections` | One LLM call per section grounded in its evidence packet; cite `[S#]`, mark unsupported `[unverified]`. Concurrency capped by `SECTION_MAX_PARALLEL`; order restored via `order_sections`. Optional critic retry; retries validate word budget and orphan citations. |
 | `human_review` *(optional, v0.3.0)* | `interrupt()` pause | `sections`, `outline` | `sections` (edited), `review_feedback`, `review_rejected` | Present only when `interactive=True`. First execution pauses; resume decision (`approve`/`edit`/`reject`) applied; reject terminates graph via conditional route; edits replace bodies by `index`. |
-| `synthesize_summary` | LLM | structured full-section digest (`_build_summary_digest`) | `summary` | 150–250 words grounded in digest; full bodies included when budget allows, otherwise salient sentences ranked across entire body (citations/numbers/keywords); fallback deterministic excerpt covers all sections. |
-| `evaluate_report` | LLM rubric + deterministic claim audit | sections, summary, sources, `claim_audit` | `report_evaluation`, `claim_audit`, `usage` | Deterministic score caps LLM score; flags sections for bounded revision; falls back to deterministic scoring on LLM failure/invalid JSON. |
+| `synthesize_summary` | LLM | structured full-section digest (`_build_summary_digest`) | `summary` | 150–250 words (configurable `SUMMARY_WORD_MIN`/`MAX`) grounded in digest; validated against grounding gates with one retry; full bodies included when budget allows, otherwise salient sentences ranked across entire body; fallback deterministic excerpt covers all sections. |
+| `evaluate_report` | LLM rubric + deterministic claim audit | sections, summary, sources, `claim_audit` | `report_evaluation`, `claim_audit`, `usage` | Unified deterministic rubric score governs quality (audits sections + executive summary); LLM score/flags advisory; falls back to deterministic scoring on LLM failure/invalid JSON. |
 | `revise_sections` *(bounded)* | LLM per flagged section | evaluator feedback + evidence packet + current body | updated `sections`, `revision_rounds` | Rewrites up to `EVALUATOR_MAX_SECTIONS_TO_REVISE`; rejects <120 chars, word-budget out-of-range, orphan citations; loops to summary/evaluate at most `EVALUATOR_MAX_REVISION_ROUNDS`. |
-| `compile_report` | Deterministic | everything | `report_markdown`, `output_paths`, `claim_audit` | Runs `verify_claims` (orphan/missing citations, cited sources without fetched evidence, unsupported quote claims, citation coverage gate), renders title/metadata/summary/TOC/sections/references/data-quality notes/token usage/quality evaluation footer. Writes `.md` (+ optional `.html`). |
+| `compile_report` | Deterministic | everything | `report_markdown`, `output_paths`, `claim_audit` | Runs `verify_claims` (orphan/missing citations, cited sources without fetched evidence, unsupported quote claims, citation/evidence coverage gates incl. summary), refreshes evaluator score/rubric with final diagnostics, renders title/metadata/summary/TOC/sections/references/data-quality notes/token usage/quality evaluation footer. Writes `.md` (+ optional `.html`). |
 | `persist_report` | Deterministic + SQLite | everything | `report_id` | Inserts report (md/html bodies, outline/sections/sources/errors, counts, `token_usage`) via `ReportStore`; best-effort, never fatal; sources include evidence/read_state. |
 
 ### 3.2 ReAct research tools
 
 | Tool | Purpose | Details |
 |---|---|---|
-| `web_search(query)` | Find candidate sources | `ddgs` text search; each result is registered in a process-wide `SourceRegistry` and returned with a stable id `[S#]`, title, URL, snippet. |
-| `web_fetch(url)` | Read a page in full | `requests` (20 s timeout, bot UA) → `lxml` text extraction (regex-stripping fallback) → truncated to `web_fetch_max_chars`. |
+| `web_search(query)` | Find candidate sources | `ddgs` text search; each result is registered in a per-run `SourceRegistry` (module-level legacy tools use a process-wide registry) and returned with a stable id `[S#]`, title, URL, snippet. |
+| `web_fetch(url)` | Read a page in full | `requests` (30 s default timeout, bot UA) → `lxml` text extraction (regex-stripping fallback) → truncated to `web_fetch_max_chars`. |
 
 Both tools are wrapped with wall-clock timeouts and return **structured failure
 messages** instead of raising — the ReAct loop must stay alive even when the
@@ -163,8 +165,8 @@ report_agent/
 app.py                   # FastAPI server: task API, background worker threads, static UI
 index.html               # web UI (vanilla JS + hand-written CSS; no CDN deps, works offline)
 schema.sql               # `reports` table DDL (single source of truth; embedded fallback in persistence.py)
-tests/                   # pytest suite (225 tests): persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON
-Dockerfile, docker-compose.yml   # containerized API server (network_mode: host)
+tests/                   # pytest suite (238 tests): persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON
+Dockerfile, docker-compose.yml   # non-root uid 1000 containerized API server (ports + host-gateway extra_hosts)
 ```
 
 **Extension points (refactor/enhance later):**
@@ -244,8 +246,7 @@ enough to land without a redesign of the pipeline.
 - **Research cache** — key research briefs by normalized topic hash; reuse a
   cached brief (< N hours old) and skip the 2–5 min ReAct research stage on
   repeat topics.
-- **API auth + rate limiting** — bearer token from env for the
-  Docker-exposed service; cap `POST /api/reports` per IP.
+- **API auth + rate limiting** — bearer token auth is implemented (`REPORT_API_TOKEN`, UI token input/header); per-IP rate limiting for `POST /api/reports` remains backlog.
 
 ### 8.2 Pipeline quality
 
@@ -258,9 +259,7 @@ enough to land without a redesign of the pipeline.
 - **Citation validator** — deterministic pass checking every `[S#]` in the
   section bodies resolves to a registry id; orphan or missing citations go
   into `errors` (feeds the data-quality footer).
-- **Human-in-the-loop review** — `interrupt_before=["synthesize_summary"]`
-  with the existing checkpointer; UI shows the outline/drafts for approval or
-  edits before final compilation.
+- **Human-in-the-loop review** — dedicated `human_review` node calling `interrupt()` (wired only when `interactive=True`) with approve/edit/reject resume and edit provenance.
 - **Multi-provider fallback** — add a second endpoint (e.g. OpenRouter) in
   `config.py`/`llm.py`; per-node failover when the local server is down.
 - **Token/cost accounting** — sum per-node usage from LLM responses into a
@@ -268,7 +267,7 @@ enough to land without a redesign of the pipeline.
 
 ## 9. Pipeline Quality — Implementation Plan (v0.3.0) ✅ Shipped
 
-> **Status: all five items implemented; 71-test suite green.**
+> **Status: all five items implemented; 238-test suite green.**
 > As-built notes where the design evolved during implementation:
 > - §9.5 HITL: instead of `interrupt_before=["synthesize_summary"]`, we added
 >   a dedicated `human_review` node that calls `interrupt()` itself, wired in
@@ -347,10 +346,10 @@ run, persist in the DB, and display in the report footer + UI.
 | `report_agent/nodes.py` | After each LLM response, extract `response.usage_metadata` (or `response.usage`), add to `state["usage"]`. For the research agent, accumulate across streamed chunks. |
 | `report_agent/persistence.py` | Add `token_usage TEXT NOT NULL DEFAULT '{}'` to `_FALLBACK_SCHEMA`. In `ReportStore.__init__`, run `ALTER TABLE reports ADD COLUMN token_usage TEXT DEFAULT '{}'` inside try/except (idempotent for existing DBs). Add to `save_report` cols and `get_report` parse. |
 | `schema.sql` | Add `token_usage TEXT NOT NULL DEFAULT '{}'` to the `CREATE TABLE reports` DDL. |
-| `report_agent/report.py` | In `render_markdown`, add footer line: `*Tokens: {prompt} in / {completion} out · Wall time: {elapsed}s*`. |
+| `report_agent/report.py` | In `render_markdown`, add footer line: `*LLM usage: {prompt} prompt + {completion} completion = {total} total tokens*`. |
 | `report_agent/nodes.py` (`persist_report_node`) | Serialize `state["usage"]` into the record's `token_usage` JSON column. |
-| `app.py` | `ReportDetail` model: add `token_usage: dict`. `_worker`: accumulate usage from stream chunks. |
-| `index.html` | Report detail: display token counts + wall time. Task progress: show live token count. |
+| `app.py` | `ReportDetail`/task responses expose `token_usage`; `_worker` accumulates usage from stream chunks. |
+| `index.html` | Report/task APIs expose token usage; UI render display of token counts + wall time remains a §8.3 follow-up. |
 | `tests/test_usage.py` (new) | Unit test: `_merge_usage` reducer sums correctly. `render_markdown` includes token footer when usage present. |
 
 ### 9.5 Human-in-the-loop review
@@ -363,13 +362,13 @@ On approval, the pipeline resumes to summary + compile + persist.
 
 | File | Change |
 |------|--------|
-| `report_agent/graph.py` | `build_report_graph(settings, interrupt_before=None)`: pass `interrupt_before` to `graph.compile()`. Default `None` (no pause) preserves existing behaviour. |
-| `report_agent/state.py` | Add `review_feedback: str` to `ReportState` (carries human notes into the pipeline on resume). |
-| `report_agent/nodes.py` | Add `apply_review_node(state, settings)`: no-op passthrough that logs `state["review_feedback"]` if present. Inserted as an edge between the fan-out join and `synthesize_summary` when HITL is active. |
-| `report_agent/cli.py` | Add `--interactive` flag. When set, build graph with `interrupt_before=["synthesize_summary"]`. After the stream ends in an interrupt: print sections, prompt `[a]pprove / [e]dit / [q]uit`. On approve → `graph.invoke(None, cfg)`. On edit → open a temp file, let user edit, parse modified sections back into state via `graph.update_state(cfg, {...})`, then resume. |
-| `app.py` | `TaskState.status` gains `"awaiting_review"`. New endpoints: `POST /api/tasks/{id}/approve` (resume graph), `POST /api/tasks/{id}/reject` (cancel + mark failed). The compiled graph + MemorySaver is stored in `app.state.graphs[task_id]` so it survives between the interrupt and the resume call. Worker thread releases the semaphore on interrupt and re-acquires on resume. |
-| `index.html` | When task status is `awaiting_review`: show a review panel with editable section textareas + "Approve & Finish" / "Reject" buttons. On approve, POST to the resume endpoint and resume polling. |
-| `tests/test_hitl.py` (new) | Test: graph with `interrupt_before` pauses at the right node. Resuming with updated state produces a completed report. Reject path marks task failed. |
+| `report_agent/graph.py` | `build_report_graph(settings, interactive=False)`: when `interactive=True`, adds the `human_review` node between `write_section` and `synthesize_summary` plus conditional reject route to `END`. |
+| `report_agent/state.py` | Adds `review_feedback`, `review_rejected`, and `review_metadata` provenance fields. |
+| `report_agent/nodes.py` | `human_review_node` calls `interrupt()`, applies approve/edit/reject decisions, records edit provenance (`human_reviewed`/`human_edited`), and fails closed on invalid actions. |
+| `report_agent/cli.py` | `--interactive` prompts `[a]pprove / [e]dit / [q]uit`, resumes via `Command(resume=...)`, and streams/announces remaining node updates. |
+| `app.py` | `TaskState.status` gains `awaiting_review`; `POST /api/tasks/{id}/review` atomically claims and resumes the stored graph+MemorySaver in the concurrency-limited worker pool. |
+| `index.html` | Review dialog presents editable section textareas + approve/reject; edits and feedback are sent to the resume endpoint. |
+| `tests/test_hitl.py` | Covers graph structure, node decision semantics/provenance, reducer merging, CLI resume streaming, and evaluator human-edit protection/revision provenance. |
 
 **Design notes:**
 - **Checkpointer lifetime:** The compiled graph (with its `MemorySaver`) is
@@ -380,8 +379,8 @@ On approval, the pipeline resumes to summary + compile + persist.
 - **Concurrency:** While a task is in `awaiting_review`, it does not hold
   the run semaphore (released after the interrupt). The semaphore is
   re-acquired on resume.
-- **CLI path:** Simpler — single process, `input()` prompts. No semaphore
-  concern.
+- **CLI path:** Single process, `input()` prompts; resumed graph streams and
+  announces remaining node updates. No semaphore concern.
 
 ### 9.6 Migration / backward-compat notes
 
@@ -390,8 +389,8 @@ On approval, the pipeline resumes to summary + compile + persist.
   column get it on first open after upgrade.
 - `critic_enabled` defaults to `False` — no behaviour change until the user
   opts in via `REPORT_ENABLE_CRITIC=true`.
-- `interrupt_before` defaults to `None` — existing CLI/API calls are
-  unaffected unless `--interactive` / the API review flow is explicitly used.
+- `interactive` defaults to `False` (`REPORT_INTERACTIVE_REVIEW=false`) — existing CLI/API calls are
+  unaffected unless `--interactive`, `REPORT_INTERACTIVE_REVIEW=true`, or the API review flow is explicitly used.
 - Multi-provider fallback is inactive unless `LLM_FALLBACK_BASE_URL` is set.
 
 ### 9.7 Test plan
@@ -402,9 +401,9 @@ On approval, the pipeline resumes to summary + compile + persist.
 | `tests/test_critic.py` | Critic scores low → retry; high → pass; critic LLM error → no retry. |
 | `tests/test_llm_fallback.py` | Primary down → fallback used; fallback unset → raise; both up → primary. |
 | `tests/test_usage.py` | `_merge_usage` reducer; `render_markdown` includes token footer. |
-| `tests/test_hitl.py` | Interrupt fires at correct node; resume completes; reject cancels. |
+| `tests/test_hitl.py` | Graph structure/interrupt node, approve/edit/reject semantics and provenance, reducer merging, CLI resume streaming, reject path marks task failed. |
 
-All existing tests must still pass after each item is landed (current: 225 tests
+All existing tests must still pass after each item is landed (current: 238 tests
 hermetic + green). SOTA additions: claim-level evidence gate, section retrieval packets,
 report evaluator/revision loop, structured summary digest, per-node thinking/token budgets
 + LLM/web caches, and offline evaluation harness/benchmarks.
