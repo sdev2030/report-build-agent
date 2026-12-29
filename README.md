@@ -1,26 +1,42 @@
 # Report Generation Agent
 
-An intelligent agent that **researches any topic, plans an outline, writes
-detailed sections *in parallel*, and compiles a professional report** —
-powered by the locally hosted model (`DeepSeek-V4.1-Flash-1214` via
-tensorfold-dsv41, OpenAI-compatible API on `localhost:8888`).
+A local research-and-report pipeline that turns a topic into a grounded,
+professional report. Powered by the locally hosted model
+(`DeepSeek-V4.1-Flash-1214`, OpenAI-compatible API on `localhost:8888`).
 
-Built with **LangChain 1.x + LangGraph 1.x**: the research stage is a
-**ReAct agent** (LLM + web tools in a think→act→observe loop) inside a typed
-LangGraph pipeline, and sections are written **concurrently** via LangGraph
-`Send` fan-out. A **per-section critic** optionally scores and rewrites each
-draft before final compilation. A **claim-level evidence ledger** captures
-fetched page text, checks verbatim supporting quotes, and gates citation
-coverage (`verify_claims`). An outline-level **query decomposition** drives
-per-section retrieval packets, and a **report-level evaluator** scores the
-assembled report and runs a bounded section-revision loop. The executive
-summary synthesises a structured full-section digest. Optional
-**human-in-the-loop review** pauses for inspection/editing; a **multi-provider
-fallback** retries a secondary endpoint; and a **per-node reasoning/token
-budget + LLM/web response cache** controls cost. Finished reports are stored
-in **SQLite**, served by a **FastAPI** web app, and can be scored offline with
-the `report_agent.evaluation` quality harness. See **[plan.md](plan.md)** for
-the full design.
+Built with LangChain 1.x + LangGraph 1.x. The pipeline is evidence-first:
+research decomposes the topic into queries, the outline emits per-section
+retrieval queries, targeted pages are fetched into a verbatim evidence ledger,
+and each section writer receives a section-specific evidence packet. A
+deterministic claim audit verifies citations, quotes, figures, and coverage;
+an optional critic plus a report-level evaluator with bounded revisions
+provide quality gates. Per-node reasoning/token budgets and LLM/web response
+caches control cost. Finished reports are stored in SQLite, served by a
+FastAPI web app, and scored offline by a benchmark harness.
+
+## SOTA design
+
+```
+START
+  -> research            ReAct web research with query decomposition
+  -> plan_outline        validated JSON outline + per-section queries
+  -> retrieve_evidence   targeted search/fetch -> section evidence packets
+  -> write_section x N   parallel grounded drafting (Send fan-out)
+  -> [human_review]      optional interrupt / approve / edit / reject
+  -> synthesize_summary  structured full-section digest -> summary
+  -> evaluate_report     LLM rubric capped by deterministic claim audit
+  -> [revise_sections -> synthesize_summary -> evaluate_report]  bounded loop
+  -> compile_report      claim audit + coverage gate + md/html
+  -> persist_report      SQLite record + sources/evidence
+END
+```
+
+Key points:
+  Evidence ledger: sources track discovered/partial/retrieved/unavailable plus verbatim fetched text. `verify_claims` requires supporting quotes, rejects invented figures, and counts `[unverified]` markers as declared provenance.
+  Retrieval packets: outline queries drive section-specific search/fetch; packets separate evidence-backed sources (cite only these) from discovery-only snippets (mark claims `[unverified]`).
+  Quality gates: deterministic claim/evidence audit, optional critic retry, report-level evaluator (LLM score capped by deterministic score), and a bounded revision loop for flagged sections.
+  Cost and control: per-node reasoning policy (`LLM_THINKING_NODES`) and token budgets, TTL caches for LLM and web responses, provider fallback, HITL review, queue/auth/CORS, SSRF and path containment, and allowlist HTML sanitization.
+  Verification: 191 hermetic tests + CI compile/test workflow; offline quality harness (`python -m report_agent.evaluation --db reports.db`).
 
 ## Quickstart (CLI)
 
@@ -98,27 +114,24 @@ docker compose up --build -d
 ## How it works
 
 ```
-START ─► research ─► plan_outline ─► retrieve_evidence ═(Send fan-out)═► write_section × N
-        ─► [human_review] ─► synthesize_summary ─► evaluate_report ─► [revise_sections ↻ summary]
-        ─► compile_report ─► persist_report ─► END
+START -> research -> plan_outline -> retrieve_evidence --fan-out-->
+         write_section x N -> [human_review] -> synthesize_summary ->
+         evaluate_report --[bounded revise loop]--> compile_report ->
+         persist_report -> END
 ```
 
-(`human_review` is only in the graph when `interactive=True`; `revise_sections`
-loops back to `synthesize_summary` at most `EVALUATOR_MAX_REVISION_ROUNDS` times
-when the evaluator flags sections below `EVALUATOR_MIN_SCORE`.)
-
-| Stage | What happens |
+| Stage | Purpose |
 |---|---|
-| **research** | ReAct sub-agent with deterministic query decomposition (overview, latest developments, data, risks, outlook) + `web_search` (ddgs, cached raw results) + `web_fetch` (requests + lxml, SSRF-safe, cached); per-run `SourceRegistry` tracks stable `[S#]` ids, `read_state` (`discovered/partial/retrieved/unavailable`), snippet and verbatim fetched `evidence` |
-| **plan_outline** | LLM → strict JSON outline (title, sections, objectives, key points, per-section retrieval `queries`); robust JSON parsing/validation + deterministic fallback; retries include validation feedback |
-| **retrieve_evidence** | Runs outline-derived section queries, fetches up to `SECTION_RETRIEVAL_FETCH_TOP` new sources per section, updates the evidence ledger, and builds a budgeted section-specific evidence packet (relevant sources + verbatim quotes + brief extracts) |
-| **write_section** | **One parallel LLM call per section** (LangGraph `Send`) using its evidence packet; inline `[S#]` citations, `[unverified]` for unsupported claims; optional **critic** pass scores and rewrites once if below threshold; order restored at render time |
-| **human_review** *(interactive)* | `interrupt()` pauses the graph; CLI or API caller approves, edits sections, or rejects |
-| **synthesize_summary** | Structured full-section digest (full bodies when budget permits, else salient sentences ranked by citations/numbers/keywords across the entire body) → grounded 150–250 word executive summary; deterministic fallback covers all sections |
-| **evaluate_report** | Report-level rubric evaluator (LLM score capped by deterministic claim/evidence metrics) flags sections for bounded revision; falls back to deterministic scoring on LLM failure/invalid JSON |
-| **revise_sections** *(bounded)* | Rewrites flagged sections with evaluator feedback + evidence packet; rejects revisions outside word budget or with orphan citations; increments `revision_rounds` |
-| **compile_report** | Deterministic assembly with **claim-level grounding audit** (`verify_claims`: orphan/missing markers, cited sources without fetched evidence, claims lacking verbatim quotes, citation coverage gate), data-quality notes, token usage and quality evaluation footer → `.md` + `.html` |
-| **persist_report** | Best-effort `INSERT` into SQLite (`ReportStore`); failures recorded, never fatal; stores `token_usage` and sources/evidence |
+| **research** | ReAct agent with deterministic query angles, cached web search/fetch, per-run source ledger (`read_state` + verbatim `evidence`) |
+| **plan_outline** | Strict JSON outline validated with Pydantic, including per-section retrieval `queries` |
+| **retrieve_evidence** | Runs section queries, fetches targeted pages, and builds budgeted evidence packets per section |
+| **write_section** | Parallel `Send` fan-out; grounded drafting with inline `[S#]` for Quote-backed sources and `[unverified]` for unsupported claims; optional critic retry |
+| **human_review** | Optional interrupt for approve/edit/reject |
+| **synthesize_summary** | Structured digest from all sections (full bodies or salient sentences) -> grounded executive summary |
+| **evaluate_report** | Report-level rubric score capped by deterministic claim/evidence metrics; flags weak sections |
+| **revise_sections** | Rewrites flagged sections from evaluator feedback + evidence packets; bounded rounds |
+| **compile_report** | Deterministic claim audit (quotes, figures, coverage gate), md/html rendering, quality/usage footers |
+| **persist_report** | Best-effort SQLite persistence including sources/evidence and token usage |
 
 ## Module layout
 
