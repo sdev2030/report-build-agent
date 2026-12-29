@@ -526,6 +526,10 @@ def test_review_validation(client):
         "/api/tasks/unknown/review",
         json={"action": "edit", "sections": [{"index": 0, "body": ""}]},
     ).status_code == 422
+    assert client.post(
+        "/api/tasks/unknown/review",
+        json={"action": "edit", "sections": [{"index": 0, "body": "   "}]},
+    ).status_code == 422
 
 
 def test_review_approve_completes_task(client):
@@ -578,6 +582,11 @@ def test_review_edit_resumes_with_section_bodies(client):
     decision = {
         "action": "edit",
         "feedback": "tighten wording",
+        "sections": [{"index": 0, "body": "  reviewer-edited body  "}],
+    }
+    expected = {
+        "action": "edit",
+        "feedback": "tighten wording",
         "sections": [{"index": 0, "body": "reviewer-edited body"}],
     }
     r = client.post("/api/tasks/edit-task/review", json=decision)
@@ -585,7 +594,7 @@ def test_review_edit_resumes_with_section_bodies(client):
     assert r.json()["status"] == "queued"
     task = _wait_task(client, "edit-task", "completed")
     assert task["report_id"] == 8
-    assert fake_graph.resumes == [decision]
+    assert fake_graph.resumes == [expected]
 
 
 def test_task_response_exposes_final_review_payload(client):

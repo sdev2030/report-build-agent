@@ -1600,7 +1600,11 @@ def human_review_node(state: ReportState, settings: Settings) -> dict:
                 except (TypeError, ValueError):
                     _note(errors, f"human review ignored invalid section index {e.get('index')!r}")
                     continue
-                edits[idx] = str(e.get("body") or "").strip()
+                body = str(e.get("body") or "").strip()
+                if not body:
+                    _note(errors, f"human review ignored empty section body for index {idx}")
+                    continue
+                edits[idx] = body
             if edits:
                 known = {sec.get("index") for sec in sections if isinstance(sec.get("index"), int)}
                 updated = []

@@ -198,6 +198,14 @@ class SectionEdit(BaseModel):
     index: int = Field(..., ge=0, description="Zero-based outline section index")
     body: str = Field(..., min_length=1, description="Replacement section body")
 
+    @field_validator("body")
+    @classmethod
+    def _strip_and_validate_body(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("section body must not be empty after trimming whitespace")
+        return stripped
+
 
 class ReviewDecision(BaseModel):
     action: Literal["approve", "edit", "reject"] = Field(

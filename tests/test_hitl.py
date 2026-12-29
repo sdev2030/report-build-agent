@@ -244,6 +244,20 @@ class TestHumanReviewNode:
         assert out["review_refresh_required"] is False
         assert out["final_review_completed"] is True
 
+    def test_whitespace_only_section_edit_is_ignored(self):
+        state = {"sections": SECTIONS, "outline": {}}
+        decision = {
+            "action": "edit",
+            "sections": [{"index": 0, "body": "   "}],
+        }
+        with patch("report_agent.nodes.interrupt", return_value=decision):
+            out = human_review_node(state, _settings())
+        assert out["review_metadata"]["edited_indices"] == []
+        assert out["review_refresh_required"] is False
+        assert "sections" not in out
+        assert any("empty section body" in e for e in out["errors"])
+        assert out["final_review_completed"] is True
+
 
 class FakeResp:
     def __init__(self, content: str):
