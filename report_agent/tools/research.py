@@ -317,45 +317,6 @@ def _fetch_url(
 # ---------------------------------------------------------------------------
 
 
-@tool
-def web_search(query: str) -> str:
-    """Search the web for current information on a topic.
-
-    Use focused, keyword-style queries. Run several searches from different
-    angles (definition, latest developments, data, criticism) to build
-    coverage.
-
-    Args:
-        query: The search query.
-
-    Returns:
-        A numbered list of results, each with a stable source id [S#],
-        title, URL, and snippet. Register [S#] ids in your brief when you
-        cite them later.
-    """
-    return _web_search(query, _cfg(), SOURCE_REGISTRY)
-
-
-@tool
-def web_fetch(url: str) -> str:
-    """Fetch a web page and return its readable text content.
-
-    Use this to read the most promising results from web_search in full.
-
-    Args:
-        url: Full http(s) URL of the page to read.
-
-    Returns:
-        The page's main readable text, truncated. On failure, a short
-        diagnostic message instead.
-    """
-    return _web_fetch(url, _cfg(), SOURCE_REGISTRY)
-
-
-# ---------------------------------------------------------------------------
-# Per-run tool factories (concurrency-safe: bound to their own registry)
-# ---------------------------------------------------------------------------
-
 SEARCH_DOC = """Search the web for current information on a topic.
 
 Use focused, keyword-style queries. Run several searches from different
@@ -382,6 +343,18 @@ Returns:
     The page's main readable text, truncated. On failure, a short
     diagnostic message instead.
 """
+
+
+def _legacy_web_search(query: str) -> str:
+    return _web_search(query, _cfg(), SOURCE_REGISTRY)
+
+
+def _legacy_web_fetch(url: str) -> str:
+    return _web_fetch(url, _cfg(), SOURCE_REGISTRY)
+
+
+web_search = tool("web_search", description=SEARCH_DOC)(_legacy_web_search)
+web_fetch = tool("web_fetch", description=FETCH_DOC)(_legacy_web_fetch)
 
 
 def make_research_tools(registry: SourceRegistry, settings: Settings) -> list:
