@@ -35,6 +35,8 @@ def test_settings_invariants_are_clamped():
         section_words=(600, 100),
         brief_char_budget=1,
         summary_digest_char_budget=1,
+        summary_word_min=0,
+        summary_word_max=-5,
     )
     assert s.min_sections == 1
     assert s.max_sections == 1
@@ -52,6 +54,8 @@ def test_settings_invariants_are_clamped():
     assert s.section_words == (600, 600)
     assert s.brief_char_budget == 100
     assert s.summary_digest_char_budget == 400
+    assert s.summary_word_min == 1
+    assert s.summary_word_max == 1
 
 
 def test_sota_budget_and_overlap_defaults():
@@ -61,6 +65,8 @@ def test_sota_budget_and_overlap_defaults():
     assert s.evaluator_overview_char_budget == 8000
     assert s.evidence_min_overlap == 0.35
     assert s.evidence_min_coverage == 0.4
+    assert s.summary_word_min == 150
+    assert s.summary_word_max == 250
     assert s.section_retrieval_queries == 3
     assert s.section_retrieval_fetch_top == 3
     assert s.section_packet_char_budget == 9000

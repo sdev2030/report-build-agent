@@ -25,7 +25,11 @@ def _settings(**overrides) -> Settings:
 
 
 def test_summary_digest_uses_structured_sections_and_objective_key_points():
-    settings = _settings(summary_digest_char_budget=1200)
+    settings = _settings(
+        summary_digest_char_budget=1200,
+        summary_word_min=1,
+        summary_word_max=3,
+    )
     sections = [
         {
             "heading": "1. Alpha",
@@ -112,6 +116,94 @@ def test_select_salient_sentences_keeps_cited_and_numeric_middle_claims():
     )
     assert "middle claim reports 100 qubits in 2025 [S4]" in selected
     assert len(selected) <= 160
+
+
+def test_summary_retry_fixes_word_budget_and_grounding_issues():
+    settings = _settings()
+    sections = [
+        {
+            "heading": "1. Quantum processors",
+            "body": "Quantum processors reached 100 qubits in 2025 [S1].",
+            "index": 0,
+        }
+    ]
+    sources = [
+        {
+            "id": 1,
+            "title": "Quantum source",
+            "url": "https://example.com/q",
+            "snippet": "",
+            "read_state": "retrieved",
+            "evidence": "Quantum processors reached 100 qubits in 2025.",
+        }
+    ]
+    valid_summary = " ".join(
+        ["Quantum processors reached 100 qubits in 2025 [S1]."] * 25
+    )
+    fake_llm = MagicMock()
+    fake_llm.invoke.side_effect = [
+        FakeResp("Executive summary is short and uncited.", {"total_tokens": 10}),
+        FakeResp(valid_summary, {"total_tokens": 20}),
+    ]
+    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+        out = nodes.synthesize_summary_node(
+            {
+                "topic": "quantum",
+                "outline": {"report_title": "Quantum Report"},
+                "sections": sections,
+                "sources": sources,
+            },
+            settings,
+        )
+    assert fake_llm.invoke.call_count == 2
+    assert out["summary"] == valid_summary
+    assert out["usage"]["total_tokens"] == 30
+    assert any("summary validation flagged" in e for e in out["errors"])
+    assert not any("summary retained validation issues" in e for e in out["errors"])
+
+
+def test_summary_audit_includes_summary_claims_and_gates():
+    settings = _settings()
+    settings.evaluator_enabled = False
+    sections = [
+        {
+            "heading": "1. Quantum processors",
+            "body": "Quantum processors reached 100 qubits in 2025 [S1].",
+            "index": 0,
+        }
+    ]
+    sources = [
+        {
+            "id": 1,
+            "title": "Quantum source",
+            "url": "https://example.com/q",
+            "snippet": "",
+            "read_state": "retrieved",
+            "evidence": "Quantum processors reached 100 qubits in 2025.",
+        }
+    ]
+    summary = (
+        "Quantum processors reached 100 qubits in 2025 [S1]. "
+        "Uncited executive outlook prose about quantum momentum."
+    )
+    out = nodes.evaluate_report_node(
+        {
+            "topic": "quantum",
+            "outline": {"report_title": "Quantum Report", "sections": []},
+            "sections": sections,
+            "summary": summary,
+            "sources": sources,
+        },
+        settings,
+    )
+    audit = out["claim_audit"]
+    assert audit["metrics"]["prose_sentences"] == 3
+    headings = {claim["section"] for claim in audit["claims"]}
+    assert "Executive Summary" in headings
+    assert any(
+        "Executive Summary" in issue and "uncited" in issue
+        for issue in audit["issues"]
+    )
 
 
 def test_summary_fallback_uses_salient_structured_excerpt_without_marker():

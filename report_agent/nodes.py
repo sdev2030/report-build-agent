@@ -117,16 +117,26 @@ def _claims_audit_with_semantics(
     sources: list,
     settings: Settings,
     *,
+    summary: str = "",
     semantic_skip_reason: str = "",
 ) -> tuple[dict, dict, list[str]]:
     """Run the deterministic claim audit and optional LLM entailment pass.
 
-    Returns ``(audit, semantic_usage, semantic_errors)``. Semantic verification
-    degrades gracefully to the deterministic audit on LLM failure/invalid JSON
-    or when the run budget/deadline guard skips optional LLM calls.
+    Returns ``(audit, semantic_usage, semantic_errors)``. The executive summary
+    is audited as an additional pseudo-section so its claims, citations and
+    evidence coverage participate in the same grounding gates. Semantic
+    verification degrades gracefully to the deterministic audit on LLM
+    failure/invalid JSON or when the run budget/deadline guard skips optional
+    LLM calls.
     """
+    audited_sections = list(sections or [])
+    summary_text = str(summary or "").strip()
+    if summary_text:
+        audited_sections.append(
+            {"heading": "Executive Summary", "body": summary_text}
+        )
     audit = verify_claims(
-        sections,
+        audited_sections,
         sources,
         min_coverage=settings.citation_min_coverage,
         require_source_evidence=settings.require_source_evidence,
@@ -148,7 +158,9 @@ def _claims_audit_with_semantics(
                 "reason": semantic_skip_reason,
             }
         else:
-            result = verify_claims_semantically(sections, sources, audit, settings)
+            result = verify_claims_semantically(
+                audited_sections, sources, audit, settings
+            )
             audit = result["audit"]
             usage = result["usage"]
             errors = list(result["errors"])
@@ -1591,10 +1603,49 @@ def human_review_node(state: ReportState, settings: Settings) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def _summary_validation_issues(summary: str, sources: list, settings: Settings) -> list[str]:
+    """Return hard validation issues for an executive summary (word budget + grounding gates)."""
+    issues: list[str] = []
+    words = len((summary or "").split())
+    if words < settings.summary_word_min or words > settings.summary_word_max:
+        issues.append(
+            f"summary is {words} words, outside "
+            f"{settings.summary_word_min}-{settings.summary_word_max} word budget"
+        )
+    audit = verify_claims(
+        [{"heading": "Executive Summary", "body": summary or ""}],
+        sources,
+        min_coverage=settings.citation_min_coverage,
+        require_source_evidence=settings.require_source_evidence,
+        min_overlap=settings.evidence_min_overlap,
+        min_evidence_coverage=settings.evidence_min_coverage,
+    )
+    issues.extend(
+        str(issue)
+        for issue in audit.get("issues") or []
+        if str(issue).startswith("error:")
+    )
+    return issues
+
+
+def _summary_retry_prompt(base_prompt: str, issues: list[str], settings: Settings) -> str:
+    feedback = "\n".join(f"- {issue[:200]}" for issue in issues[:6])
+    return base_prompt + (
+        "\n\nA reviewer checked the previous summary against the report evidence and "
+        "flagged these issues:\n"
+        + feedback
+        + "\nRewrite the executive summary fixing every issue. Stay within "
+        f"{settings.summary_word_min}-{settings.summary_word_max} words; cite only "
+        "sources present in the digest and copy their facts and figures exactly."
+    )
+
+
 def synthesize_summary_node(state: ReportState, settings: Settings) -> dict:
     topic = state.get("topic", "")
     outline = state.get("outline") or {}
     sections = order_sections(state.get("sections") or [])
+    sources = state.get("sources") or []
+    title = outline.get("report_title", topic)
     errors: list[str] = []
     usage: dict = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     _say("synthesizing executive summary")
@@ -1604,6 +1655,7 @@ def synthesize_summary_node(state: ReportState, settings: Settings) -> dict:
     )
 
     summary = ""
+    base_prompt = ""
     budget_reasons = _run_budget_status(state, settings)[0]
     if budget_reasons:
         _note(
@@ -1618,12 +1670,17 @@ def synthesize_summary_node(state: ReportState, settings: Settings) -> dict:
                 max_tokens=settings.summary_max_tokens,
                 node="synthesize_summary",
             )
+            base_prompt = prompts.summary_prompt(
+                topic,
+                title,
+                digest,
+                settings.summary_word_min,
+                settings.summary_word_max,
+            )
             resp = llm.invoke(
                 [
                     SystemMessage(prompts.SUMMARY_SYSTEM),
-                    HumanMessage(
-                        prompts.summary_prompt(topic, outline.get("report_title", topic), digest)
-                    ),
+                    HumanMessage(base_prompt),
                 ]
             )
             _add_usage(usage, _usage_of(resp))
@@ -1631,9 +1688,51 @@ def synthesize_summary_node(state: ReportState, settings: Settings) -> dict:
         except Exception as exc:  # noqa: BLE001
             _note(errors, f"summary generation failed: {type(exc).__name__}: {str(exc)[:160]}")
 
+    issues: list[str] = []
+    if summary:
+        issues = _summary_validation_issues(summary, sources, settings)
+        if issues and not budget_reasons:
+            _note(errors, f"summary validation flagged: {'; '.join(issues[:3])}")
+            try:
+                retry_llm = get_llm_with_fallback(
+                    settings,
+                    max_tokens=settings.summary_max_tokens,
+                    node="synthesize_summary",
+                )
+                retry_resp = retry_llm.invoke(
+                    [
+                        SystemMessage(prompts.SUMMARY_SYSTEM),
+                        HumanMessage(
+                            _summary_retry_prompt(base_prompt, issues, settings)
+                        ),
+                    ]
+                )
+                _add_usage(usage, _usage_of(retry_resp))
+                retry_summary = content_text(retry_resp).strip()
+                retry_issues = (
+                    _summary_validation_issues(retry_summary, sources, settings)
+                    if retry_summary
+                    else ["empty summary"]
+                )
+                if retry_summary and len(retry_issues) < len(issues):
+                    summary = retry_summary
+                    issues = retry_issues
+            except Exception as exc:  # noqa: BLE001
+                _note(
+                    errors,
+                    f"summary retry failed: {type(exc).__name__}: {str(exc)[:160]}",
+                )
+
     if not summary and sections:
         summary = _deterministic_summary_fallback(sections, outline, 900)
         _note(errors, "executive summary fell back to deterministic structured excerpt")
+        issues = _summary_validation_issues(summary, sources, settings)
+
+    if summary and issues:
+        _note(
+            errors,
+            f"summary retained validation issues: {'; '.join(issues[:3])}",
+        )
 
     return {"summary": summary, "usage": usage, "errors": errors}
 
@@ -1810,6 +1909,7 @@ def evaluate_report_node(state: ReportState, settings: Settings) -> dict:
         sections,
         sources,
         settings,
+        summary=summary,
         semantic_skip_reason="; ".join(_run_budget_status(state, settings)[0]),
     )
     budget_reasons = _run_budget_status(state, settings)[0]
@@ -2163,6 +2263,7 @@ def compile_report_node(state: ReportState, settings: Settings) -> dict:
             state.get("sections") or [],
             state.get("sources") or [],
             settings,
+            summary=state.get("summary") or "",
             semantic_skip_reason=semantic_skip_reason,
         )
         ran_helper = True
@@ -2266,6 +2367,9 @@ def _settings_snapshot(settings: Settings) -> dict:
             "max_sections": settings.max_sections,
             "section_words": list(settings.section_words),
             "section_max_parallel": settings.section_max_parallel,
+            "summary_digest_char_budget": settings.summary_digest_char_budget,
+            "summary_word_min": settings.summary_word_min,
+            "summary_word_max": settings.summary_word_max,
         },
         "web": {
             "web_search_results": settings.web_search_results,

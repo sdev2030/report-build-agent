@@ -223,6 +223,12 @@ class Settings:
     summary_digest_char_budget: int = field(
         default_factory=lambda: _env_int("SUMMARY_DIGEST_CHAR_BUDGET", 12000)
     )
+    summary_word_min: int = field(
+        default_factory=lambda: _env_int("SUMMARY_WORD_MIN", 150)
+    )
+    summary_word_max: int = field(
+        default_factory=lambda: _env_int("SUMMARY_WORD_MAX", 250)
+    )
     section_words: tuple[int, int] = field(
         default_factory=lambda: (
             _env_int("SECTION_WORD_MIN", 350),
@@ -402,6 +408,10 @@ class Settings:
         self.summary_digest_char_budget = _clamp_int(
             self.summary_digest_char_budget, 400
         )
+        summary_word_min = _clamp_int(self.summary_word_min, 1)
+        summary_word_max = _clamp_int(self.summary_word_max, summary_word_min)
+        self.summary_word_min = summary_word_min
+        self.summary_word_max = summary_word_max
 
         words = self.section_words
         if isinstance(words, (list, tuple)) and len(words) == 2:

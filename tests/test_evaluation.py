@@ -228,6 +228,27 @@ def test_persisted_evaluation_and_audit_drive_unified_rubric():
     assert result["passed"] is True
 
 
+def test_summary_prose_is_audited_when_audit_is_recomputed():
+    topic = BENCHMARK_TOPICS[1].topic
+    record = _clean_record(topic)
+    record["markdown"] = (
+        "# Report on quantum computing\n\n"
+        "## Executive Summary\n\n"
+        "Uncited executive claim about quantum computing outlook.\n\n"
+        "## Table of Contents\n\n"
+        "- [1. Overview](#1-overview)\n"
+    )
+    result = evaluate_report_record(record, Settings(), BENCHMARK_TOPICS[1])
+    metrics = result["metrics"]
+    assert metrics["prose_sentences"] == 121
+    assert metrics["unverified_claims"] == 1
+    assert any(
+        "Executive Summary" in issue
+        and ("uncited" in issue or "no [S#] citations" in issue)
+        for issue in result["issues"]
+    )
+
+
 def test_golden_regression_unverified_heavy_report_fails_evidence_gate():
     topic = BENCHMARK_TOPICS[1].topic
     record = _clean_record(topic)

@@ -109,6 +109,16 @@ def _as_dict(value: Any) -> dict:
     return {}
 
 
+def _extract_executive_summary(markdown: str) -> str:
+    """Extract the executive summary prose from rendered report markdown."""
+    match = re.search(
+        r"^## Executive Summary[ \t]*\n(.*?)(?=\n##[ \t]|\Z)",
+        markdown or "",
+        re.DOTALL | re.MULTILINE,
+    )
+    return match.group(1).strip() if match else ""
+
+
 def _normalize_heading(heading: str) -> str:
     text = re.sub(r"^\s*\d+[.)]\s*", "", (heading or "").strip())
     return re.sub(r"\s+", " ", text).strip().lower()
@@ -162,8 +172,14 @@ def evaluate_report_record(
     ):
         audit = persisted_audit
     else:
+        audit_sections = list(sections)
+        summary_text = _extract_executive_summary(markdown)
+        if summary_text:
+            audit_sections.append(
+                {"heading": "Executive Summary", "body": summary_text}
+            )
         audit = verify_claims(
-            sections,
+            audit_sections,
             sources,
             min_coverage=settings.citation_min_coverage,
             require_source_evidence=settings.require_source_evidence,

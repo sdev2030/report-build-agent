@@ -277,7 +277,13 @@ SUMMARY_SYSTEM = (
 )
 
 
-def summary_prompt(topic: str, report_title: str, digest: str) -> str:
+def summary_prompt(
+    topic: str,
+    report_title: str,
+    digest: str,
+    word_min: int = 150,
+    word_max: int = 250,
+) -> str:
     return f"""\
 Write the executive summary for a professional report titled "{report_title}" \
 on the topic: "{topic}".
@@ -288,7 +294,7 @@ Condensed content of the full report:
 ---
 
 Requirements:
-- 150-250 words, 2-3 short paragraphs.
+- {word_min}-{word_max} words, 2-3 short paragraphs.
 - Paragraph 1: what the report covers and why it matters.
 - Paragraph 2: the most important findings from ALL sections, with specific \
 names/numbers where available; preserve inline [S#] citations exactly where \
