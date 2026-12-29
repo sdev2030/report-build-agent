@@ -142,6 +142,23 @@ def test_index_html_served(client, tmp_path):
         assert "Web UI not found" in r.text
 
 
+def test_index_html_final_review_ui_sync(client):
+    text = client.get("/").text
+    assert "Pause for final human review after evaluation" in text
+    assert 'id="reviewSummary"' in text
+    assert 'id="reviewEval"' in text
+    assert 'id="reviewAudit"' in text
+    assert "Approve &amp; Compile" in text
+    assert (
+        'PHASES_BASE=["research","outline","retrieval","sections","summary","evaluate","revise","compile","persist"]'
+        in text
+    )
+    assert (
+        'PHASES_INTER=["research","outline","retrieval","sections","summary","evaluate","revise","review","compile","persist"]'
+        in text
+    )
+
+
 def test_create_app_defers_db_initialization_to_lifespan(tmp_path, monkeypatch):
     db_path = tmp_path / "lazy.db"
     settings = Settings(db_path=str(db_path), out_dir=str(tmp_path / "lazy-out"))

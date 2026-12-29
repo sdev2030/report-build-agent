@@ -57,6 +57,8 @@ label.check input{width:auto}
 #reviewBox .inner{padding:24px;background:var(--panel)}
 #reviewBox h3{margin:0 0 4px}
 #reviewBox .meta{color:var(--mut);font-size:13px;margin-bottom:14px}
+#reviewSummary{white-space:pre-wrap;font-size:13px;line-height:1.45;margin-bottom:10px;color:var(--txt)}
+#reviewEval,#reviewAudit{font-size:13px;line-height:1.45;margin-bottom:10px;color:var(--txt)}
 #reviewSecs .rsec{margin-bottom:12px}
 #reviewSecs label{display:block;font-size:13px;color:var(--mut);margin-bottom:4px}
 #reviewSecs textarea{width:100%;min-height:120px;padding:9px 10px;border:1px solid var(--line);
@@ -84,7 +86,7 @@ border-radius:8px;background:var(--panel2);color:var(--txt);font:13px/1.5 ui-mon
       <option>3</option><option>4</option><option selected>5</option>
       <option>6</option><option>7</option><option>8</option>
     </select>
-    <label class="check" for="interactive"><input type="checkbox" id="interactive"> Pause for human review after drafting</label>
+    <label class="check" for="interactive"><input type="checkbox" id="interactive"> Pause for final human review after evaluation &amp; revisions</label>
     <div class="row">
       <button id="go">Generate</button>
       <span class="badge" id="st">idle</span>
@@ -112,13 +114,16 @@ border-radius:8px;background:var(--panel2);color:var(--txt);font:13px/1.5 ui-mon
 </div></dialog>
 
 <dialog id="reviewBox"><div class="inner">
-  <h3>Review Sections</h3>
+  <h3>Final Review</h3>
   <div class="meta" id="reviewMsg"></div>
+  <div id="reviewSummary"></div>
+  <div id="reviewEval"></div>
+  <div id="reviewAudit"></div>
   <div id="reviewSecs"></div>
   <label for="reviewFeedback">Reviewer notes (optional)</label>
   <input type="text" id="reviewFeedback" placeholder="Optional feedback for the pipeline" style="margin-top:4px">
   <div class="row">
-    <button id="approveBtn">Approve &amp; Finish</button>
+    <button id="approveBtn">Approve &amp; Compile</button>
     <button class="danger" id="rejectBtn">Reject</button>
     <button class="ghost" onclick="this.closest('dialog').close()">Cancel</button>
   </div>
@@ -126,8 +131,8 @@ border-radius:8px;background:var(--panel2);color:var(--txt);font:13px/1.5 ui-mon
 
 <script>
 const $=id=>document.getElementById(id);
-const PHASES_BASE=["research","outline","sections","summary","compile","persist"];
-const PHASES_INTER=["research","outline","sections","review","summary","compile","persist"];
+const PHASES_BASE=["research","outline","retrieval","sections","summary","evaluate","revise","compile","persist"];
+const PHASES_INTER=["research","outline","retrieval","sections","summary","evaluate","revise","review","compile","persist"];
 let taskId=null,timer=null,runInteractive=false,reviewSections=[],secsReady=false;
 
 function authToken(){return localStorage.getItem("apiToken")||""}
@@ -237,7 +242,29 @@ function openReview(t){
   const payload=t.review_payload||{};
   const secs=payload.sections||[];
   reviewSections=secs;
-  $("reviewMsg").textContent=payload.message||"Review the drafted sections, then approve or edit.";
+  $("reviewMsg").textContent=payload.message||"Final review: evaluated report ready. Review the summary, quality evaluation, and sections, then approve, edit, or reject.";
+  const summary=payload.summary||"";
+  $("reviewSummary").textContent=summary?"Executive summary:\n"+summary:"";
+  const ev=payload.report_evaluation||{};
+  if(Object.keys(ev).length){
+    const rounds=(payload.revision_rounds!=null?payload.revision_rounds:(ev.revision_rounds!=null?ev.revision_rounds:0));
+    const score=ev.score!=null?Number(ev.score).toFixed(2):"n/a";
+    const minScore=ev.min_score!=null?Number(ev.min_score).toFixed(2):"n/a";
+    let txt=`Quality evaluation: ${score}/10 (target >= ${minScore}); revision rounds: ${rounds}`;
+    if(ev.llm_score!=null)txt+=`; LLM advisory ${Number(ev.llm_score).toFixed(2)}/10`;
+    const issues=ev.issues||[];
+    if(issues.length)txt+=`; issues: ${issues.slice(0,5).map(String).join("; ")}`;
+    const flags=ev.revise_sections||[];
+    if(flags.length)txt+=`; revision flags: [${flags.join(", ")}]`;
+    $("reviewEval").textContent=txt;
+  }else{$("reviewEval").textContent="";}
+  const audit=payload.claim_audit_summary||{};
+  if(Object.keys(audit).length){
+    const metrics=audit.metrics||{};
+    const metricText=Object.keys(metrics).map(k=>`${k}=${String(metrics[k])}`).join(", ")||"none";
+    const auditIssues=audit.issues||[];
+    $("reviewAudit").textContent=`Claim audit: semantic status=${audit.semantic_status||"n/a"}; issues=${auditIssues.length}; metrics=${metricText}`;
+  }else{$("reviewAudit").textContent="";}
   $("reviewSecs").innerHTML=secs.map(s=>`
     <div class="rsec">
       <label>Section ${(s.index!=null?s.index+1:"?")} — ${esc(s.heading||"")}</label>
