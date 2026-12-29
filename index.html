@@ -131,8 +131,8 @@ border-radius:8px;background:var(--panel2);color:var(--txt);font:13px/1.5 ui-mon
 
 <script>
 const $=id=>document.getElementById(id);
-const PHASES_BASE=["research","outline","retrieval","sections","summary","evaluate","revise","compile","persist"];
-const PHASES_INTER=["research","outline","retrieval","sections","summary","evaluate","revise","review","compile","persist"];
+const PHASES_BASE=["research","outline","retrieval","sections","summary","evaluate","compile","persist"];
+const PHASES_INTER=["research","outline","retrieval","sections","summary","evaluate","review","compile","persist"];
 let taskId=null,timer=null,runInteractive=false,reviewSections=[],secsReady=false;
 
 function authToken(){return localStorage.getItem("apiToken")||""}
@@ -163,6 +163,7 @@ async function health(){
 
 function paintSteps(phase){
   const P=runInteractive?PHASES_INTER:PHASES_BASE;
+  if(phase==="revise")phase="evaluate";
   const i=P.indexOf(phase);
   $("steps").innerHTML=P.map((p,k)=>
     `<span class="step ${k<i?"done":k===i?"on":""}">${p}</span>`).join("")}

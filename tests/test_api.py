@@ -151,13 +151,14 @@ def test_index_html_final_review_ui_sync(client):
     assert "audit.issue_count" in text
     assert "Approve &amp; Compile" in text
     assert (
-        'PHASES_BASE=["research","outline","retrieval","sections","summary","evaluate","revise","compile","persist"]'
+        'PHASES_BASE=["research","outline","retrieval","sections","summary","evaluate","compile","persist"]'
         in text
     )
     assert (
-        'PHASES_INTER=["research","outline","retrieval","sections","summary","evaluate","revise","review","compile","persist"]'
+        'PHASES_INTER=["research","outline","retrieval","sections","summary","evaluate","review","compile","persist"]'
         in text
     )
+    assert 'if(phase==="revise")phase="evaluate"' in text
 
 
 def test_create_app_defers_db_initialization_to_lifespan(tmp_path, monkeypatch):
