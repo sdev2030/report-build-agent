@@ -6,6 +6,8 @@ variants, per-stage temperature tuning) a single-file edit.
 
 from __future__ import annotations
 
+from datetime import datetime
+
 # ---------------------------------------------------------------------------
 # Research stage (ReAct sub-agent system prompt)
 # ---------------------------------------------------------------------------
@@ -77,7 +79,7 @@ def decompose_research_queries(topic: str) -> list[str]:
     topic = (topic or "").strip() or "the report topic"
     return [
         f"{topic} overview definition background",
-        f"{topic} latest developments 2025",
+        f"{topic} latest developments {datetime.now().year}",
         f"{topic} market data statistics key players",
         f"{topic} challenges risks criticisms limitations",
         f"{topic} future outlook trends",

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from unittest.mock import MagicMock, patch
 
 from langchain_core.messages import AIMessage, ToolMessage
 
-from report_agent import nodes
+from report_agent import nodes, prompts
 from report_agent.config import Settings
 
 
@@ -117,3 +118,14 @@ def test_no_brief_and_no_tool_notes_uses_fallback_message():
     assert "No usable research brief was produced" in out["research_brief"]
     assert out["errors"]
     distill_llm.invoke.assert_not_called()
+
+
+def test_research_query_decomposition_uses_current_year(monkeypatch):
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2031, 1, 1)
+
+    monkeypatch.setattr(prompts, "datetime", FixedDateTime)
+    queries = prompts.decompose_research_queries("fusion energy")
+    assert any("latest developments 2031" in q for q in queries)
