@@ -369,14 +369,20 @@ def test_render_markdown_records_human_review_provenance():
         "errors": [],
         "review_metadata": {
             "action": "edit",
+            "stage": "final",
             "feedback": "clarified timeline",
             "edited_indices": [1],
             "approved": True,
+            "evaluation_score_at_review": 7.5,
+            "revision_rounds_at_review": 2,
         },
     }
     md = render_markdown(state, Settings())
     assert "Human review: edit" in md
+    assert "stage=final" in md
     assert "edited sections=[1]" in md
+    assert "evaluation score at review=7.50/10" in md
+    assert "revision rounds at review=2" in md
     assert "feedback: clarified timeline" in md
 
 

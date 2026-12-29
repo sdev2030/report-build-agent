@@ -75,7 +75,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--interactive",
         action="store_true",
-        help="pause after drafting for human review before final compile",
+        help="pause after evaluation and revisions for final human review before compile",
     )
     p.add_argument("--quiet", action="store_true", help="suppress progress output")
     return p

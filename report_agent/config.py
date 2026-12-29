@@ -303,8 +303,8 @@ class Settings:
     also_html: bool = field(default_factory=lambda: _env_bool("REPORT_HTML", True))
 
     # --- human-in-the-loop review (interactive mode) ---------------------
-    # When True the pipeline pauses after section writing for human review
-    # before synthesising the summary and compiling the final report.
+    # When True the pipeline pauses after evaluation/revisions for final human
+    # review before compiling and persisting the report.
     interactive_review: bool = field(default_factory=lambda: _env_bool("REPORT_INTERACTIVE_REVIEW", False))
 
     # --- persistence ---------------------------------------------------------

@@ -169,11 +169,20 @@ def render_markdown(state: ReportState, settings: Settings) -> str:
     if review:
         edited = review.get("edited_indices") or []
         feedback = str(review.get("feedback") or "").strip()
+        stage = review.get("stage") or "final"
         review_line = (
             f"*Human review: {review.get('action', 'approve')}; "
-            f"approved={bool(review.get('approved', True))}; "
+            f"stage={stage}; approved={bool(review.get('approved', True))}; "
             f"edited sections={edited}"
         )
+        score_at_review = review.get("evaluation_score_at_review")
+        if score_at_review is not None:
+            review_line += (
+                f"; evaluation score at review={float(score_at_review):.2f}/10"
+            )
+        rounds_at_review = review.get("revision_rounds_at_review")
+        if rounds_at_review is not None:
+            review_line += f"; revision rounds at review={rounds_at_review}"
         if feedback:
             review_line += f"; feedback: {feedback[:160]}"
         lines.append(review_line + "*")
