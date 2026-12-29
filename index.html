@@ -227,11 +227,12 @@ async function submitReview(decision){
     if(r.status==="rejected"||r.status==="failed"){
       $("st").textContent=r.status;$("st").className="badge failed";
       $("log").textContent=(r.log||[]).slice(-30).join("\n");
+      clearInterval(timer);timer=null;
     }else{
-      $("st").textContent="completed";$("st").className="badge completed";
-      $("prog").textContent="done";loadLibrary();
+      $("st").textContent=r.status;$("st").className="badge "+r.status;
+      if(!timer)timer=setInterval(poll,2000);
+      poll();
     }
-    clearInterval(timer);timer=null;
   }catch(e){$("err").textContent="review failed: "+e.message}
 }
 

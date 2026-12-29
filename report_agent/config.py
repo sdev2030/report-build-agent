@@ -149,3 +149,12 @@ class Settings:
     api_token: str = field(default_factory=lambda: _env("REPORT_API_TOKEN", ""))
     # Comma-separated allowed CORS origins. Empty disables cross-origin access.
     cors_origins: str = field(default_factory=lambda: _env("REPORT_CORS_ORIGINS", ""))
+    # Finished/awaiting-review tasks and their in-memory graphs are pruned after
+    # this many seconds (0 disables TTL pruning). Completed/failed tasks are
+    # also capped by REPORT_MAX_STORED_TASKS.
+    task_ttl_seconds: int = field(
+        default_factory=lambda: _env_int("REPORT_TASK_TTL_SECONDS", 3600)
+    )
+    max_stored_tasks: int = field(
+        default_factory=lambda: _env_int("REPORT_MAX_STORED_TASKS", 200)
+    )

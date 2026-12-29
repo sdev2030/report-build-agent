@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -306,10 +307,12 @@ class _FakeReviewGraph:
     def invoke(self, command, cfg):
         self.resumes.append(command.resume)
 
-    def get_state(self, cfg):
-        import types
+    def stream(self, inp, cfg, stream_mode=None):
+        self.resumes.append(getattr(inp, "resume", inp))
+        return iter(())
 
-        return types.SimpleNamespace(values=self.values)
+    def get_state(self, cfg):
+        return SimpleNamespace(values=self.values)
 
 
 def test_review_validation(client):
@@ -326,16 +329,16 @@ def test_review_validation(client):
 
 def test_review_approve_completes_task(client):
     app = client.app
-    task = _install_awaiting_task(app, "approve-task")
+    _install_awaiting_task(app, "approve-task")
     fake_graph = _FakeReviewGraph({"report_id": 7, "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}})
     app.state.graphs["approve-task"] = (fake_graph, {"configurable": {"thread_id": "approve-task"}})
 
     r = client.post("/api/tasks/approve-task/review", json={"action": "approve", "feedback": "ok"})
     assert r.status_code == 200
-    body = r.json()
-    assert body["status"] == "completed"
-    assert body["report_id"] == 7
-    assert body["token_usage"]["total_tokens"] == 5
+    assert r.json()["status"] == "queued"
+    task = _wait_task(client, "approve-task", "completed")
+    assert task["report_id"] == 7
+    assert task["token_usage"]["total_tokens"] == 5
     assert fake_graph.resumes == [{"action": "approve", "feedback": "ok"}]
     assert "approve-task" not in app.state.graphs
 
@@ -348,7 +351,8 @@ def test_review_reject_resumes_graph_and_fails_task(client):
 
     r = client.post("/api/tasks/reject-task/review", json={"action": "reject", "feedback": "bad"})
     assert r.status_code == 200
-    assert r.json()["status"] == "rejected"
+    assert r.json()["status"] == "queued"
+    task = _wait_task(client, "reject-task", "failed")
     assert fake_graph.resumes == [{"action": "reject", "feedback": "bad"}]
     assert task["status"] == "failed"
     assert task["error"] == "Rejected by reviewer"
@@ -418,6 +422,73 @@ def test_download_and_delete_do_not_escape_out_dir(client, app_env, tmp_path):
     rdel = client.delete(f"/api/reports/{rid}")
     assert rdel.status_code == 200
     assert outside.is_file()  # file outside configured out_dir must not be unlinked
+
+
+def test_queue_limit_counts_queued_tasks_not_running(tmp_path, monkeypatch):
+    settings = Settings(
+        db_path=str(tmp_path / "q.db"),
+        out_dir=str(tmp_path / "qout"),
+        max_concurrent_runs=2,
+        max_queued_runs=2,
+    )
+
+    def noop_worker(app, task_id, topic, sections, out_dir, interactive=False):
+        return
+
+    monkeypatch.setattr(app_module, "_worker", noop_worker)
+    with TestClient(create_app(settings)) as c:
+        assert c.post("/api/reports", json={"topic": "queue one"}).status_code == 202
+        assert c.post("/api/reports", json={"topic": "queue two"}).status_code == 202
+        assert c.post("/api/reports", json={"topic": "queue three"}).status_code == 429
+
+
+def test_stale_tasks_and_graphs_pruned(client):
+    app = client.app
+    app.state.settings.task_ttl_seconds = 60
+    old = app_module._new_task("old-task", "old topic")
+    old["status"] = "completed"
+    old["finished_at"] = "2000-01-01T00:00:00"
+    app.state.tasks["old-task"] = old
+    app.state.graphs["old-task"] = (object(), {})
+    task_id = client.post("/api/reports", json={"topic": "prune trigger"}).json()["task_id"]
+    _wait_task(client, task_id, "completed")
+    assert "old-task" not in app.state.tasks
+    assert "old-task" not in app.state.graphs
+
+
+class _FakePipelineGraph:
+    def __init__(self, fail: bool = False):
+        self.fail = fail
+
+    def stream(self, inp, cfg, stream_mode=None):
+        if self.fail:
+            raise RuntimeError("boom")
+        yield {"research": {"research_brief": "brief", "sources": [], "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}}}
+        yield {"persist_report": {"report_id": 9}}
+
+    def get_state(self, cfg):
+        return SimpleNamespace(values={})
+
+
+def test_worker_removes_graph_and_tracks_active_runs(tmp_path, monkeypatch):
+    settings = Settings(db_path="", out_dir=str(tmp_path / "wout"), max_concurrent_runs=2)
+    app = create_app(settings)
+
+    app.state.tasks["w1"] = app_module._new_task("w1", "topic")
+    monkeypatch.setattr(app_module, "build_report_graph", lambda s, interactive=False: _FakePipelineGraph())
+    app_module._worker(app, "w1", "topic", None, None, False)
+    assert app.state.tasks["w1"]["status"] == "completed"
+    assert app.state.tasks["w1"]["report_id"] == 9
+    assert "w1" not in app.state.graphs
+    assert app.state.active_runs == 0
+
+    app.state.tasks["w2"] = app_module._new_task("w2", "topic2")
+    monkeypatch.setattr(app_module, "build_report_graph", lambda s, interactive=False: _FakePipelineGraph(fail=True))
+    app_module._worker(app, "w2", "topic2", None, None, False)
+    assert app.state.tasks["w2"]["status"] == "failed"
+    assert "boom" in app.state.tasks["w2"]["error"]
+    assert "w2" not in app.state.graphs
+    assert app.state.active_runs == 0
 
 
 def test_real_worker_builds_settings_overrides(tmp_path, monkeypatch):

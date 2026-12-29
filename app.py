@@ -200,6 +200,12 @@ def _new_task(task_id: str, topic: str) -> dict:
         "log": deque(maxlen=200),
         "report_id": None,
         "error": None,
+        "review_payload": None,
+        "token_usage": {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        },
     }
 
 
@@ -221,6 +227,86 @@ def _accumulate_usage(task: dict, update: dict) -> None:
         total[key] += int(usage.get(key) or 0)
 
 
+def _parse_timestamp(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _prune_tasks_locked(state) -> None:
+    """Drop stale finished/awaiting-review tasks and their graphs.
+
+    Caller must hold ``state.tasks_lock``.
+    """
+    settings = state.settings
+    ttl = settings.task_ttl_seconds
+    max_tasks = settings.max_stored_tasks
+    now = datetime.now()
+    if ttl > 0:
+        stale = []
+        for tid, task in list(state.tasks.items()):
+            if task.get("status") in ("completed", "failed", "awaiting_review"):
+                ts = _parse_timestamp(
+                    task.get("finished_at") or task.get("started_at") or task.get("created_at")
+                )
+                if ts is not None and (now - ts).total_seconds() > ttl:
+                    stale.append(tid)
+        for tid in stale:
+            state.tasks.pop(tid, None)
+            state.graphs.pop(tid, None)
+    if max_tasks > 0 and len(state.tasks) > max_tasks:
+        removable = [
+            (tid, task)
+            for tid, task in state.tasks.items()
+            if task.get("status") in ("completed", "failed")
+        ]
+        removable.sort(
+            key=lambda item: item[1].get("finished_at") or item[1].get("created_at") or ""
+        )
+        for tid, _ in removable:
+            if len(state.tasks) <= max_tasks:
+                break
+            state.tasks.pop(tid, None)
+            state.graphs.pop(tid, None)
+
+
+def _apply_update(task: dict, node: str, update: dict) -> None:
+    """Apply one streamed node update to a task record (caller holds lock)."""
+    _accumulate_usage(task, update)
+    task["phase"] = PHASES.get(node, node)
+    if node == "research":
+        _log(
+            task,
+            f"research complete: {len(update.get('research_brief') or '')} chars, "
+            f"{len(update.get('sources') or [])} sources",
+        )
+    elif node == "plan_outline":
+        outline = update.get("outline") or {}
+        task["sections_total"] = len(outline.get("sections") or [])
+        _log(
+            task,
+            f"outline: {outline.get('report_title', '')} "
+            f"({task['sections_total']} sections)",
+        )
+    elif node == "write_section":
+        secs = update.get("sections") or []
+        task["sections_done"] += len(secs)
+        if secs:
+            heading = secs[0].get("heading", "")
+            _log(task, f"section done: {heading}")
+    elif node == "persist_report":
+        task["report_id"] = update.get("report_id")
+        if task["report_id"] is not None:
+            _log(task, f"persisted report id={task['report_id']}")
+        else:
+            _log(task, "persistence: see notes above")
+    else:
+        _log(task, f"{node} complete")
+
+
 def _worker(
     app: FastAPI,
     task_id: str,
@@ -231,81 +317,140 @@ def _worker(
 ) -> None:
     """Run one full pipeline in a background thread and track progress."""
     state = app.state
-    task = state.tasks[task_id]
     semaphore: threading.Semaphore = state.runs_semaphore
 
     semaphore.acquire()
     try:
         with state.tasks_lock:
+            task = state.tasks.get(task_id)
+            if task is None:
+                return
             state.active_runs += 1
-        task["status"] = "running"
-        task["started_at"] = _now()
-        _log(task, "pipeline started")
+            task["status"] = "running"
+            task["started_at"] = _now()
+            _log(task, "pipeline started")
 
-        run_settings = Settings()
-        run_settings.db_path = state.settings.db_path
-        run_settings.out_dir = _resolve_out_dir(state.settings.out_dir, out_dir)
-        if sections is not None:
-            run_settings.target_sections = max(
-                run_settings.min_sections,
-                min(run_settings.max_sections, sections),
-            )
-
-        graph = build_report_graph(run_settings, interactive=interactive)
-        cfg = {"configurable": {"thread_id": f"api-{task_id}"}}
-        with state.tasks_lock:
-            state.graphs[task_id] = (graph, cfg)
         try:
+            run_settings = Settings()
+            run_settings.db_path = state.settings.db_path
+            run_settings.out_dir = _resolve_out_dir(state.settings.out_dir, out_dir)
+            if sections is not None:
+                run_settings.target_sections = max(
+                    run_settings.min_sections,
+                    min(run_settings.max_sections, sections),
+                )
+
+            graph = build_report_graph(run_settings, interactive=interactive)
+            cfg = {"configurable": {"thread_id": f"api-{task_id}"}}
+            with state.tasks_lock:
+                state.graphs[task_id] = (graph, cfg)
+
+            paused = False
             for chunk in graph.stream({"topic": topic}, cfg, stream_mode="updates"):
                 if "__interrupt__" in chunk:
                     interrupt_val = chunk["__interrupt__"][0].value
-                    task["status"] = "awaiting_review"
-                    task["review_payload"] = interrupt_val
-                    _log(task, "paused: awaiting human review of drafted sections")
-                    return  # semaphore released in finally; graph kept in state.graphs
+                    with state.tasks_lock:
+                        task["status"] = "awaiting_review"
+                        task["review_payload"] = interrupt_val
+                        _log(task, "paused: awaiting human review of drafted sections")
+                    paused = True
+                    break
                 for node, update in chunk.items():
-                    _accumulate_usage(task, update)
-                    task["phase"] = PHASES.get(node, node)
-                    if node == "research":
-                        _log(
-                            task,
-                            f"research complete: {len(update.get('research_brief') or '')} chars, "
-                            f"{len(update.get('sources') or [])} sources",
-                        )
-                    elif node == "plan_outline":
-                        outline = update.get("outline") or {}
-                        task["sections_total"] = len(outline.get("sections") or [])
-                        _log(
-                            task,
-                            f"outline: {outline.get('report_title', '')} "
-                            f"({task['sections_total']} sections)",
-                        )
-                    elif node == "write_section":
-                        secs = update.get("sections") or []
-                        task["sections_done"] += len(secs)
-                        if secs:
-                            heading = secs[0].get("heading", "")
-                            _log(task, f"section done: {heading}")
-                    elif node == "persist_report":
-                        task["report_id"] = update.get("report_id")
-                        if task["report_id"] is not None:
-                            _log(task, f"persisted report id={task['report_id']}")
-                        else:
-                            _log(task, "persistence: see notes above")
-                    else:
-                        _log(task, f"{node} complete")
+                    with state.tasks_lock:
+                        _apply_update(task, node, update)
+            if paused:
+                return  # graph kept in state.graphs; active_runs decremented in finally
+            with state.tasks_lock:
+                task["status"] = "completed"
+                task["finished_at"] = _now()
+                _log(task, "pipeline finished")
+                state.graphs.pop(task_id, None)
+        except Exception as exc:  # noqa: BLE001 - task must record, never raise
+            with state.tasks_lock:
+                task["status"] = "failed"
+                task["error"] = f"{type(exc).__name__}: {exc}"
+                task["finished_at"] = _now()
+                _log(task, f"FAILED: {task['error']}")
+                state.graphs.pop(task_id, None)
         finally:
             with state.tasks_lock:
                 state.active_runs = max(0, state.active_runs - 1)
+    finally:
+        semaphore.release()
 
-        task["status"] = "completed"
-        task["finished_at"] = _now()
-        _log(task, "pipeline finished")
-    except Exception as exc:  # noqa: BLE001 - task must record, never raise
-        task["status"] = "failed"
-        task["error"] = f"{type(exc).__name__}: {exc}"
-        task["finished_at"] = _now()
-        _log(task, f"FAILED: {task['error']}")
+
+def _resume_worker(app: FastAPI, task_id: str, decision: dict) -> None:
+    """Resume an interrupted graph in a concurrency-limited background thread."""
+    state = app.state
+    semaphore: threading.Semaphore = state.runs_semaphore
+
+    semaphore.acquire()
+    try:
+        with state.tasks_lock:
+            task = state.tasks.get(task_id)
+            entry = state.graphs.get(task_id)
+            if task is None or entry is None:
+                if task is not None:
+                    task["status"] = "failed"
+                    task["error"] = "Graph state not available"
+                    task["finished_at"] = _now()
+                    _log(task, "FAILED during resume: Graph state not available")
+                    state.graphs.pop(task_id, None)
+                return
+            state.active_runs += 1
+            task["status"] = "running"
+            task["phase"] = "review"
+            task["review_payload"] = None
+            _log(task, "review resume started")
+
+        graph, cfg = entry
+        try:
+            paused = False
+            for chunk in graph.stream(Command(resume=decision), cfg, stream_mode="updates"):
+                if "__interrupt__" in chunk:
+                    interrupt_val = chunk["__interrupt__"][0].value
+                    with state.tasks_lock:
+                        task["status"] = "awaiting_review"
+                        task["review_payload"] = interrupt_val
+                        _log(task, "paused: awaiting human review of drafted sections")
+                    paused = True
+                    break
+                for node, update in chunk.items():
+                    with state.tasks_lock:
+                        _apply_update(task, node, update)
+            if paused:
+                return
+            try:
+                final_state = graph.get_state(cfg).values or {}
+            except Exception:  # noqa: BLE001
+                final_state = {}
+            with state.tasks_lock:
+                if final_state.get("review_rejected"):
+                    task["status"] = "failed"
+                    task["error"] = "Rejected by reviewer"
+                    task["finished_at"] = _now()
+                    if final_state.get("usage"):
+                        task["token_usage"] = final_state["usage"]
+                    _log(task, "rejected by reviewer")
+                    state.graphs.pop(task_id, None)
+                else:
+                    task["report_id"] = final_state.get("report_id")
+                    if final_state.get("usage"):
+                        task["token_usage"] = final_state["usage"]
+                    task["status"] = "completed"
+                    task["finished_at"] = _now()
+                    _log(task, f"review {decision.get('action', 'approve')}, pipeline resumed")
+                    state.graphs.pop(task_id, None)
+        except Exception as exc:  # noqa: BLE001
+            with state.tasks_lock:
+                task["status"] = "failed"
+                task["error"] = f"{type(exc).__name__}: {exc}"
+                task["finished_at"] = _now()
+                _log(task, f"FAILED during resume: {task['error']}")
+                state.graphs.pop(task_id, None)
+        finally:
+            with state.tasks_lock:
+                state.active_runs = max(0, state.active_runs - 1)
     finally:
         semaphore.release()
 
@@ -367,6 +512,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with app.state.tasks_lock:
             queued = sum(1 for t in app.state.tasks.values() if t["status"] == "queued")
             running = sum(1 for t in app.state.tasks.values() if t["status"] == "running")
+            active_runs = app.state.active_runs
         return {
             "status": "ok",
             "version": __version__,
@@ -377,7 +523,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "min_sections": s.min_sections,
             "max_sections": s.max_sections,
             "max_concurrent_runs": s.max_concurrent_runs,
-            "active_runs": app.state.active_runs,
+            "active_runs": active_runs,
             "queued": queued,
             "running": running,
         }
@@ -393,10 +539,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc))
         with app.state.tasks_lock:
-            busy = sum(
-                1 for t in app.state.tasks.values() if t["status"] in ("queued", "running")
+            _prune_tasks_locked(app.state)
+            queued_count = sum(
+                1 for t in app.state.tasks.values() if t["status"] == "queued"
             )
-            if busy >= app.state.settings.max_queued_runs:
+            if queued_count >= app.state.settings.max_queued_runs:
                 raise HTTPException(
                     status_code=429,
                     detail="Too many queued reports; try again shortly",
@@ -404,21 +551,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
             task_id = uuid.uuid4().hex[:12]
             app.state.tasks[task_id] = _new_task(task_id, req.topic)
+            response = {"task_id": task_id, "status": "queued", "topic": req.topic}
         threading.Thread(
             target=_worker,
             args=(app, task_id, req.topic, req.sections, req.out_dir, req.interactive),
             daemon=True,
         ).start()
-        return {"task_id": task_id, "status": "queued", "topic": req.topic}
+        return response
 
     @app.get("/api/tasks/{task_id}")
     def get_task(task_id: str, request: Request) -> dict:
         _require_auth(app.state.settings, request)
         with app.state.tasks_lock:
             task = app.state.tasks.get(task_id)
-        if task is None:
+            response = _task_response(task) if task is not None else None
+        if response is None:
             raise HTTPException(status_code=404, detail="Unknown task_id")
-        return _task_response(task)
+        return response
 
     # -- persisted reports -----------------------------------------------------
 
@@ -467,60 +616,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/tasks/{task_id}/review")
     def review_task(task_id: str, body: ReviewDecision, request: Request) -> dict:
-        """Resume an interactive report task after human review."""
+        """Queue resume of an interactive report task in the worker pool."""
         _require_auth(app.state.settings, request)
-        with app.state.tasks_lock:
-            task = app.state.tasks.get(task_id)
-            entry = app.state.graphs.get(task_id)
-        if task is None:
-            raise HTTPException(status_code=404, detail="Unknown task_id")
-        if task["status"] != "awaiting_review":
-            raise HTTPException(status_code=409, detail=f"Task is not awaiting review (status={task['status']})")
-        if entry is None:
-            raise HTTPException(status_code=409, detail="Graph state not available")
-        graph, cfg = entry
-
         decision: dict = {"action": body.action, "feedback": body.feedback}
         if body.sections:
             decision["sections"] = [s.model_dump() for s in body.sections]
-
-        try:
-            graph.invoke(Command(resume=decision), cfg)
-        except Exception as exc:  # noqa: BLE001
-            with app.state.tasks_lock:
-                task["status"] = "failed"
-                task["error"] = f"{type(exc).__name__}: {exc}"
-                task["finished_at"] = _now()
-                _log(task, f"FAILED during resume: {task['error']}")
-                app.state.graphs.pop(task_id, None)
-            raise HTTPException(status_code=500, detail=str(exc))
-
-        # Update task with final state
-        try:
-            final_state = graph.get_state(cfg).values or {}
-        except Exception:  # noqa: BLE001
-            final_state = {}
-
-        if final_state.get("review_rejected"):
-            with app.state.tasks_lock:
-                task["status"] = "failed"
-                task["error"] = "Rejected by reviewer"
-                task["finished_at"] = _now()
-                if final_state.get("usage"):
-                    task["token_usage"] = final_state["usage"]
-                _log(task, "rejected by reviewer")
-                app.state.graphs.pop(task_id, None)
-            return {"status": "rejected", "task_id": task_id}
-
         with app.state.tasks_lock:
-            task["report_id"] = final_state.get("report_id")
-            if final_state.get("usage"):
-                task["token_usage"] = final_state["usage"]
-            task["status"] = "completed"
-            task["finished_at"] = _now()
-            _log(task, f"review {body.action}, pipeline resumed")
-            app.state.graphs.pop(task_id, None)
-        return _task_response(task)
+            task = app.state.tasks.get(task_id)
+            entry = app.state.graphs.get(task_id)
+            if task is None:
+                raise HTTPException(status_code=404, detail="Unknown task_id")
+            if task["status"] != "awaiting_review":
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Task is not awaiting review (status={task['status']})",
+                )
+            if entry is None:
+                raise HTTPException(status_code=409, detail="Graph state not available")
+            # Atomically claim the task so duplicate review POSTs get 409.
+            task["status"] = "queued"
+            task["phase"] = "review"
+            task["review_payload"] = None
+            _log(task, f"review {body.action}: resume queued")
+            response = _task_response(task)
+        threading.Thread(
+            target=_resume_worker,
+            args=(app, task_id, decision),
+            daemon=True,
+        ).start()
+        return response
 
     @app.get("/api/reports/{report_id}/download")
     def download_report(report_id: int, request: Request, format: Literal["md", "html"] = "md") -> object:
