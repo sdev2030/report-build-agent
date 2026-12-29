@@ -524,9 +524,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        if app.state.settings.db_path and app.state.store is None:
+            app.state.store = ReportStore(app.state.settings.db_path)
         yield
-        if app.state.store is not None:
-            app.state.store.close()
+        store = app.state.store
+        if store is not None:
+            store.close()
 
     app = FastAPI(
         title="Report Generation Agent API",
@@ -544,7 +547,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             allow_headers=["Authorization", "Content-Type", "X-API-Token"],
         )
     app.state.settings = settings
-    app.state.store = ReportStore(settings.db_path) if settings.db_path else None
+    app.state.store = None
     app.state.tasks = {}
     app.state.tasks_lock = threading.Lock()
     app.state.runs_semaphore = threading.Semaphore(max(1, settings.max_concurrent_runs))

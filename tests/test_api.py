@@ -142,6 +142,20 @@ def test_index_html_served(client, tmp_path):
         assert "Web UI not found" in r.text
 
 
+def test_create_app_defers_db_initialization_to_lifespan(tmp_path, monkeypatch):
+    db_path = tmp_path / "lazy.db"
+    settings = Settings(db_path=str(db_path), out_dir=str(tmp_path / "lazy-out"))
+    app = create_app(settings)
+    assert app.state.store is None
+    assert not db_path.exists()
+
+    monkeypatch.setattr(app_module, "_probe_model_status", _stub_probe)
+    with TestClient(app) as c:
+        assert app.state.store is not None
+        assert db_path.exists()
+        assert c.get("/api/health").status_code == 200
+
+
 # ---------------------------------------------------------------------------
 # Task lifecycle
 # ---------------------------------------------------------------------------
