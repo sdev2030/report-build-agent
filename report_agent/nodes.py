@@ -1499,9 +1499,13 @@ def _review_claim_audit_summary(audit: dict) -> dict:
     if not isinstance(audit, dict):
         return {}
     semantic = audit.get("semantic_verification") or {}
+    issues = audit.get("issues") or []
+    if not isinstance(issues, list):
+        issues = [str(issues)]
     return {
         "metrics": audit.get("metrics") or {},
-        "issues": audit.get("issues") or [],
+        "issues": issues[:20],
+        "issue_count": len(issues),
         "semantic_status": (
             semantic.get("status") if isinstance(semantic, dict) else None
         ),

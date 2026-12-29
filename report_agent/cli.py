@@ -169,9 +169,12 @@ def _interactive_review(
     if isinstance(audit, dict) and audit:
         metrics = audit.get("metrics") or {}
         issues = audit.get("issues") or []
+        issue_count = audit.get("issue_count")
+        if issue_count is None:
+            issue_count = len(issues)
         status = audit.get("semantic_status")
         print(
-            f"\nClaim audit: semantic status={status}; issues={len(issues)}; "
+            f"\nClaim audit: semantic status={status}; issues={issue_count}; "
             f"metrics={metrics}"
         )
 

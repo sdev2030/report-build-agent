@@ -210,10 +210,32 @@ class TestHumanReviewNode:
         assert payload["claim_audit_summary"] == {
             "metrics": {"evidence_coverage": 0.75},
             "issues": ["weak section"],
+            "issue_count": 1,
             "semantic_status": "llm",
         }
         assert payload["sections"] == SECTIONS
         assert "claims" not in payload["claim_audit_summary"]
+
+    def test_review_payload_caps_claim_audit_issues(self):
+        state = {
+            "sections": SECTIONS,
+            "outline": {"report_title": "T"},
+            "claim_audit": {
+                "metrics": {"evidence_coverage": 0.6},
+                "issues": [f"issue {i}" for i in range(25)],
+                "semantic_verification": {"status": "llm"},
+            },
+        }
+        with patch(
+            "report_agent.nodes.interrupt", return_value={"action": "approve"}
+        ) as mock_interrupt:
+            human_review_node(state, _settings())
+        payload = mock_interrupt.call_args[0][0]
+        audit_summary = payload["claim_audit_summary"]
+        assert audit_summary["issue_count"] == 25
+        assert len(audit_summary["issues"]) == 20
+        assert audit_summary["issues"][0] == "issue 0"
+        assert audit_summary["issues"][-1] == "issue 19"
 
     def test_invalid_and_unknown_section_edits_are_reported(self):
         state = {"sections": SECTIONS, "outline": {}}

@@ -148,6 +148,7 @@ def test_index_html_final_review_ui_sync(client):
     assert 'id="reviewSummary"' in text
     assert 'id="reviewEval"' in text
     assert 'id="reviewAudit"' in text
+    assert "audit.issue_count" in text
     assert "Approve &amp; Compile" in text
     assert (
         'PHASES_BASE=["research","outline","retrieval","sections","summary","evaluate","revise","compile","persist"]'

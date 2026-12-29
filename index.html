@@ -263,7 +263,8 @@ function openReview(t){
     const metrics=audit.metrics||{};
     const metricText=Object.keys(metrics).map(k=>`${k}=${String(metrics[k])}`).join(", ")||"none";
     const auditIssues=audit.issues||[];
-    $("reviewAudit").textContent=`Claim audit: semantic status=${audit.semantic_status||"n/a"}; issues=${auditIssues.length}; metrics=${metricText}`;
+    const auditIssueCount=audit.issue_count!=null?audit.issue_count:auditIssues.length;
+    $("reviewAudit").textContent=`Claim audit: semantic status=${audit.semantic_status||"n/a"}; issues=${auditIssueCount}; metrics=${metricText}`;
   }else{$("reviewAudit").textContent="";}
   $("reviewSecs").innerHTML=secs.map(s=>`
     <div class="rsec">
