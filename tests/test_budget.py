@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 from report_agent import nodes
 from report_agent.config import Settings
+from tests.helpers import settings_factory
 
 SUPPORTED_SOURCES = [
     {
@@ -20,13 +21,9 @@ SUPPORTED_SOURCES = [
 ]
 
 
+
 def _settings(**overrides) -> Settings:
-    s = Settings()
-    s.db_path = ""
-    s.evaluator_enabled = True
-    for key, value in overrides.items():
-        setattr(s, key, value)
-    return s
+    return settings_factory(**{"evaluator_enabled": True, **overrides})
 
 
 def _sections():

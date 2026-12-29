@@ -32,26 +32,13 @@ from .citations import select_evidence_quotes
 from .config import Settings
 from .json_utils import extract_json
 from .llm import content_text, get_llm_with_fallback
+from .usage import add_usage as _add_usage, usage_of as _usage_of
 
 _NORMALIZE_WS_RE = re.compile(r"\s+")
 
 
 def _normalize_ws(text: str) -> str:
     return _NORMALIZE_WS_RE.sub(" ", text or "").strip()
-
-
-def _usage_of(message: Any) -> dict:
-    meta = getattr(message, "usage_metadata", None) or {}
-    return {
-        "prompt_tokens": int(meta.get("input_tokens") or 0),
-        "completion_tokens": int(meta.get("output_tokens") or 0),
-        "total_tokens": int(meta.get("total_tokens") or 0),
-    }
-
-
-def _add_usage(acc: dict, usage: dict) -> None:
-    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-        acc[key] = acc.get(key, 0) + int(usage.get(key) or 0)
 
 
 def _coerce_supported(value: Any) -> bool:

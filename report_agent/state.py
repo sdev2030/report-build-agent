@@ -11,6 +11,8 @@ from __future__ import annotations
 import operator
 from typing import Annotated, TypedDict
 
+from .usage import merge_usage as _merge_usage
+
 
 def _merge_sections(existing: list, incoming: list) -> list:
     """Merge sections by their `index` key.
@@ -30,14 +32,6 @@ def _merge_sections(existing: list, incoming: list) -> list:
         key = idx if isinstance(idx, int) else len(by_index)
         by_index[key] = s
     return [by_index[k] for k in sorted(by_index)]
-
-
-def _merge_usage(left: dict, right: dict) -> dict:
-    """Reducer that sums token-usage counters across parallel tasks."""
-    merged = dict(left or {})
-    for key, val in (right or {}).items():
-        merged[key] = merged.get(key, 0) + int(val or 0)
-    return merged
 
 
 class Source(TypedDict, total=False):

@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 from langchain_core.messages import HumanMessage
 
 from report_agent import nodes
-from report_agent.config import Settings
+from tests.helpers import settings_factory as _settings
 
 
 class FakeResp:
@@ -15,13 +15,6 @@ class FakeResp:
         self.content = content
         self.usage_metadata = usage or {}
 
-
-def _settings(**overrides) -> Settings:
-    s = Settings()
-    s.db_path = ""
-    for key, value in overrides.items():
-        setattr(s, key, value)
-    return s
 
 
 def test_summary_digest_uses_structured_sections_and_objective_key_points():

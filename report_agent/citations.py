@@ -16,6 +16,7 @@ import threading
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .state import Source
+from .text_filter import WEB_BOILERPLATE_RE
 
 
 # ---------------------------------------------------------------------------
@@ -330,14 +331,6 @@ def _content_tokens(text: str) -> list[str]:
     return tokens
 
 
-_BOILERPLATE_RE = re.compile(
-    r"^(skip to|sign in|log in|subscribe|advertisement|accept (all )?cookies|"
-    r"cookie (policy|notice)|privacy policy|terms of (use|service)|follow us|"
-    r"share this|all rights reserved|menu|home|search|newsletter)$",
-    re.IGNORECASE,
-)
-
-
 def _evidence_sentences(evidence: str) -> list[str]:
     """Extract verbatim candidate quotes from fetched page text.
 
@@ -354,7 +347,7 @@ def _evidence_sentences(evidence: str) -> list[str]:
         words = _WORD_RE.findall(quote)
         if len(words) < 4 or quote in seen:
             continue
-        if _BOILERPLATE_RE.match(quote.rstrip(" .!?")):
+        if WEB_BOILERPLATE_RE.match(quote.rstrip(" .!?")):
             continue
         candidates.append(quote)
         seen.add(quote)

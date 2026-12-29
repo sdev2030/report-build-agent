@@ -10,6 +10,7 @@ from langchain_core.messages import HumanMessage
 from report_agent.cache import TTLResponseCache
 from report_agent.citations import SourceRegistry
 from report_agent.config import Settings
+from tests.helpers import settings_factory as _settings
 from report_agent.llm import (
     LLM_CACHE,
     _CachedBoundRunnable,
@@ -42,13 +43,6 @@ class FakeResponse:
     def close(self):
         self.closed = True
 
-
-def _settings(**overrides) -> Settings:
-    s = Settings()
-    s.db_path = ""
-    for key, value in overrides.items():
-        setattr(s, key, value)
-    return s
 
 
 def test_settings_node_budgets_and_cache_fields_clamped():

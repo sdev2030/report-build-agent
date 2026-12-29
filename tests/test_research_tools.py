@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from report_agent.citations import SourceRegistry
-from report_agent.config import Settings
+from tests.helpers import settings_factory as _settings
 from report_agent.tools import research as tools
 
 
@@ -26,13 +26,6 @@ class FakeResponse:
     def close(self):
         self.closed = True
 
-
-def _settings(**overrides) -> Settings:
-    s = Settings()
-    s.db_path = ""
-    for key, value in overrides.items():
-        setattr(s, key, value)
-    return s
 
 
 class TestUrlValidation:

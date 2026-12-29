@@ -19,16 +19,12 @@ import report_agent.graph as graph_mod
 
 from report_agent import cli, nodes
 from report_agent.config import Settings
+from tests.helpers import settings_factory as _settings
 from report_agent.graph import build_report_graph, route_after_review
 from report_agent.nodes import human_review_node
 from report_agent.report import render_markdown
 from report_agent.state import _merge_sections
 
-
-def _settings() -> Settings:
-    s = Settings()
-    s.db_path = ""
-    return s
 
 
 SECTIONS = [

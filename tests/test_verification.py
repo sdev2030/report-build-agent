@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 from report_agent import nodes
 from report_agent.citations import verify_claims
 from report_agent.config import Settings
+from tests.helpers import settings_factory
 from report_agent.verification import verify_claims_semantically
 
 
@@ -31,13 +32,9 @@ SUPPORTED_SOURCES = [
 ]
 
 
+
 def _settings(**overrides) -> Settings:
-    s = Settings()
-    s.db_path = ""
-    s.semantic_verification_enabled = True
-    for key, value in overrides.items():
-        setattr(s, key, value)
-    return s
+    return settings_factory(**{"semantic_verification_enabled": True, **overrides})
 
 
 def _fake_verifier(response_json: str, usage: dict | None = None):

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from report_agent.persistence import ReportStore, _json_text, _parse_json
+from report_agent.persistence import ReportStore, _FALLBACK_SCHEMA, _json_text, _parse_json
 
 
 @pytest.fixture()
@@ -133,7 +133,7 @@ def test_unicode_roundtrip(db):
     store.close()
 
 
-def test_concurrent_saves_no_lost_rows(db, tmp_path):
+def test_concurrent_saves_no_lost_rows(db):
     """Many threads saving concurrently must not lose rows (WAL + lock)."""
     import threading
 
@@ -181,16 +181,28 @@ def test_json_text_and_parse_helpers():
     assert _parse_json("not json", default=[]) == []
 
 
-def test_schema_file_matches_fallback(db, tmp_path):
+def test_schema_file_matches_fallback(db):
     """schema.sql (if present at the project root) must create the same table
     shape as the embedded fallback — verify via PRAGMA table_info."""
+    import re
     import sqlite3
 
     root = Path(__file__).resolve().parent.parent
     schema_file = root / "schema.sql"
     if schema_file.is_file():
+        schema_text = schema_file.read_text(encoding="utf-8")
+
+        def normalized_ddl(text: str) -> list[str]:
+            return [
+                re.sub(r"\s+", " ", line.strip())
+                for line in text.splitlines()
+                if line.strip() and not line.strip().startswith("--")
+            ]
+
+        assert normalized_ddl(schema_text) == normalized_ddl(_FALLBACK_SCHEMA)
+
         conn = sqlite3.connect(str(db))
-        conn.executescript(schema_file.read_text(encoding="utf-8"))
+        conn.executescript(schema_text)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(reports)")}
         conn.close()
         expected = {

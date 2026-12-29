@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 from langchain_core.messages import AIMessage, ToolMessage
 
 from report_agent import nodes, prompts
-from report_agent.config import Settings
+from tests.helpers import settings_factory as _settings
 
 
 class _FakeResponse:
@@ -42,11 +42,6 @@ def _tool_call_message(content: str = "", usage=None) -> AIMessage:
 def _tool_message(content: str = "tool result") -> ToolMessage:
     return ToolMessage(content=content, name="web_search", tool_call_id="call_1")
 
-
-def _settings() -> Settings:
-    s = Settings()
-    s.db_path = ""
-    return s
 
 
 def _run_research(chunks, distill_response=None):

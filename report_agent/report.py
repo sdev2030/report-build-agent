@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from .config import Settings
+from .headings import dedupe_anchors, heading_anchor
 from .state import ReportState
 
 
@@ -33,25 +34,6 @@ def order_sections(sections: list) -> list:
         return (0, idx) if isinstance(idx, int) else (1, 0)
 
     return sorted(sections or [], key=key)
-
-
-def heading_anchor(heading: str) -> str:
-    """GitHub-style anchor for a heading (matches the rendered markdown)."""
-    anchor = heading.strip().lower()
-    anchor = re.sub(r"[^\w\s-]", "", anchor)
-    anchor = re.sub(r"\s+", "-", anchor.strip())
-    return anchor
-
-
-def dedupe_anchors(anchors: list[str]) -> list[str]:
-    """Apply GitHub-style -1/-2 suffixes to duplicate heading anchors."""
-    seen: dict[str, int] = {}
-    result: list[str] = []
-    for anchor in anchors:
-        count = seen.get(anchor, 0)
-        result.append(anchor if count == 0 else f"{anchor}-{count}")
-        seen[anchor] = count + 1
-    return result
 
 
 def _md_link(text: str, url: str) -> str:

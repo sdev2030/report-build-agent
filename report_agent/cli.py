@@ -16,31 +16,8 @@ from langgraph.types import Command
 from . import __version__
 from .config import Settings
 from .graph import build_report_graph
-
-_PHASES_NON_INTERACTIVE = {
-    "research": "[1/8] RESEARCH - ReAct agent with web tools",
-    "plan_outline": "[2/8] OUTLINE",
-    "retrieve_evidence": "[3/8] RETRIEVAL - section queries + evidence packets",
-    "write_section": "[4/8] SECTIONS (written in parallel)",
-    "synthesize_summary": "[5/8] EXECUTIVE SUMMARY",
-    "evaluate_report": "[6/8] REPORT EVALUATOR",
-    "revise_sections": "[6.5/8] REVISION - rewriting flagged sections",
-    "compile_report": "[7/8] COMPILE & WRITE FILES",
-    "persist_report": "[8/8] PERSIST (database)",
-}
-
-_PHASES_INTERACTIVE = {
-    "research": "[1/9] RESEARCH   - ReAct agent with web tools",
-    "plan_outline": "[2/9] OUTLINE    - planning section structure",
-    "retrieve_evidence": "[3/9] RETRIEVAL  - section evidence packets",
-    "write_section": "[4/9] SECTIONS   - writing sections (parallel)",
-    "synthesize_summary": "[5/9] SUMMARY    - writing executive summary",
-    "evaluate_report": "[6/9] EVALUATE   - report-level quality gate",
-    "revise_sections": "[6.5/9] REVISION - rewriting flagged sections",
-    "human_review": "[7/9] REVIEW     - final human review (interactive)",
-    "compile_report": "[8/9] COMPILE    - assembling final report",
-    "persist_report": "[9/9] PERSIST    - saving to database",
-}
+from .phases import PHASE_LABELS_INTERACTIVE as _PHASES_INTERACTIVE
+from .phases import PHASE_LABELS_NON_INTERACTIVE as _PHASES_NON_INTERACTIVE
 
 
 def build_parser() -> argparse.ArgumentParser:

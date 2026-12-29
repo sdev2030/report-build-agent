@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ import app as app_module
 from app import create_app
 from report_agent import Settings
 from report_agent.persistence import ReportStore
+from report_agent.phases import PHASES_BASE, PHASES_INTERACTIVE
 
 # ---------------------------------------------------------------------------
 # Fake pipeline worker: completes a task by inserting a DB row directly,
@@ -151,11 +153,11 @@ def test_index_html_final_review_ui_sync(client):
     assert "audit.issue_count" in text
     assert "Approve &amp; Compile" in text
     assert (
-        'PHASES_BASE=["research","outline","retrieval","sections","summary","evaluate","compile","persist"]'
+        f'PHASES_BASE={json.dumps(list(PHASES_BASE), separators=(",", ":"))}'
         in text
     )
     assert (
-        'PHASES_INTER=["research","outline","retrieval","sections","summary","evaluate","review","compile","persist"]'
+        f'PHASES_INTER={json.dumps(list(PHASES_INTERACTIVE), separators=(",", ":"))}'
         in text
     )
     assert 'if(phase==="revise")phase="evaluate"' in text

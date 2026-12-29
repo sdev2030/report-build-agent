@@ -42,21 +42,10 @@ from pydantic import BaseModel, Field, field_validator
 
 from report_agent import Settings, __version__, build_report_graph
 from report_agent.persistence import ReportStore
+from report_agent.phases import PHASE_STEP as PHASES
+from report_agent.usage import add_usage
 
 _INDEX_HTML = Path(__file__).resolve().parent / "index.html"
-
-PHASES = {
-    "research": "research",
-    "plan_outline": "outline",
-    "retrieve_evidence": "retrieval",
-    "write_section": "sections",
-    "human_review": "review",
-    "synthesize_summary": "summary",
-    "evaluate_report": "evaluate",
-    "revise_sections": "revise",
-    "compile_report": "compile",
-    "persist_report": "persist",
-}
 
 
 def _now() -> str:
@@ -289,11 +278,8 @@ def _task_response(task: dict) -> dict:
 def _accumulate_usage(task: dict, update: dict) -> None:
     """Fold a node's token-usage dict into the task's running total."""
     usage = update.get("usage")
-    if not isinstance(usage, dict):
-        return
-    total = task["token_usage"]
-    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-        total[key] += int(usage.get(key) or 0)
+    if isinstance(usage, dict):
+        add_usage(task["token_usage"], usage)
 
 
 def _parse_timestamp(value: str | None) -> datetime | None:
@@ -376,6 +362,36 @@ def _apply_update(task: dict, node: str, update: dict) -> None:
         _log(task, f"{node} complete")
 
 
+def _fail_task_locked(
+    state, task_id: str, task: dict, error: str, log_prefix: str = "FAILED"
+) -> None:
+    """Mark a task failed and drop its graph; caller holds tasks_lock."""
+    task["status"] = "failed"
+    task["error"] = error
+    task["finished_at"] = _now()
+    _log(task, f"{log_prefix}: {error}")
+    state.graphs.pop(task_id, None)
+
+
+def _stream_task_updates(state, task: dict, stream_iter) -> bool:
+    """Stream graph updates into the task record; True when paused for review."""
+    paused = False
+    for chunk in stream_iter:
+        if "__interrupt__" in chunk:
+            interrupt_val = chunk["__interrupt__"][0].value
+            with state.tasks_lock:
+                task["status"] = "awaiting_review"
+                task["phase"] = "review"
+                task["review_payload"] = interrupt_val
+                _log(task, "paused: awaiting final human review of evaluated report")
+            paused = True
+            break
+        for node, update in chunk.items():
+            with state.tasks_lock:
+                _apply_update(task, node, update)
+    return paused
+
+
 def _worker(
     app: FastAPI,
     task_id: str,
@@ -415,20 +431,11 @@ def _worker(
             with state.tasks_lock:
                 state.graphs[task_id] = (graph, cfg)
 
-            paused = False
-            for chunk in graph.stream({"topic": topic}, cfg, stream_mode="updates"):
-                if "__interrupt__" in chunk:
-                    interrupt_val = chunk["__interrupt__"][0].value
-                    with state.tasks_lock:
-                        task["status"] = "awaiting_review"
-                        task["phase"] = "review"
-                        task["review_payload"] = interrupt_val
-                        _log(task, "paused: awaiting final human review of evaluated report")
-                    paused = True
-                    break
-                for node, update in chunk.items():
-                    with state.tasks_lock:
-                        _apply_update(task, node, update)
+            paused = _stream_task_updates(
+                state,
+                task,
+                graph.stream({"topic": topic}, cfg, stream_mode="updates"),
+            )
             if paused:
                 return  # graph kept in state.graphs; active_runs decremented in finally
             with state.tasks_lock:
@@ -438,11 +445,7 @@ def _worker(
                 state.graphs.pop(task_id, None)
         except Exception as exc:  # noqa: BLE001 - task must record, never raise
             with state.tasks_lock:
-                task["status"] = "failed"
-                task["error"] = f"{type(exc).__name__}: {exc}"
-                task["finished_at"] = _now()
-                _log(task, f"FAILED: {task['error']}")
-                state.graphs.pop(task_id, None)
+                _fail_task_locked(state, task_id, task, f"{type(exc).__name__}: {exc}")
         finally:
             with state.tasks_lock:
                 state.active_runs = max(0, state.active_runs - 1)
@@ -462,11 +465,13 @@ def _resume_worker(app: FastAPI, task_id: str, decision: dict) -> None:
             entry = state.graphs.get(task_id)
             if task is None or entry is None:
                 if task is not None:
-                    task["status"] = "failed"
-                    task["error"] = "Graph state not available"
-                    task["finished_at"] = _now()
-                    _log(task, "FAILED during resume: Graph state not available")
-                    state.graphs.pop(task_id, None)
+                    _fail_task_locked(
+                        state,
+                        task_id,
+                        task,
+                        "Graph state not available",
+                        "FAILED during resume",
+                    )
                 return
             state.active_runs += 1
             task["status"] = "running"
@@ -476,20 +481,11 @@ def _resume_worker(app: FastAPI, task_id: str, decision: dict) -> None:
 
         graph, cfg = entry
         try:
-            paused = False
-            for chunk in graph.stream(Command(resume=decision), cfg, stream_mode="updates"):
-                if "__interrupt__" in chunk:
-                    interrupt_val = chunk["__interrupt__"][0].value
-                    with state.tasks_lock:
-                        task["status"] = "awaiting_review"
-                        task["phase"] = "review"
-                        task["review_payload"] = interrupt_val
-                        _log(task, "paused: awaiting final human review of evaluated report")
-                    paused = True
-                    break
-                for node, update in chunk.items():
-                    with state.tasks_lock:
-                        _apply_update(task, node, update)
+            paused = _stream_task_updates(
+                state,
+                task,
+                graph.stream(Command(resume=decision), cfg, stream_mode="updates"),
+            )
             if paused:
                 return
             try:
@@ -515,11 +511,13 @@ def _resume_worker(app: FastAPI, task_id: str, decision: dict) -> None:
                     state.graphs.pop(task_id, None)
         except Exception as exc:  # noqa: BLE001
             with state.tasks_lock:
-                task["status"] = "failed"
-                task["error"] = f"{type(exc).__name__}: {exc}"
-                task["finished_at"] = _now()
-                _log(task, f"FAILED during resume: {task['error']}")
-                state.graphs.pop(task_id, None)
+                _fail_task_locked(
+                    state,
+                    task_id,
+                    task,
+                    f"{type(exc).__name__}: {exc}",
+                    "FAILED during resume",
+                )
         finally:
             with state.tasks_lock:
                 state.active_runs = max(0, state.active_runs - 1)

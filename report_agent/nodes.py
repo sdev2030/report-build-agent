@@ -45,6 +45,10 @@ from .citations import (
     verify_claims,
 )
 from .config import Settings
+from .headings import (
+    normalize_heading_text as _normalize_heading_text,
+    strip_heading_number as _strip_heading_number,
+)
 from .json_utils import extract_json
 from .llm import content_text, get_llm_with_fallback
 from .persistence import ReportStore
@@ -58,6 +62,7 @@ from .rubric import (
 from .state import ReportState
 from .tools import make_research_tools
 from .tools.research import _web_fetch as fetch_web_page, _web_search as search_web_query
+from .usage import add_usage as _add_usage, usage_of as _usage_of
 from .verification import verify_claims_semantically
 
 
@@ -69,24 +74,6 @@ def _note(errors: list, msg: str) -> None:
     """Append an error to state and surface it on the console immediately."""
     errors.append(msg)
     _say(f"note: {msg}")
-
-
-def _usage_of(message: Any) -> dict:
-    """Extract token-usage metadata from an LLM response message."""
-    meta = getattr(message, "usage_metadata", None) or {}
-    return {
-        "prompt_tokens": int(meta.get("input_tokens") or 0),
-        "completion_tokens": int(meta.get("output_tokens") or 0),
-        "total_tokens": int(meta.get("total_tokens") or 0),
-    }
-
-
-def _add_usage(acc: dict, usage: dict) -> dict:
-    """Add a usage dict into an accumulator, returning the accumulator."""
-    acc["prompt_tokens"] = acc.get("prompt_tokens", 0) + usage.get("prompt_tokens", 0)
-    acc["completion_tokens"] = acc.get("completion_tokens", 0) + usage.get("completion_tokens", 0)
-    acc["total_tokens"] = acc.get("total_tokens", 0) + usage.get("total_tokens", 0)
-    return acc
 
 
 def _run_budget_status(
@@ -410,10 +397,6 @@ def research_node(state: ReportState, settings: Settings) -> dict:
 # ---------------------------------------------------------------------------
 # 2) Outline planning
 # ---------------------------------------------------------------------------
-
-
-def _strip_heading_number(heading: str) -> str:
-    return re.sub(r"^\s*\d+[.)]\s*", "", (heading or "").strip()).strip()
 
 
 def _default_section_queries(topic: str, heading: str, objective: str = "") -> list[str]:
@@ -1203,10 +1186,6 @@ _HEADING_LINE_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 def _strip_code_fences(text: str) -> str:
     m = _FENCE_RE.match(text.strip())
     return m.group(1) if m else text
-
-
-def _normalize_heading_text(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
 
 
 def _strip_leading_section_heading(body: str, heading: str) -> str:

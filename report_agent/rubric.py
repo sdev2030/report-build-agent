@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from .headings import heading_group_key
+
 # Grounding weights sum to 7.0; structural weights sum to 4.0; max 10 after
 # clamp minus a small diagnostic penalty (0-0.5).
 WEIGHT_CITATION_COVERAGE = 2.5
@@ -68,8 +70,7 @@ def heading_metrics(sections: list[dict]) -> dict:
     for sec in sections:
         if not isinstance(sec, dict):
             continue
-        heading = str(sec.get("heading") or "").strip().lower()
-        heading = heading.lstrip("0123456789.) ")
+        heading = heading_group_key(str(sec.get("heading") or ""))
         if heading:
             counts[heading] = counts.get(heading, 0) + 1
     duplicate_extra = sum(count - 1 for count in counts.values() if count > 1)

@@ -26,6 +26,7 @@ from requests.adapters import HTTPAdapter
 from ..cache import TTLResponseCache
 from ..citations import SOURCE_REGISTRY
 from ..config import Settings
+from ..text_filter import WEB_BOILERPLATE_RE
 
 _UA = "Mozilla/5.0 (compatible; ReportAgent/1.0; local research agent)"
 _URL_RE = re.compile(r"^https?://", re.IGNORECASE)
@@ -187,12 +188,6 @@ def _request_get(
 # ---------------------------------------------------------------------------
 
 _DROP_XPATH = "//script | //style | //noscript | //template | //form | //iframe | //nav | //aside | //footer"
-_HTML_BOILERPLATE_LINE_RE = re.compile(
-    r"^(skip to|sign in|log in|subscribe|advertisement|accept (all )?cookies|"
-    r"cookie (policy|notice)|privacy policy|terms of (use|service)|follow us|"
-    r"share this|menu|home|search|newsletter)$",
-    re.IGNORECASE,
-)
 
 
 def html_to_text(html_text: str) -> str:
@@ -230,7 +225,7 @@ def html_to_text(html_text: str) -> str:
     lines = [
         line.strip()
         for line in text.splitlines()
-        if line.strip() and not _HTML_BOILERPLATE_LINE_RE.match(line.strip())
+        if line.strip() and not WEB_BOILERPLATE_RE.match(line.strip())
     ]
     return "\n".join(lines).strip()
 

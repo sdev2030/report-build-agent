@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 from langchain_core.messages import HumanMessage
 
 from report_agent import nodes
-from report_agent.config import Settings
+from tests.helpers import settings_factory as _settings
 from report_agent.graph import build_report_graph, route_after_outline
 from report_agent.nodes import fallback_outline, normalize_outline
 
@@ -17,13 +17,6 @@ class FakeResp:
         self.content = content
         self.usage_metadata = usage or {}
 
-
-def _settings(**overrides) -> Settings:
-    s = Settings()
-    s.db_path = ""
-    for key, value in overrides.items():
-        setattr(s, key, value)
-    return s
 
 
 QUANTUM_SECTION = {

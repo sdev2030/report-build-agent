@@ -8,6 +8,7 @@ from langchain_core.messages import HumanMessage
 
 from report_agent import nodes
 from report_agent.config import Settings
+from tests.helpers import settings_factory
 from report_agent.graph import build_report_graph, route_after_evaluation
 from report_agent.report import render_markdown
 
@@ -18,13 +19,9 @@ class FakeResp:
         self.usage_metadata = usage or {}
 
 
+
 def _settings(**overrides) -> Settings:
-    s = Settings()
-    s.db_path = ""
-    s.evaluator_enabled = True
-    for key, value in overrides.items():
-        setattr(s, key, value)
-    return s
+    return settings_factory(**{"evaluator_enabled": True, **overrides})
 
 
 SUPPORTED_SOURCES = [
