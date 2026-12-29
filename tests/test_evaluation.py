@@ -69,6 +69,15 @@ def test_match_benchmark_topic():
     assert match_benchmark_topic("medieval history") is None
 
 
+def test_benchmark_evidence_threshold_matches_pipeline_gate():
+    settings = Settings()
+    assert settings.evidence_min_coverage == 0.4
+    assert all(
+        spec.min_evidence_coverage == settings.evidence_min_coverage
+        for spec in BENCHMARK_TOPICS
+    )
+
+
 def test_clean_record_scores_high_and_passes_benchmark():
     topic = BENCHMARK_TOPICS[1].topic
     record = _clean_record(topic)

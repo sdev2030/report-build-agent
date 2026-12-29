@@ -40,7 +40,7 @@ class BenchmarkTopic:
     min_retrieved_source_count: int = 5
     min_unique_domains: int = 5
     min_citation_coverage: float = 0.6
-    min_evidence_coverage: float = 0.5
+    min_evidence_coverage: float = 0.4
     min_supported_cited_ratio: float = 0.6
     min_word_compliance: float = 0.6
     min_rubric_score: float = 7.0
