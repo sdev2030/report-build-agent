@@ -6,37 +6,41 @@ professional report. Powered by the locally hosted model
 
 Built with LangChain 1.x + LangGraph 1.x. The pipeline is evidence-first:
 research decomposes the topic into queries, the outline emits per-section
-retrieval queries, targeted pages are fetched into a verbatim evidence ledger,
-and each section writer receives a section-specific evidence packet. A
-deterministic claim audit verifies citations, quotes, figures, and coverage;
-an optional critic plus a report-level evaluator with bounded revisions
-provide quality gates. Per-node reasoning/token budgets and LLM/web response
-caches control cost. Finished reports are stored in SQLite, served by a
-FastAPI web app, and scored offline by a benchmark harness.
+retrieval queries, targeted pages are fetched in parallel into a verbatim
+evidence ledger, and each section writer receives a section-specific evidence
+packet ranked by relevance, authority/freshness and deduplicated content. A
+deterministic claim audit verifies citations, quotes, figures, provenance and
+evidence coverage; an LLM semantic verifier confirms entailment with an
+exact-quote ledger; a unified rubric governs evaluator and harness scoring;
+bounded revisions protect human-edited sections; and per-node reasoning effort,
+run token/deadline guards and LLM/web response caches control cost. Finished
+reports are stored in SQLite (structured audit/evaluation/retrieval/review
+metadata), served by FastAPI, and scored offline by a benchmark harness.
 
 ## SOTA design
 
 ```
 START
-  -> research            ReAct web research with query decomposition
+  -> research            ReAct web research, query decomposition, cached bound/stream calls
   -> plan_outline        validated JSON outline + per-section queries
-  -> retrieve_evidence   targeted search/fetch -> section evidence packets
+  -> retrieve_evidence   parallel targeted search/fetch -> ranked evidence packets
   -> write_section x N   parallel grounded drafting (Send fan-out)
-  -> [human_review]      optional interrupt / approve / edit / reject
+  -> [human_review]      optional interrupt / approve / edit / reject (edit provenance recorded)
   -> synthesize_summary  structured full-section digest -> summary
-  -> evaluate_report     LLM rubric capped by deterministic claim audit
+  -> evaluate_report     unified rubric score + LLM advisory flags
   -> [revise_sections -> synthesize_summary -> evaluate_report]  bounded loop
-  -> compile_report      claim audit + coverage gate + md/html
-  -> persist_report      SQLite record + sources/evidence
+  -> compile_report      deterministic + semantic claim audit + coverage gate + md/html
+  -> persist_report      SQLite record: audit/eval/revisions/trace/settings/review metadata
 END
 ```
 
 Key points:
-  Evidence ledger: sources track discovered/partial/retrieved/unavailable plus verbatim fetched text. `verify_claims` requires supporting quotes, rejects invented figures, and counts `[unverified]` markers as declared provenance.
-  Retrieval packets: outline queries drive section-specific search/fetch; packets separate evidence-backed sources (cite only these) from discovery-only snippets (mark claims `[unverified]`).
-  Quality gates: deterministic claim/evidence audit, optional critic retry, report-level evaluator (LLM score capped by deterministic score), and a bounded revision loop for flagged sections.
-  Cost and control: per-node reasoning policy (`LLM_THINKING_NODES`) and token budgets, TTL caches for LLM and web responses, provider fallback, HITL review, queue/auth/CORS, SSRF and path containment, and allowlist HTML sanitization.
-  Verification: 191 hermetic tests + CI compile/test workflow; offline quality harness (`python -m report_agent.evaluation --db reports.db`).
+  Evidence ledger + semantic verification: sources track discovered/partial/retrieved/unavailable plus verbatim text (12k char evidence). `verify_claims` requires quotes, rejects invented figures, enforces citation and evidence-coverage gates; the LLM verifier validates entailment and exact verbatim quotes, degrading to deterministic audit on failure or budget skip.
+  Retrieval packets: parallel section retrieval (default 3 queries/3 fetched per section) fetches targeted pages, ranks sources by relevance + authority/freshness, deduplicates mirrored content and penalizes repeated domains; packets separate evidence-backed Quote sources (cite only these) from discovery-only snippets.
+  Unified quality rubric: evaluator deterministic rubric, LLM advisory score/flags and harness share weights — grounding = citation coverage 25% (2.5) + quote-backed evidence coverage 30% (3.0) + supported-cited ratio 15% (1.5), plus structure, word budget, heading, source diversity and diagnostic penalty. The unified deterministic score governs report quality; LLM is advisory. Revisions preserve human-edited sections (`REPORT_REVISE_HUMAN_EDITS=false` default); revision provenance is recorded.
+  Persistence/observability: SQLite schema and API expose `claim_audit`, `report_evaluation`, `revision_rounds`, `retrieval_trace`, non-secret `settings_snapshot`, `review_metadata`, model and token usage.
+  Cost/control: per-node reasoning effort (`LLM_REASONING_EFFORTS`: research=high, outline/evaluator=medium, semantic=low; drafting/critic/summary off), raised local-model budgets (`LLM_MAX_TOKENS=8192`, outline=8192, section=4096, research=16384, summary=1200, revise=4096, evaluator=12288, semantic=12288), run token/deadline guards (`RUN_TOKEN_BUDGET=500000`, `RUN_DEADLINE_S=2400`), parallel retrieval, cached bound/stream research calls, TTL LLM/web caches, provider fallback, queue/auth/CORS, SSRF/path containment, allowlist HTML sanitization.
+  Verification: 222 hermetic tests + CI compile/test workflow; offline harness (`python -m report_agent.evaluation --db reports.db`) enforces evidence coverage, retrieved-source count, source diversity, support ratio and golden regression fixtures.
 
 ## Quickstart (CLI)
 
@@ -82,7 +86,7 @@ When enabled, cumulative token usage is printed at the end of the run.
 | `GET /api/tasks/{task_id}` | Task lifecycle: `queued/running/awaiting_review/completed/failed`, phase, `sections_done/total`, log tail, `report_id`, `token_usage` |
 | `POST /api/tasks/{task_id}/review` | Queue resume of an `awaiting_review` task in the worker pool: `{"action": "approve"|"edit"|"reject", "feedback": "...", "sections": [{"index":0,"body":"..."}]}`; poll `GET /api/tasks/{task_id}` for completion/rejection |
 | `GET /api/reports` | Persisted library (newest first, `?limit=&offset=`) |
-| `GET /api/reports/{id}` | Full report: markdown, html, outline, sections, sources, errors, `token_usage` |
+| `GET /api/reports/{id}` | Full report: markdown, html, outline, sections, sources, errors, `token_usage`, `claim_audit`, `report_evaluation`, `retrieval_trace`, `settings_snapshot`, `review_metadata`, `revision_rounds`, model |
 | `GET /api/reports/{id}/download?format=md\|html` | Download (file on disk, DB copy as fallback) |
 | `DELETE /api/reports/{id}` | Remove row + generated files |
 
@@ -182,15 +186,17 @@ hermetic — no LLM or network calls). CI runs the suite plus a compile check vi
 ```
 
 Scores every saved report offline against deterministic rubric metrics:
-citation/evidence coverage, supported-claim ratio, section-count compliance,
-word-budget compliance, heading duplication, source diversity, topic keyword
-coverage, diagnostics and persisted evaluator score. Benchmark topics
-(solid-state batteries, quantum computing 2025) require the report to pass the
-rubric threshold and all criteria; exit code is 0 only when all benchmark topics
-pass.
+citation/evidence coverage, supported-claim ratio, retrieved-source count,
+source diversity, section-count compliance, word-budget compliance, heading
+duplication, topic keyword coverage, diagnostics and persisted evaluator score.
+Benchmark topics (solid-state batteries, quantum computing 2025) require the
+report to pass the rubric threshold and all criteria; golden regression tests
+cover unverified-heavy reports and low-retrieval/low-diversity sources; exit
+code is 0 only when all benchmark topics pass.
 
-All 191 tests are hermetic — no LLM or network calls are made. CI runs the
-suite plus a compile check via `.github/workflows/ci.yml`.
+All 222 tests are hermetic — no LLM or network calls are made (semantic
+verification is disabled by default in tests). CI runs the suite plus a compile
+check via `.github/workflows/ci.yml`.
 
 ## Environment
 
@@ -199,13 +205,20 @@ All knobs (endpoint, model, token budgets, section counts, timeouts,
 `REPORT_TASK_TTL_SECONDS`, `REPORT_MAX_STORED_TASKS`, `REPORT_API_TOKEN`,
 `REPORT_CORS_ORIGINS`, critic/evaluator settings, claim audit thresholds
 (`REPORT_ENABLE_CLAIM_AUDIT`, `CITATION_MIN_COVERAGE`, `EVIDENCE_MIN_OVERLAP`,
-`REQUIRE_SOURCE_EVIDENCE`), retrieval packet settings
+`EVIDENCE_MIN_COVERAGE`, `REQUIRE_SOURCE_EVIDENCE`), semantic verifier settings
+(`REPORT_ENABLE_SEMANTIC_VERIFICATION`, `SEMANTIC_VERIFICATION_MAX_TOKENS`,
+`SEMANTIC_VERIFICATION_MAX_CLAIMS`,
+`SEMANTIC_VERIFICATION_EVIDENCE_CHAR_BUDGET`), retrieval packet settings
 (`SECTION_RETRIEVAL_ENABLED`, `SECTION_RETRIEVAL_QUERIES`,
-`SECTION_RETRIEVAL_FETCH_TOP`, `SECTION_PACKET_CHAR_BUDGET`,
-`SECTION_PACKET_SOURCE_LIMIT`), per-node thinking/token budgets
-(`LLM_THINKING_NODES`, `RESEARCH_MAX_TOKENS`, `SUMMARY_MAX_TOKENS`,
-`REVISE_MAX_TOKENS`), caches (`LLM_CACHE_ENABLED`, `WEB_CACHE_ENABLED`, TTL/max
-entries), fallback endpoint, `SECTION_WORD_MIN` / `SECTION_WORD_MAX`,
+`SECTION_RETRIEVAL_FETCH_TOP`, `SECTION_RETRIEVAL_MAX_PARALLEL`,
+`SECTION_PACKET_CHAR_BUDGET`, `SECTION_PACKET_SOURCE_LIMIT`,
+`SECTION_PACKET_QUOTES_PER_SOURCE`), per-node reasoning effort/token budgets
+(`LLM_THINKING_NODES`, `LLM_REASONING_EFFORTS`, `LLM_MAX_TOKENS`,
+`LLM_OUTLINE_MAX_TOKENS`, `LLM_SECTION_MAX_TOKENS`, `RESEARCH_MAX_TOKENS`,
+`SUMMARY_MAX_TOKENS`, `REVISE_MAX_TOKENS`, `EVALUATOR_MAX_TOKENS`), run guards
+(`RUN_TOKEN_BUDGET`, `RUN_DEADLINE_S`), caches (`LLM_CACHE_ENABLED`,
+`WEB_CACHE_ENABLED`, TTL/max entries), fallback endpoint,
+`REPORT_REVISE_HUMAN_EDITS`, `SECTION_WORD_MIN` / `SECTION_WORD_MAX`,
 `SUMMARY_DIGEST_CHAR_BUDGET`, `HEALTH_PROBE_TIMEOUT_S`,
 `REPORT_INTERACTIVE_REVIEW`, …) can be set via `.env` —
 start from [`.env.example`](.env.example). Python 3.10+, packages in

@@ -163,7 +163,7 @@ report_agent/
 app.py                   # FastAPI server: task API, background worker threads, static UI
 index.html               # web UI (vanilla JS + hand-written CSS; no CDN deps, works offline)
 schema.sql               # `reports` table DDL (single source of truth; embedded fallback in persistence.py)
-tests/                   # pytest suite (191 tests): persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON
+tests/                   # pytest suite (222 tests): persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON
 Dockerfile, docker-compose.yml   # containerized API server (network_mode: host)
 ```
 
@@ -404,7 +404,7 @@ On approval, the pipeline resumes to summary + compile + persist.
 | `tests/test_usage.py` | `_merge_usage` reducer; `render_markdown` includes token footer. |
 | `tests/test_hitl.py` | Interrupt fires at correct node; resume completes; reject cancels. |
 
-All existing tests must still pass after each item is landed (current: 191 tests
+All existing tests must still pass after each item is landed (current: 222 tests
 hermetic + green). SOTA additions: claim-level evidence gate, section retrieval packets,
 report evaluator/revision loop, structured summary digest, per-node thinking/token budgets
 + LLM/web caches, and offline evaluation harness/benchmarks.
