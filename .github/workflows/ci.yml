@@ -17,6 +17,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pytest
       - name: Static compile check
-        run: python -m compileall -q report_agent app.py tests
+        run: python -m compileall -q report_agent app.py tests scripts
+      - name: Dead-code check
+        run: python scripts/check_dead_code.py
       - name: Run tests
         run: python -m pytest tests/ -q
