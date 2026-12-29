@@ -9,6 +9,7 @@ from report_agent.citations import (
     SourceRegistry,
     canonicalize_url,
     find_supporting_quote,
+    select_evidence_quotes,
     verify_claims,
 )
 from report_agent.config import Settings
@@ -89,6 +90,52 @@ def test_find_supporting_quote_requires_token_overlap_and_numbers():
         "Quantum processors reached 999 qubits in 2025 [S1].", evidence
     )
     assert bad is None
+
+
+def test_select_evidence_quotes_handles_long_section_keyword_sets():
+    keywords = " ".join(
+        [
+            "Quantum computing",
+            "qubits",
+            "NISQ era",
+            "fault-tolerant application-scale quantum",
+            "error correction",
+            "surface codes",
+            "physical qubits",
+            "logical qubits",
+            "real-time syndrome decoding",
+            "exponential speedups",
+            "encryption",
+            "physics chemistry simulation",
+            "quantum technology monitor 2025",
+            "commercial milestones",
+            "investment",
+            "hardware roadmaps",
+            "hybrid classical quantum",
+            "quantum advantage",
+            "benchmark utility",
+            "security migration",
+        ]
+        * 5
+    )
+    evidence = (
+        "Quantum processors reached 100 qubits in 2025. "
+        "Quantum roadmap targets fault-tolerant logical qubits with error correction."
+    )
+    quotes = select_evidence_quotes(evidence, keywords, limit=2, min_overlap=0.15)
+    assert quotes
+    assert quotes[0].startswith("Quantum roadmap targets fault-tolerant logical qubits")
+
+
+def test_select_evidence_quotes_rejects_irrelevant_sentences_when_keywords_small():
+    quotes = select_evidence_quotes(
+        "Quantum processors reached 100 qubits in 2025. "
+        "Baking sourdough bread requires a sturdy starter culture.",
+        "quantum processors qubits",
+        limit=2,
+        min_overlap=0.15,
+    )
+    assert quotes == ["Quantum processors reached 100 qubits in 2025."]
 
 
 def test_verify_claims_clean_supported_report():

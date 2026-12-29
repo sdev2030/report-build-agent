@@ -369,14 +369,22 @@ def content_tokens(text: str) -> list[str]:
 def select_evidence_quotes(
     text: str, keywords: str, *, limit: int = 2, min_overlap: float = 0.15
 ) -> list[str]:
-    """Pick up to *limit* verbatim evidence sentences most relevant to keywords."""
+    """Pick up to *limit* verbatim evidence sentences most relevant to keywords.
+
+    Section keyword sets can be large (heading + objective + key points), so a
+    sentence sharing several keywords may have a small raw ratio yet still be a
+    strong quote.  Require at least two shared content tokens (or the requested
+    overlap ratio when the keyword set is small) rather than rejecting all
+    quotes for long section specs.
+    """
     keyword_tokens = set(_content_tokens(keywords))
     scored: list[tuple[float, int, str]] = []
     for sentence in _evidence_sentences(text):
         if keyword_tokens:
             sentence_tokens = set(_content_tokens(sentence))
-            overlap = len(keyword_tokens & sentence_tokens) / len(keyword_tokens)
-            if overlap < min_overlap:
+            shared = keyword_tokens & sentence_tokens
+            overlap = len(shared) / len(keyword_tokens)
+            if len(shared) < 2 and overlap < min_overlap:
                 continue
         else:
             overlap = 0.0
