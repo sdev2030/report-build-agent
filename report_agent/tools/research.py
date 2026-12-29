@@ -125,10 +125,20 @@ def _validate_url(url: str) -> str | None:
 # ---------------------------------------------------------------------------
 
 _DROP_XPATH = "//script | //style | //noscript | //template | //form | //iframe | //nav | //aside | //footer"
+_HTML_BOILERPLATE_LINE_RE = re.compile(
+    r"^(skip to|sign in|log in|subscribe|advertisement|accept (all )?cookies|"
+    r"cookie (policy|notice)|privacy policy|terms of (use|service)|follow us|"
+    r"share this|menu|home|search|newsletter)$",
+    re.IGNORECASE,
+)
 
 
 def html_to_text(html_text: str) -> str:
-    """Extract readable text from an HTML document (lxml + regex fallback)."""
+    """Extract readable main text from an HTML document (lxml + regex fallback).
+
+    Prefers ``<article>``/``<main>`` content when present to avoid headers,
+    navigation menus, sidebars, and footers contaminating evidence passages.
+    """
     text: str | None = None
     try:
         from lxml import html as lxml_html
@@ -137,7 +147,12 @@ def html_to_text(html_text: str) -> str:
         for el in doc.xpath(_DROP_XPATH):
             if el.getparent() is not None:
                 el.getparent().remove(el)
-        text = doc.text_content()
+        main_nodes = doc.xpath("//article | //main")
+        if main_nodes:
+            parts = [el.text_content().strip() for el in main_nodes]
+            text = "\n\n".join(part for part in parts if part)
+        else:
+            text = doc.text_content()
     except Exception:  # noqa: BLE001 - malformed HTML falls back to regex
         text = None
     if text is None:
@@ -150,7 +165,12 @@ def html_to_text(html_text: str) -> str:
         text = re.sub(r"<[^>]+>", " ", text)
     text = re.sub(r"[ \t\r]+", " ", text)
     text = re.sub(r"\n\s*\n+", "\n\n", text)
-    return text.strip()
+    lines = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not _HTML_BOILERPLATE_LINE_RE.match(line.strip())
+    ]
+    return "\n".join(lines).strip()
 
 
 def _fetch_url(

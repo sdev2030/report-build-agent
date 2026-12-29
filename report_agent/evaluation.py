@@ -237,6 +237,7 @@ def evaluate_report_record(
         min_coverage=settings.citation_min_coverage,
         require_source_evidence=settings.require_source_evidence,
         min_overlap=settings.evidence_min_overlap,
+        min_evidence_coverage=settings.evidence_min_coverage,
     )
     audit_metrics = audit.get("metrics") or {}
     citation_coverage = float(audit_metrics.get("citation_coverage", 0.0) or 0.0)
@@ -258,10 +259,15 @@ def evaluate_report_record(
     unverified_claims = sum(
         1 for claim in claims if claim.get("status") in ("unverified", "uncited")
     )
-    # Weighted rubric (max 10 before error penalty). Grounding uses declared
-    # provenance coverage plus support among cited claims, so [unverified]
-    # disclosures count as declared provenance while unsupported citations hurt.
-    grounding_score = 3.0 * citation_coverage + 3.0 * supported_ratio
+    # Weighted rubric (max 10 before error penalty). Grounding weights declared
+    # provenance coverage, quote-backed evidence coverage, and support among
+    # cited claims, so reports with many [unverified] disclosures cannot pass
+    # merely by declaring provenance.
+    grounding_score = (
+        2.5 * citation_coverage
+        + 3.0 * evidence_coverage
+        + 1.5 * supported_ratio
+    )
     section_score = 1.5 if section_count_ok else 0.0
     word_score = 1.0 * float(word_metrics["word_compliance"])
     heading_score = 0.5 if heading_metrics["heading_structure_ok"] else 0.0
@@ -276,7 +282,7 @@ def evaluate_report_record(
         "section_count": section_count_ok,
         "keyword_coverage": keyword_coverage >= (spec.min_keyword_coverage if spec else 0.5),
         "citation_coverage": citation_coverage >= (spec.min_citation_coverage if spec else settings.citation_min_coverage),
-        "evidence_coverage": supported_ratio >= (spec.min_evidence_coverage if spec else 0.5),
+        "evidence_coverage": evidence_coverage >= (spec.min_evidence_coverage if spec else settings.evidence_min_coverage),
         "source_count": source_metrics["source_count"] >= (spec.min_source_count if spec else 5),
         "word_budget": float(word_metrics["word_compliance"]) >= (spec.min_word_compliance if spec else 0.6),
         "heading_structure": heading_metrics["heading_structure_ok"],
@@ -307,7 +313,7 @@ def evaluate_report_record(
         )
     if not criteria["evidence_coverage"]:
         issues.append(
-            f"error: supported claim ratio {supported_ratio:.0%} below benchmark minimum"
+            f"error: evidence coverage {evidence_coverage:.0%} below benchmark minimum"
         )
     if errors:
         issues.append(f"error: {len(errors)} pipeline diagnostic(s) recorded")

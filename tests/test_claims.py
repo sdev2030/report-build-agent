@@ -205,6 +205,66 @@ def test_find_supporting_quote_matches_paraphrase_with_stems_and_year_context():
     assert find_supporting_quote(invented, evidence, min_overlap=0.35) is None
 
 
+def test_verify_claims_evidence_coverage_gate():
+    sections = [
+        {
+            "heading": "1. A",
+            "body": (
+                "Quantum processors reached 100 qubits in 2025 [S1]. "
+                "Uncited general outlook prose about quantum trends."
+            ),
+        }
+    ]
+    sources = [
+        {
+            "id": 1,
+            "title": "Quantum source",
+            "url": "https://example.com/q",
+            "snippet": "",
+            "read_state": "retrieved",
+            "evidence": "Quantum processors reached 100 qubits in 2025.",
+        }
+    ]
+    audit = verify_claims(
+        sections,
+        sources,
+        min_coverage=0.0,
+        min_evidence_coverage=0.6,
+    )
+    assert audit["metrics"]["evidence_coverage"] == 0.5
+    assert any(
+        "evidence coverage 50% below threshold 60%" in issue
+        for issue in audit["issues"]
+    )
+
+
+def test_evidence_sentence_extraction_flattens_lines_and_filters_boilerplate():
+    evidence = (
+        "Skip to content. Quantum processors reached\n100 qubits in 2025. Subscribe."
+    )
+    quote = find_supporting_quote(
+        "Quantum processors reached 100 qubits in 2025 [S1].",
+        evidence,
+        min_overlap=0.35,
+    )
+    assert quote == "Quantum processors reached 100 qubits in 2025."
+    assert find_supporting_quote("Skip to content.", evidence) is None
+
+
+def test_html_to_text_prefers_article_or_main_content():
+    html = (
+        "<html><body>"
+        "<header>Site Menu</header>"
+        "<main><p>Quantum processors reached 100 qubits in 2025.</p></main>"
+        "<footer>Footer boilerplate text</footer>"
+        "</body></html>"
+    )
+    text = tools.html_to_text(html)
+    assert "Quantum processors reached 100 qubits in 2025." in text
+    assert "Site Menu" not in text
+    assert "Footer boilerplate text" not in text
+
+
 def test_verify_claims_coverage_gate():
     sections = [
         {

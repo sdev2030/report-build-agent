@@ -111,6 +111,33 @@ def test_build_section_packets_selects_relevant_sources_and_quotes():
     assert len(q) <= 2500 and len(b) <= 2500
 
 
+def test_build_section_packets_attaches_multiple_relevant_quotes():
+    sources = [
+        {
+            "id": 1,
+            "title": "Quantum evidence page",
+            "url": "https://example.com/q1",
+            "snippet": "",
+            "read_state": "retrieved",
+            "evidence": (
+                "Quantum processors reached 100 qubits in 2025. "
+                "Quantum roadmap targets 1000 qubits. "
+                "Quantum processors roadmap adds 2025 products."
+            ),
+        }
+    ]
+    packet = nodes.build_section_packets(
+        [QUANTUM_SECTION],
+        "",
+        sources,
+        budget=2500,
+        source_limit=1,
+        quotes_per_source=3,
+    )["0"]
+    assert packet.count("Quote:") == 3
+    assert "Quantum roadmap targets 1000 qubits." in packet
+
+
 def test_build_section_packets_respects_budget_and_snippet_fallback():
     sources = [
         {

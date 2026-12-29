@@ -295,6 +295,7 @@ def _default_section_queries(topic: str, heading: str, objective: str = "") -> l
     objective = (objective or "").strip()
     if objective:
         queries.append(f"{topic} {objective[:120]}".strip())
+    queries.append(f"{topic} {clean_heading} data evidence latest developments".strip())
     return queries
 
 
@@ -564,10 +565,18 @@ def _section_query_list(topic: str, spec: dict, settings: Settings) -> list[str]
     if isinstance(raw, str):
         raw = [raw]
     queries = [str(q).strip()[:200] for q in raw if str(q).strip()]
+    fallback = _default_section_queries(
+        topic, spec.get("heading") or "", spec.get("objective") or ""
+    )
+    seen = {q.lower() for q in queries}
+    for candidate in fallback:
+        if len(queries) >= max(1, settings.section_retrieval_queries):
+            break
+        if candidate.lower() not in seen:
+            queries.append(candidate)
+            seen.add(candidate.lower())
     if not queries:
-        queries = _default_section_queries(
-            topic, spec.get("heading") or "", spec.get("objective") or ""
-        )
+        queries = fallback
     return queries[: max(1, settings.section_retrieval_queries)]
 
 
@@ -591,7 +600,7 @@ def _rank_sources_for_section(spec: dict, sources: list, limit: int) -> list[tup
             [
                 str(src.get("title") or ""),
                 str(src.get("snippet") or ""),
-                str(src.get("evidence") or "")[:4000],
+                str(src.get("evidence") or "")[:12000],
             ]
         )
         source_tokens = set(content_tokens(text))
@@ -611,17 +620,20 @@ def build_section_packets(
     sources: list,
     *,
     budget: int,
-    source_limit: int = 5,
+    source_limit: int = 8,
+    quotes_per_source: int = 3,
 ) -> dict:
     """Build a budgeted evidence packet for each outline section.
 
-    Packets select section-relevant sources, attach verbatim evidence quotes
-    (or snippets when only discovered), and include relevant brief extracts.
-    Every packet references the global [S#] ids so writers can cite while
-    drafting; packet content itself is deterministic and testable.
+    Packets select section-relevant sources, attach up to
+    ``quotes_per_source`` verbatim evidence passages (or snippets when only
+    discovered), and include relevant brief extracts. Every packet references
+    the global [S#] ids so writers can cite while drafting; packet content
+    itself is deterministic and testable.
     """
     sections = list(outline_sections or [])
-    budget = max(300, int(budget or 4500))
+    budget = max(300, int(budget or 9000))
+    quotes_per_source = max(1, int(quotes_per_source or 3))
     brief_lines = [
         re.sub(r"\s+", " ", line.strip())
         for line in (brief or "").splitlines()
@@ -655,7 +667,9 @@ def build_section_packets(
             snippet = str(src.get("snippet") or "").strip()
             state = str(src.get("read_state") or "discovered")
             quotes = (
-                select_evidence_quotes(evidence, keywords, limit=2, min_overlap=0.15)
+                select_evidence_quotes(
+                    evidence, keywords, limit=quotes_per_source, min_overlap=0.15
+                )
                 if evidence
                 else []
             )
@@ -665,9 +679,9 @@ def build_section_packets(
             )
             if evidence and quotes:
                 entry = [header]
-                for quote in quotes[:2]:
-                    if len(quote) > 400:
-                        quote = quote[:397].rstrip() + "..."
+                for quote in quotes[:quotes_per_source]:
+                    if len(quote) > 600:
+                        quote = quote[:597].rstrip() + "..."
                     entry.append(f'  Quote: "{quote}"')
                 evidence_blocks.append("\n".join(entry))
             elif snippet:
@@ -828,6 +842,7 @@ def retrieve_evidence_node(state: ReportState, settings: Settings) -> dict:
         sources,
         budget=settings.section_packet_char_budget,
         source_limit=settings.section_packet_source_limit,
+        quotes_per_source=settings.section_packet_quotes_per_source,
     )
     _say(
         f"built {len(packets)} section evidence packets ({len(sources)} sources)"
@@ -1256,14 +1271,16 @@ def _deterministic_evaluation(
     """Deterministic fallback evaluation derived from the claim audit."""
     metrics = audit.get("metrics") or {}
     coverage = float(metrics.get("citation_coverage", 1.0) or 0.0)
+    evidence = float(metrics.get("evidence_coverage", 0.0) or 0.0)
     support = float(metrics.get("supported_cited_ratio", 0.0) or 0.0)
     orphans = int(metrics.get("orphan_citations", 0) or 0)
     score = round(
         10.0
         * (
-            0.45 * coverage
+            0.35 * coverage
             + 0.35 * support
-            + 0.20 * (0.0 if orphans else 1.0)
+            + 0.20 * evidence
+            + 0.10 * (0.0 if orphans else 1.0)
         ),
         2,
     )
@@ -1281,7 +1298,13 @@ def _deterministic_evaluation(
             flagged.append(pos)
     flagged = flagged[: settings.evaluator_max_sections_to_revise]
     suggestions = ""
-    if metrics.get("citation_coverage", 1.0) < settings.citation_min_coverage:
+    if metrics.get("evidence_coverage", 0.0) < settings.evidence_min_coverage:
+        suggestions = (
+            f"Increase evidence coverage to at least "
+            f"{settings.evidence_min_coverage:.0%}: cite retrieved sources with "
+            "verbatim Quote entries and reduce unsupported [unverified] claims."
+        )
+    elif metrics.get("citation_coverage", 1.0) < settings.citation_min_coverage:
         suggestions = (
             f"Increase citation coverage to at least {settings.citation_min_coverage:.0%} "
             "and cite retrieved evidence."
@@ -1385,6 +1408,7 @@ def evaluate_report_node(state: ReportState, settings: Settings) -> dict:
         min_coverage=settings.citation_min_coverage,
         require_source_evidence=settings.require_source_evidence,
         min_overlap=settings.evidence_min_overlap,
+        min_evidence_coverage=settings.evidence_min_coverage,
     )
     deterministic = _deterministic_evaluation(audit, sections, settings)
     det_score = float(deterministic["score"])
@@ -1669,6 +1693,7 @@ def compile_report_node(state: ReportState, settings: Settings) -> dict:
         min_coverage=settings.citation_min_coverage,
         require_source_evidence=settings.require_source_evidence,
         min_overlap=settings.evidence_min_overlap,
+        min_evidence_coverage=settings.evidence_min_coverage,
     )
     if settings.claim_audit_enabled and audit.get("issues"):
         _note(state["errors"], "; ".join(audit["issues"]))

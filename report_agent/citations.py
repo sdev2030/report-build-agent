@@ -23,7 +23,7 @@ from .state import Source
 # ---------------------------------------------------------------------------
 
 _STATE_RANK = {"discovered": 0, "partial": 1, "unavailable": 2, "retrieved": 3}
-_MAX_EVIDENCE_CHARS = 6000
+_MAX_EVIDENCE_CHARS = 12000
 _TRACKING_PARAMS = {"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content"}
 
 
@@ -330,19 +330,34 @@ def _content_tokens(text: str) -> list[str]:
     return tokens
 
 
+_BOILERPLATE_RE = re.compile(
+    r"^(skip to|sign in|log in|subscribe|advertisement|accept (all )?cookies|"
+    r"cookie (policy|notice)|privacy policy|terms of (use|service)|follow us|"
+    r"share this|all rights reserved|menu|home|search|newsletter)$",
+    re.IGNORECASE,
+)
+
+
 def _evidence_sentences(evidence: str) -> list[str]:
-    """Extract verbatim candidate quotes from fetched page text."""
+    """Extract verbatim candidate quotes from fetched page text.
+
+    Whitespace is collapsed first so sentences broken across HTML lines are
+    reconstructed, and short boilerplate/navigation lines are filtered out.
+    """
     candidates: list[str] = []
     seen: set[str] = set()
-    for line in (evidence or "").splitlines():
-        line = re.sub(r"\s+", " ", line).strip()
-        if not line:
+    normalized = re.sub(r"\s+", " ", evidence or "").strip()
+    if not normalized:
+        return candidates
+    for part in _SENTENCE_SPLIT_RE.split(normalized):
+        quote = re.sub(r"\s+", " ", part).strip()
+        words = _WORD_RE.findall(quote)
+        if len(words) < 4 or quote in seen:
             continue
-        for part in _SENTENCE_SPLIT_RE.split(line):
-            quote = part.strip()
-            if len(_WORD_RE.findall(quote)) >= 3 and quote not in seen:
-                candidates.append(quote)
-                seen.add(quote)
+        if _BOILERPLATE_RE.match(quote.rstrip(" .!?")):
+            continue
+        candidates.append(quote)
+        seen.add(quote)
     return candidates
 
 
@@ -417,6 +432,7 @@ def verify_claims(
     min_coverage: float = 0.6,
     require_source_evidence: bool = True,
     min_overlap: float = 0.45,
+    min_evidence_coverage: float = 0.4,
 ) -> dict:
     """Claim-level grounding audit over sections and the source ledger.
 
@@ -540,6 +556,12 @@ def verify_claims(
         issues.append(
             f"error: citation coverage {citation_coverage:.0%} below threshold "
             f"{min_coverage:.0%}"
+        )
+    if prose_total and min_evidence_coverage > 0 and evidence_coverage < min_evidence_coverage:
+        issues.append(
+            f"error: evidence coverage {evidence_coverage:.0%} below threshold "
+            f"{min_evidence_coverage:.0%} ({supported_total}/{prose_total} prose "
+            "sentences supported by verbatim quotes)"
         )
 
     return {

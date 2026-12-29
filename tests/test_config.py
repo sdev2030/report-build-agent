@@ -56,11 +56,17 @@ def test_settings_invariants_are_clamped():
 
 def test_sota_budget_and_overlap_defaults():
     s = Settings(db_path="")
-    assert s.outline_max_tokens == 4096
-    assert s.evaluator_max_tokens == 6144
-    assert s.evaluator_overview_char_budget == 6000
+    assert s.outline_max_tokens == 8192
+    assert s.evaluator_max_tokens == 12288
+    assert s.evaluator_overview_char_budget == 8000
     assert s.evidence_min_overlap == 0.35
-    assert s.section_retrieval_fetch_top == 2
+    assert s.evidence_min_coverage == 0.4
+    assert s.section_retrieval_queries == 3
+    assert s.section_retrieval_fetch_top == 3
+    assert s.section_packet_char_budget == 9000
+    assert s.section_packet_source_limit == 8
+    assert s.section_packet_quotes_per_source == 3
+    assert s.web_fetch_max_chars == 12000
 
 
 def test_settings_min_greater_than_max_is_normalized():

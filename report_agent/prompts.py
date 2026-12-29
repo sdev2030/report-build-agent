@@ -209,7 +209,7 @@ Writing requirements:
 lists where they genuinely improve readability.
 - Specific, factual, professional; no filler, no marketing tone, no hedging \
 stacks.
-- Cite [S#] inline for claims supported by evidence-backed Quote entries in the packet; aim for at least 60% declared citations (inline [S#] or [unverified] markers) across prose sentences.
+- Cite [S#] inline for claims supported by evidence-backed Quote entries in the packet; aim for at least half of prose sentences to be supported by Quote-backed citations, not merely declared [unverified].
 - Mark claims not backed by a packet Quote as [unverified] and avoid inventing statistics or citations.
 - Output ONLY the section body in markdown."""
 
@@ -407,6 +407,6 @@ Editor feedback to fix:
 
 Writing requirements:
 - Output ONLY the revised section body in markdown; do NOT repeat the heading.
-- Keep all claims grounded in the evidence packet with inline [S#] citations.
+- Keep all claims grounded in evidence-backed Quote entries with inline [S#] citations; aim for at least half of prose sentences to be Quote-supported rather than [unverified].
 - Stay within {word_min}-{word_max} words; 2-5 paragraphs; specific and factual.
 - Fix the editor feedback while preserving accurate material from the draft."""

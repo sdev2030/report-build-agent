@@ -77,12 +77,12 @@ class Settings:
     model: str = field(default_factory=lambda: _env("LLM_MODEL", DEFAULT_MODEL))
     api_key: str = field(default_factory=lambda: _env("LLM_API_KEY", "tensorfold"))
     temperature: float = field(default_factory=lambda: _env_float("LLM_TEMPERATURE", 0.2))
-    max_tokens: int = field(default_factory=lambda: _env_int("LLM_MAX_TOKENS", 4096))
+    max_tokens: int = field(default_factory=lambda: _env_int("LLM_MAX_TOKENS", 8192))
     outline_max_tokens: int = field(
-        default_factory=lambda: _env_int("LLM_OUTLINE_MAX_TOKENS", 4096)
+        default_factory=lambda: _env_int("LLM_OUTLINE_MAX_TOKENS", 8192)
     )
     section_max_tokens: int = field(
-        default_factory=lambda: _env_int("LLM_SECTION_MAX_TOKENS", 2600)
+        default_factory=lambda: _env_int("LLM_SECTION_MAX_TOKENS", 4096)
     )
     llm_timeout_s: int = field(default_factory=lambda: _env_int("LLM_TIMEOUT_S", 300))
     llm_max_retries: int = field(default_factory=lambda: _env_int("LLM_MAX_RETRIES", 2))
@@ -101,13 +101,13 @@ class Settings:
         )
     )
     research_max_tokens: int = field(
-        default_factory=lambda: _env_int("RESEARCH_MAX_TOKENS", 8192)
+        default_factory=lambda: _env_int("RESEARCH_MAX_TOKENS", 16384)
     )
     summary_max_tokens: int = field(
-        default_factory=lambda: _env_int("SUMMARY_MAX_TOKENS", 900)
+        default_factory=lambda: _env_int("SUMMARY_MAX_TOKENS", 1200)
     )
     revise_max_tokens: int = field(
-        default_factory=lambda: _env_int("REVISE_MAX_TOKENS", 2600)
+        default_factory=lambda: _env_int("REVISE_MAX_TOKENS", 4096)
     )
     # --- response caching (LLM + web retrieval) ----------------------------
     llm_cache_enabled: bool = field(
@@ -147,6 +147,9 @@ class Settings:
     evidence_min_overlap: float = field(
         default_factory=lambda: _env_float("EVIDENCE_MIN_OVERLAP", 0.35)
     )
+    evidence_min_coverage: float = field(
+        default_factory=lambda: _env_float("EVIDENCE_MIN_COVERAGE", 0.4)
+    )
     require_source_evidence: bool = field(
         default_factory=lambda: _env_bool("REQUIRE_SOURCE_EVIDENCE", True)
     )
@@ -162,10 +165,10 @@ class Settings:
         default_factory=lambda: _env_int("WEB_SEARCH_TIMEOUT_S", 30)
     )
     web_fetch_max_chars: int = field(
-        default_factory=lambda: _env_int("WEB_FETCH_MAX_CHARS", 4000)
+        default_factory=lambda: _env_int("WEB_FETCH_MAX_CHARS", 12000)
     )
     web_fetch_max_bytes: int = field(
-        default_factory=lambda: _env_int("WEB_FETCH_MAX_BYTES", 500_000)
+        default_factory=lambda: _env_int("WEB_FETCH_MAX_BYTES", 1_500_000)
     )
     web_fetch_timeout_s: int = field(
         default_factory=lambda: _env_int("WEB_FETCH_TIMEOUT_S", 30)
@@ -199,16 +202,19 @@ class Settings:
         default_factory=lambda: _env_bool("SECTION_RETRIEVAL_ENABLED", True)
     )
     section_retrieval_queries: int = field(
-        default_factory=lambda: _env_int("SECTION_RETRIEVAL_QUERIES", 2)
+        default_factory=lambda: _env_int("SECTION_RETRIEVAL_QUERIES", 3)
     )
     section_retrieval_fetch_top: int = field(
-        default_factory=lambda: _env_int("SECTION_RETRIEVAL_FETCH_TOP", 2)
+        default_factory=lambda: _env_int("SECTION_RETRIEVAL_FETCH_TOP", 3)
     )
     section_packet_char_budget: int = field(
-        default_factory=lambda: _env_int("SECTION_PACKET_CHAR_BUDGET", 4500)
+        default_factory=lambda: _env_int("SECTION_PACKET_CHAR_BUDGET", 9000)
     )
     section_packet_source_limit: int = field(
-        default_factory=lambda: _env_int("SECTION_PACKET_SOURCE_LIMIT", 5)
+        default_factory=lambda: _env_int("SECTION_PACKET_SOURCE_LIMIT", 8)
+    )
+    section_packet_quotes_per_source: int = field(
+        default_factory=lambda: _env_int("SECTION_PACKET_QUOTES_PER_SOURCE", 3)
     )
 
     # --- per-section critic / retry (optional quality gate) -----------------
@@ -228,10 +234,10 @@ class Settings:
         default_factory=lambda: _env_float("EVALUATOR_MIN_SCORE", 7.0)
     )
     evaluator_max_tokens: int = field(
-        default_factory=lambda: _env_int("EVALUATOR_MAX_TOKENS", 6144)
+        default_factory=lambda: _env_int("EVALUATOR_MAX_TOKENS", 12288)
     )
     evaluator_overview_char_budget: int = field(
-        default_factory=lambda: _env_int("EVALUATOR_OVERVIEW_CHAR_BUDGET", 6000)
+        default_factory=lambda: _env_int("EVALUATOR_OVERVIEW_CHAR_BUDGET", 8000)
     )
     evaluator_max_revision_rounds: int = field(
         default_factory=lambda: _env_int("EVALUATOR_MAX_REVISION_ROUNDS", 1)
@@ -312,6 +318,7 @@ class Settings:
 
         self.citation_min_coverage = _clamp_float(self.citation_min_coverage, 0.0, 1.0)
         self.evidence_min_overlap = _clamp_float(self.evidence_min_overlap, 0.0, 1.0)
+        self.evidence_min_coverage = _clamp_float(self.evidence_min_coverage, 0.0, 1.0)
 
         self.max_research_steps = _clamp_int(self.max_research_steps, 1)
         self.web_search_results = _clamp_int(self.web_search_results, 1)
@@ -342,6 +349,9 @@ class Settings:
         self.section_retrieval_fetch_top = _clamp_int(self.section_retrieval_fetch_top, 0)
         self.section_packet_char_budget = _clamp_int(self.section_packet_char_budget, 300)
         self.section_packet_source_limit = _clamp_int(self.section_packet_source_limit, 1)
+        self.section_packet_quotes_per_source = _clamp_int(
+            self.section_packet_quotes_per_source, 1
+        )
 
         self.critic_min_score = _clamp_float(self.critic_min_score, 0.0, 10.0)
         self.critic_max_tokens = _clamp_int(self.critic_max_tokens, 1)
