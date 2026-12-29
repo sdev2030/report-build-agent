@@ -2343,6 +2343,14 @@ def compile_report_node(state: ReportState, settings: Settings) -> dict:
             "metrics": refreshed["metrics"],
             "diagnostic_count": len(final_errors),
         }
+        if state.get("final_review_completed"):
+            pending_revision = bool(
+                evaluation.get("needs_revision") or evaluation.get("revise_sections")
+            )
+            updated_evaluation["needs_revision"] = False
+            updated_evaluation["revise_sections"] = []
+            if state.get("review_refresh_required") and pending_revision:
+                updated_evaluation["post_review_revision_skipped"] = True
         render_state["report_evaluation"] = updated_evaluation
 
     md = render_markdown(render_state, settings)

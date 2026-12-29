@@ -398,6 +398,83 @@ def test_compile_refreshes_evaluation_with_final_diagnostics():
     assert evaluation["llm_score"] == 7.0
 
 
+def test_compile_clears_revision_flags_after_final_review_edit_refresh():
+    settings = _settings()
+    state = {
+        "topic": "quantum",
+        "outline": {"report_title": "Quantum Report", "sections": []},
+        "sections": [
+            {
+                "heading": "1. Quantum processors",
+                "body": "Reviewer-edited uncited claim.",
+                "index": 0,
+                "human_edited": True,
+                "human_reviewed": True,
+            }
+        ],
+        "sources": SUPPORTED_SOURCES,
+        "errors": [],
+        "final_review_completed": True,
+        "review_refresh_required": True,
+        "report_evaluation": {
+            "enabled": True,
+            "score": 5.5,
+            "llm_score": 6.0,
+            "needs_revision": True,
+            "revise_sections": [0],
+            "rubric": {"score": 5.5, "grade": "F"},
+            "diagnostic_count": 0,
+        },
+    }
+    with patch.object(nodes, "render_markdown", return_value="# Report\n"), patch.object(
+        nodes, "write_report_files", return_value=["out/report.md"]
+    ):
+        out = nodes.compile_report_node(state, settings)
+    evaluation = out["report_evaluation"]
+    assert evaluation["needs_revision"] is False
+    assert evaluation["revise_sections"] == []
+    assert evaluation["post_review_revision_skipped"] is True
+    assert evaluation["score"] == evaluation["rubric"]["score"]
+
+
+def test_compile_does_not_mark_skip_when_no_pending_revision_after_edit_refresh():
+    settings = _settings()
+    state = {
+        "topic": "quantum",
+        "outline": {"report_title": "Quantum Report", "sections": []},
+        "sections": [
+            {
+                "heading": "1. Quantum processors",
+                "body": "Reviewer-edited supported claim [S1].",
+                "index": 0,
+                "human_edited": True,
+                "human_reviewed": True,
+            }
+        ],
+        "sources": SUPPORTED_SOURCES,
+        "errors": [],
+        "final_review_completed": True,
+        "review_refresh_required": True,
+        "report_evaluation": {
+            "enabled": True,
+            "score": 8.0,
+            "llm_score": 8.0,
+            "needs_revision": False,
+            "revise_sections": [],
+            "rubric": {"score": 8.0, "grade": "B"},
+            "diagnostic_count": 0,
+        },
+    }
+    with patch.object(nodes, "render_markdown", return_value="# Report\n"), patch.object(
+        nodes, "write_report_files", return_value=["out/report.md"]
+    ):
+        out = nodes.compile_report_node(state, settings)
+    evaluation = out["report_evaluation"]
+    assert evaluation["needs_revision"] is False
+    assert evaluation["revise_sections"] == []
+    assert "post_review_revision_skipped" not in evaluation
+
+
 def test_render_markdown_includes_quality_evaluation_footer():
     state = {
         "topic": "T",
