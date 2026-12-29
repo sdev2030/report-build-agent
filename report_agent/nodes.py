@@ -33,7 +33,14 @@ from langgraph.types import interrupt
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from . import prompts
-from .citations import SourceRegistry, validate_citations, verify_claims
+from .citations import (
+    SourceRegistry,
+    canonicalize_url,
+    content_tokens,
+    select_evidence_quotes,
+    validate_citations,
+    verify_claims,
+)
 from .config import Settings
 from .json_utils import extract_json
 from .llm import content_text, get_llm_with_fallback
@@ -41,6 +48,7 @@ from .persistence import ReportStore
 from .report import order_sections, render_markdown, report_title, write_report_files
 from .state import ReportState
 from .tools import make_research_tools
+from .tools.research import _web_fetch as fetch_web_page, _web_search as search_web_query
 
 
 def _say(msg: str) -> None:
@@ -265,6 +273,21 @@ def research_node(state: ReportState, settings: Settings) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def _strip_heading_number(heading: str) -> str:
+    return re.sub(r"^\s*\d+[.)]\s*", "", (heading or "").strip()).strip()
+
+
+def _default_section_queries(topic: str, heading: str, objective: str = "") -> list[str]:
+    """Deterministic fallback retrieval queries for a section."""
+    topic = (topic or "").strip() or "report topic"
+    clean_heading = _strip_heading_number(heading) or topic
+    queries = [f"{topic} {clean_heading}".strip()]
+    objective = (objective or "").strip()
+    if objective:
+        queries.append(f"{topic} {objective[:120]}".strip())
+    return queries
+
+
 def fallback_outline(topic: str, n: int) -> dict:
     """Deterministic outline used when LLM outline generation fails."""
     pool = [
@@ -348,6 +371,7 @@ def fallback_outline(topic: str, n: int) -> dict:
             "heading": f"{i + 1}. {headings[s]}",
             "objective": pool[s]["objective"],
             "key_points": pool[s]["key_points"],
+            "queries": _default_section_queries(topic, headings[s], pool[s]["objective"]),
         }
         for i, s in enumerate(selected)
     ]
@@ -362,6 +386,7 @@ class OutlineSectionSpec(BaseModel):
     heading: str = Field(..., min_length=1, max_length=200)
     objective: str = Field(default="Develop this section thoroughly.", min_length=1, max_length=1000)
     key_points: list[str] = Field(default_factory=list)
+    queries: list[str] = Field(default_factory=list)
 
     @field_validator("heading", mode="before")
     @classmethod
@@ -384,6 +409,26 @@ class OutlineSectionSpec(BaseModel):
         if isinstance(value, (list, tuple)):
             return [str(point).strip() for point in value if str(point).strip()]
         return []
+
+    @field_validator("queries", mode="before")
+    @classmethod
+    def _coerce_queries(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            raw = [value]
+        elif isinstance(value, (list, tuple)):
+            raw = value
+        else:
+            raw = []
+        queries = []
+        seen = set()
+        for item in raw:
+            query = str(item).strip()[:200]
+            if query and query.lower() not in seen:
+                queries.append(query)
+                seen.add(query.lower())
+        return queries[:4]
 
 
 class OutlineSpec(BaseModel):
@@ -424,11 +469,13 @@ def normalize_outline(raw: Any, topic: str, settings: Settings) -> dict | None:
         cleaned = cleaned[: settings.max_sections]
     while len(cleaned) < settings.min_sections:
         idx = len(cleaned) + 1
+        heading = f"{idx}. Additional Considerations"
         cleaned.append(
             {
-                "heading": f"{idx}. Additional Considerations",
+                "heading": heading,
                 "objective": "Cover any remaining important aspects of the topic.",
                 "key_points": ["Notable nuances, edge cases, or secondary implications"],
+                "queries": _default_section_queries(topic, heading),
             }
         )
 
@@ -491,6 +538,246 @@ def plan_outline_node(state: ReportState, settings: Settings) -> dict:
 
     _say(f"outline: {outline['report_title']!r} ({len(outline['sections'])} sections)")
     return {"outline": outline, "sections": [], "usage": usage, "errors": errors}
+
+
+# ---------------------------------------------------------------------------
+# 2.5) Per-section retrieval packets (query decomposition + evidence packets)
+# ---------------------------------------------------------------------------
+
+
+def _section_query_list(topic: str, spec: dict, settings: Settings) -> list[str]:
+    raw = spec.get("queries") or []
+    if isinstance(raw, str):
+        raw = [raw]
+    queries = [str(q).strip()[:200] for q in raw if str(q).strip()]
+    if not queries:
+        queries = _default_section_queries(
+            topic, spec.get("heading") or "", spec.get("objective") or ""
+        )
+    return queries[: max(1, settings.section_retrieval_queries)]
+
+
+def _section_keywords(spec: dict) -> str:
+    heading = _strip_heading_number(str(spec.get("heading") or ""))
+    objective = str(spec.get("objective") or "").strip()
+    points = [str(p).strip() for p in (spec.get("key_points") or []) if str(p).strip()]
+    return " ".join(part for part in (heading, objective, " ".join(points)) if part)
+
+
+def _rank_sources_for_section(spec: dict, sources: list, limit: int) -> list[tuple[float, dict]]:
+    keywords = _section_keywords(spec)
+    keyword_set = set(content_tokens(keywords))
+    if not keyword_set:
+        return []
+    ranked: list[tuple[float, int, dict]] = []
+    for src in sources or []:
+        if not isinstance(src, dict) or not src.get("url"):
+            continue
+        text = " ".join(
+            [
+                str(src.get("title") or ""),
+                str(src.get("snippet") or ""),
+                str(src.get("evidence") or "")[:4000],
+            ]
+        )
+        source_tokens = set(content_tokens(text))
+        overlap = len(keyword_set & source_tokens) / len(keyword_set)
+        if overlap <= 0:
+            continue
+        read_state = str(src.get("read_state") or "discovered")
+        bonus = 0.15 if read_state == "retrieved" else 0.08 if read_state == "partial" else 0.0
+        ranked.append((overlap + bonus, int(src.get("id") or 0), src))
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    return [(score, src) for score, _, src in ranked[: max(1, int(limit))]]
+
+
+def build_section_packets(
+    outline_sections: list,
+    brief: str,
+    sources: list,
+    *,
+    budget: int,
+    source_limit: int = 5,
+) -> dict:
+    """Build a budgeted evidence packet for each outline section.
+
+    Packets select section-relevant sources, attach verbatim evidence quotes
+    (or snippets when only discovered), and include relevant brief extracts.
+    Every packet references the global [S#] ids so writers can cite while
+    drafting; packet content itself is deterministic and testable.
+    """
+    sections = list(outline_sections or [])
+    budget = max(300, int(budget or 4500))
+    brief_lines = [
+        re.sub(r"\s+", " ", line.strip())
+        for line in (brief or "").splitlines()
+        if line.strip()
+    ]
+    packets: dict[str, str] = {}
+    for idx, spec in enumerate(sections):
+        if not isinstance(spec, dict):
+            spec = {}
+        heading = str(spec.get("heading") or f"Section {idx + 1}")
+        objective = str(spec.get("objective") or "Develop this section thoroughly.")
+        points = [
+            str(p).strip() for p in (spec.get("key_points") or []) if str(p).strip()
+        ]
+        keywords = _section_keywords(spec)
+        keyword_set = set(content_tokens(keywords))
+        lines = [
+            f"## Section Evidence Packet: {heading}",
+            f"Objective: {objective}",
+            f"Key points: {'; '.join(points) or '(none)'}",
+            "",
+            "Relevant sources (cite inline with their [S#] ids):",
+        ]
+        used_chars = sum(len(line) + 1 for line in lines)
+
+        ranked = _rank_sources_for_section(spec, sources, source_limit)
+        for score, src in ranked:
+            source_id = int(src.get("id") or 0)
+            evidence = str(src.get("evidence") or "").strip()
+            snippet = str(src.get("snippet") or "").strip()
+            state = str(src.get("read_state") or "discovered")
+            quotes = (
+                select_evidence_quotes(evidence, keywords, limit=2, min_overlap=0.15)
+                if evidence
+                else []
+            )
+            entry = [
+                f"[S{source_id}] {str(src.get('title') or src.get('url') or '')} — "
+                f"{src.get('url') or ''} ({state})"
+            ]
+            if quotes:
+                for quote in quotes[:2]:
+                    if len(quote) > 400:
+                        quote = quote[:397].rstrip() + "..."
+                    entry.append(f'  Quote: "{quote}"')
+            elif snippet:
+                entry.append(f'  Snippet: "{snippet[:300]}"')
+            else:
+                entry.append("  (no evidence captured; do not cite as evidence)")
+            block = "\n".join(entry)
+            if used_chars + len(block) + 2 > budget:
+                break
+            lines.append(block)
+            lines.append("")
+            used_chars += len(block) + 2
+
+        relevant_lines: list[str] = []
+        if keyword_set:
+            scored = [
+                (len(keyword_set & set(content_tokens(line))), pos, line)
+                for pos, line in enumerate(brief_lines)
+            ]
+            scored = [item for item in scored if item[0] > 0]
+            scored.sort(key=lambda item: (-item[0], item[1]))
+            relevant_lines = [line for _, _, line in scored[:8]]
+        else:
+            relevant_lines = brief_lines[:8]
+        if relevant_lines:
+            lines.append("Relevant brief extracts:")
+            for line in relevant_lines:
+                clipped = line[:400]
+                if used_chars + len(clipped) + 3 > budget:
+                    break
+                lines.append(f"- {clipped}")
+                used_chars += len(clipped) + 3
+
+        packet = "\n".join(lines).rstrip()
+        if len(packet) > budget:
+            packet = packet[:budget].rstrip()
+        packets[str(idx)] = packet
+    return packets
+
+
+def retrieve_evidence_node(state: ReportState, settings: Settings) -> dict:
+    """Run section-specific retrieval and build per-section evidence packets.
+
+    The broad research brief is enriched with targeted web searches based on
+    each outline section's decomposed queries. Up to
+    ``section_retrieval_fetch_top`` new sources per section are fetched so their
+    verbatim page evidence is attached to the ledger. Retrieval failures are
+    recorded in ``state['errors']`` but never fail the pipeline.
+    """
+    outline = state.get("outline") or {}
+    sections = outline.get("sections") or []
+    topic = state.get("topic") or ""
+    brief = (state.get("research_brief") or "")[: settings.brief_char_budget]
+    registry = SourceRegistry.from_items(state.get("sources") or [])
+    errors: list[str] = []
+
+    if sections and settings.section_retrieval_enabled:
+        existing = registry.items()
+        fetched_urls = {
+            canonicalize_url(str(src.get("url") or ""))
+            for src in existing
+            if src.get("evidence")
+            and str(src.get("read_state") or "") in ("retrieved", "partial")
+        }
+        attempted_urls: set[str] = set()
+        for idx, spec in enumerate(sections):
+            queries = _section_query_list(topic, spec if isinstance(spec, dict) else {}, settings)
+            remaining_fetch = max(0, settings.section_retrieval_fetch_top)
+            for query in queries:
+                if not query:
+                    continue
+                _say(f"  retrieval section {idx + 1}: search {query!r}")
+                before_urls = {
+                    canonicalize_url(str(src.get("url") or ""))
+                    for src in registry.items()
+                }
+                try:
+                    search_web_query(query, settings, registry)
+                except Exception as exc:  # noqa: BLE001 - retrieval must not crash
+                    _note(
+                        errors,
+                        f"section {idx + 1} retrieval search failed: "
+                        f"{type(exc).__name__}: {str(exc)[:120]}",
+                    )
+                    continue
+                if remaining_fetch <= 0:
+                    continue
+                new_candidates = [
+                    src
+                    for src in registry.items()
+                    if canonicalize_url(str(src.get("url") or "")) not in before_urls
+                    and canonicalize_url(str(src.get("url") or "")) not in fetched_urls
+                    and canonicalize_url(str(src.get("url") or "")) not in attempted_urls
+                    and str(src.get("read_state") or "discovered") == "discovered"
+                ]
+                new_candidates.sort(key=lambda src: int(src.get("id") or 0))
+                for candidate in new_candidates[:remaining_fetch]:
+                    url = str(candidate.get("url") or "")
+                    if not url:
+                        continue
+                    attempted_urls.add(canonicalize_url(url))
+                    _say(f"  retrieval section {idx + 1}: fetch {url}")
+                    try:
+                        fetch_web_page(url, settings, registry)
+                        fetched_urls.add(canonicalize_url(url))
+                    except Exception as exc:  # noqa: BLE001
+                        _note(
+                            errors,
+                            f"section {idx + 1} retrieval fetch failed: "
+                            f"{type(exc).__name__}: {str(exc)[:120]}",
+                        )
+                    remaining_fetch -= 1
+                    if remaining_fetch <= 0:
+                        break
+
+    sources = registry.items()
+    packets = build_section_packets(
+        sections,
+        brief,
+        sources,
+        budget=settings.section_packet_char_budget,
+        source_limit=settings.section_packet_source_limit,
+    )
+    _say(
+        f"built {len(packets)} section evidence packets ({len(sources)} sources)"
+    )
+    return {"section_packets": packets, "sources": sources, "errors": errors}
 
 
 # ---------------------------------------------------------------------------
@@ -636,6 +923,7 @@ def write_section_node(
     total = int(state.get("total", idx + 1))
 
     body = ""
+    packet = state.get("packet") or state.get("brief") or ""
     if semaphore is not None:
         semaphore.acquire()
     try:
@@ -650,6 +938,7 @@ def write_section_node(
             brief,
             word_min,
             word_max,
+            packet=packet,
         )
         resp = llm.invoke(
             [

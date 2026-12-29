@@ -50,6 +50,7 @@ class TestGraphStructure:
             for name in (
                 "research",
                 "plan_outline",
+                "retrieve_evidence",
                 "write_section",
                 "synthesize_summary",
                 "compile_report",

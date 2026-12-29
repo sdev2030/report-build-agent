@@ -1,17 +1,19 @@
 """Graph wiring: build the report-generation LangGraph pipeline.
 
-    START -> research -> plan_outline --fan-out--> write_section (x N, parallel
-            Send tasks) -> synthesize_summary -> compile_report ->
-            persist_report -> END
+    START -> research -> plan_outline -> retrieve_evidence --fan-out-->
+            write_section (x N, parallel Send tasks) -> synthesize_summary ->
+            compile_report -> persist_report -> END
 
-`research` internally runs a ReAct sub-agent (LLM + web tools). Section
-writing is parallel: `route_after_outline` returns one `Send` task per
-outline section; all tasks run concurrently (capped by an optional
-`threading.Semaphore`), each task merges its section into the shared
-`sections` channel via the `operator.add` reducer, and the downstream edge
-to `synthesize_summary` fires exactly once after every task completes.
-Outline order is restored at render time via `report.order_sections`
-(each section carries its outline `index`).
+`research` internally runs a ReAct sub-agent (LLM + web tools). The outline
+decomposes each section into retrieval queries; `retrieve_evidence` enriches
+the source ledger and builds a grounded evidence packet per section. Section
+writing is parallel: `route_after_outline` returns one `Send` task per outline
+section carrying its packet; all tasks run concurrently (capped by an optional
+`threading.Semaphore`), each task merges its section into the shared `sections`
+channel via the index-aware reducer, and the downstream edge to
+`synthesize_summary` fires exactly once after every task completes. Outline
+order is restored at render time via `report.order_sections` (each section
+carries its outline `index`).
 
 An optional `persist_report` node stores the finished report in SQLite
 (best effort; failures are recorded in `state["errors"]`, never fatal).
@@ -34,6 +36,7 @@ from .nodes import (
     persist_report_node,
     plan_outline_node,
     research_node,
+    retrieve_evidence_node,
     synthesize_summary_node,
     write_section_node,
 )
@@ -64,11 +67,13 @@ def route_after_outline(state: ReportState, settings: Settings):
     topic = state.get("topic", "")
     title = outline.get("report_title") or topic
     brief = (state.get("research_brief") or "")[: settings.brief_char_budget]
+    packets = state.get("section_packets") or {}
     word_min, word_max = settings.section_words
     headings = [str(s.get("heading") or "") for s in sections]
 
     sends = []
     for i, spec in enumerate(sections):
+        packet = packets.get(str(i)) or packets.get(i) or brief
         sends.append(
             Send(
                 "write_section",
@@ -80,6 +85,7 @@ def route_after_outline(state: ReportState, settings: Settings):
                     "spec": dict(spec),
                     "other_headings": [h for j, h in enumerate(headings) if j != i],
                     "brief": brief,
+                    "packet": packet,
                     "word_min": word_min,
                     "word_max": word_max,
                     "sources": state.get("sources") or [],
@@ -119,10 +125,15 @@ def build_report_graph(settings: Settings, *, interactive: bool = False):
     graph.add_node("compile_report", partial(compile_report_node, settings=settings))
     graph.add_node("persist_report", partial(persist_report_node, settings=settings))
 
+    graph.add_node(
+        "retrieve_evidence",
+        partial(retrieve_evidence_node, settings=settings),
+    )
     graph.add_edge(START, "research")
     graph.add_edge("research", "plan_outline")
+    graph.add_edge("plan_outline", "retrieve_evidence")
     graph.add_conditional_edges(
-        "plan_outline",
+        "retrieve_evidence",
         partial(route_after_outline, settings=settings),
         ["write_section", "synthesize_summary"],
     )

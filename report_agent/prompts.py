@@ -68,7 +68,24 @@ Required brief format:
 - 2-4 sentences on reliability and gaps."""
 
 
+def decompose_research_queries(topic: str) -> list[str]:
+    """Deterministic query decomposition across research angles.
+
+    Gives the ReAct agent a focused starting plan instead of one broad query;
+    the agent is still free to refine/adapt queries as it observes results.
+    """
+    topic = (topic or "").strip() or "the report topic"
+    return [
+        f"{topic} overview definition background",
+        f"{topic} latest developments 2025",
+        f"{topic} market data statistics key players",
+        f"{topic} challenges risks criticisms limitations",
+        f"{topic} future outlook trends",
+    ]
+
+
 def research_task(topic: str) -> str:
+    queries = "\n".join(f"- {q}" for q in decompose_research_queries(topic))
     return f"""\
 Research the following topic for a professional report:
 
@@ -76,7 +93,10 @@ Research the following topic for a professional report:
 
 Cover: what it is, why it matters, current state, key players/trends, \
 concrete numbers, challenges/risks, and the likely direction of travel. \
-Begin by searching for authoritative overviews, then drill into specifics."""
+Begin by searching for authoritative overviews, then drill into specifics.
+
+Planned research queries (starting points; refine and adapt based on results):
+{queries}"""
 
 
 # ---------------------------------------------------------------------------
@@ -107,7 +127,8 @@ Return ONLY valid JSON, exactly in this shape:
     {{
       "heading": "<numbered heading, e.g. '2. How X Works'>",
       "objective": "<one sentence: what this section must accomplish>",
-      "key_points": ["<3-6 concrete points to cover>"]
+      "key_points": ["<3-6 concrete points to cover>"],
+      "queries": ["<1-3 focused web search queries for this section>"]
     }}
   ]
 }}
@@ -119,6 +140,8 @@ challenges, risks, and future outlook.
 - Headings: specific, parallel in style, non-overlapping.
 - key_points must be concrete enough that a writer can expand each one into a \
 solid paragraph without any further research.
+- queries must be focused web search queries a retrieval step can use to find \
+section-specific evidence (entities, figures, comparisons, risks).
 - Ground the outline in the brief where possible (specific names, numbers, trends)."""
 
 
@@ -144,6 +167,7 @@ def section_prompt(
     brief: str,
     word_min: int,
     word_max: int,
+    packet: str = "",
 ) -> str:
     key_points = "\n".join(
         f"- {p}" for p in (section.get("key_points") or ["(no key points listed)"])
@@ -151,6 +175,7 @@ def section_prompt(
     others = "\n".join(f"- {h}" for h in other_headings) or "(none)"
     heading = section.get("heading", f"Section {index + 1}")
     objective = section.get("objective", "Develop this section thoroughly.")
+    evidence = packet.strip() or brief.strip()
 
     return f"""\
 Write section {index + 1} of {total} for a professional report titled \
@@ -167,10 +192,11 @@ parallel; for continuity only — do NOT repeat their content or introduce
 material that belongs to them):
 {others}
 
-Research brief (ground your writing in it; when a claim comes from a source, \
-cite it inline as [S#] using the ids in the brief):
+Section evidence packet (ground every claim in this packet; cite inline as \
+[S#] using the source ids shown; mark claims not supported by packet evidence \
+as [unverified] and never invent statistics or citations):
 ---
-{brief}
+{evidence}
 ---
 
 Writing requirements:
@@ -179,8 +205,8 @@ Writing requirements:
 lists where they genuinely improve readability.
 - Specific, factual, professional; no filler, no marketing tone, no hedging \
 stacks.
-- If the brief is thin for this section, write from reliable general knowledge \
-and avoid inventing statistics or citations.
+- If the packet is thin for this section, write from reliable general knowledge, \
+mark unsupported claims [unverified], and avoid inventing statistics or citations.
 - Output ONLY the section body in markdown."""
 
 

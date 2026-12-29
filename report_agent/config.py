@@ -157,6 +157,22 @@ class Settings:
     section_max_parallel: int = field(
         default_factory=lambda: _env_int("SECTION_MAX_PARALLEL", 0)
     )
+    # --- per-section retrieval packets (SOTA research planning) ------------
+    section_retrieval_enabled: bool = field(
+        default_factory=lambda: _env_bool("SECTION_RETRIEVAL_ENABLED", True)
+    )
+    section_retrieval_queries: int = field(
+        default_factory=lambda: _env_int("SECTION_RETRIEVAL_QUERIES", 2)
+    )
+    section_retrieval_fetch_top: int = field(
+        default_factory=lambda: _env_int("SECTION_RETRIEVAL_FETCH_TOP", 1)
+    )
+    section_packet_char_budget: int = field(
+        default_factory=lambda: _env_int("SECTION_PACKET_CHAR_BUDGET", 4500)
+    )
+    section_packet_source_limit: int = field(
+        default_factory=lambda: _env_int("SECTION_PACKET_SOURCE_LIMIT", 5)
+    )
 
     # --- per-section critic / retry (optional quality gate) -----------------
     # When enabled, each written section is scored by a cheap LLM critic and,
@@ -251,6 +267,10 @@ class Settings:
         else:
             self.section_words = (350, 600)
         self.section_max_parallel = _clamp_int(self.section_max_parallel, 0)
+        self.section_retrieval_queries = _clamp_int(self.section_retrieval_queries, 1)
+        self.section_retrieval_fetch_top = _clamp_int(self.section_retrieval_fetch_top, 0)
+        self.section_packet_char_budget = _clamp_int(self.section_packet_char_budget, 300)
+        self.section_packet_source_limit = _clamp_int(self.section_packet_source_limit, 1)
 
         self.critic_min_score = _clamp_float(self.critic_min_score, 0.0, 10.0)
         self.critic_max_tokens = _clamp_int(self.critic_max_tokens, 1)

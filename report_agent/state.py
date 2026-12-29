@@ -63,6 +63,7 @@ class OutlineSection(TypedDict, total=False):
     heading: str
     objective: str
     key_points: list[str]
+    queries: list[str]
 
 
 class Outline(TypedDict, total=False):
@@ -101,6 +102,7 @@ class ReportState(TypedDict, total=False):
     output_paths: Annotated[list[str], operator.add]
     report_id: int  # database row id once persisted (absent when disabled)
     claim_audit: dict  # deterministic claim/evidence grounding audit
+    section_packets: dict  # per-section evidence packets keyed by section index
     # diagnostics (append-only)
     errors: Annotated[list[str], operator.add]
     # cumulative LLM token usage across all nodes/tasks

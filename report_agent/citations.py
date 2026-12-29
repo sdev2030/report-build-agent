@@ -330,6 +330,30 @@ def _evidence_sentences(evidence: str) -> list[str]:
     return candidates
 
 
+def content_tokens(text: str) -> list[str]:
+    """Public content-token helper shared by packet relevance and grounding."""
+    return _content_tokens(text)
+
+
+def select_evidence_quotes(
+    text: str, keywords: str, *, limit: int = 2, min_overlap: float = 0.15
+) -> list[str]:
+    """Pick up to *limit* verbatim evidence sentences most relevant to keywords."""
+    keyword_tokens = set(_content_tokens(keywords))
+    scored: list[tuple[float, int, str]] = []
+    for sentence in _evidence_sentences(text):
+        if keyword_tokens:
+            sentence_tokens = set(_content_tokens(sentence))
+            overlap = len(keyword_tokens & sentence_tokens) / len(keyword_tokens)
+            if overlap < min_overlap:
+                continue
+        else:
+            overlap = 0.0
+        scored.append((overlap, len(_WORD_RE.findall(sentence)), sentence))
+    scored.sort(key=lambda item: (-item[0], -item[1]))
+    return [sentence for _, _, sentence in scored[: max(1, int(limit))]]
+
+
 def find_supporting_quote(
     claim: str, evidence: str, min_overlap: float = 0.45
 ) -> str | None:

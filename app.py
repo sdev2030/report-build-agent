@@ -48,6 +48,7 @@ _INDEX_HTML = Path(__file__).resolve().parent / "index.html"
 PHASES = {
     "research": "research",
     "plan_outline": "outline",
+    "retrieve_evidence": "retrieval",
     "write_section": "sections",
     "human_review": "review",
     "synthesize_summary": "summary",

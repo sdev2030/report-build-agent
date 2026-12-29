@@ -16,22 +16,24 @@ from .config import Settings
 from .graph import build_report_graph
 
 _PHASES_NON_INTERACTIVE = {
-    "research": "[1/6] RESEARCH - ReAct agent with web tools",
-    "plan_outline": "[2/6] OUTLINE",
-    "write_section": "[3/6] SECTIONS (written in parallel)",
-    "synthesize_summary": "[4/6] EXECUTIVE SUMMARY",
-    "compile_report": "[5/6] COMPILE & WRITE FILES",
-    "persist_report": "[6/6] PERSIST (database)",
+    "research": "[1/7] RESEARCH - ReAct agent with web tools",
+    "plan_outline": "[2/7] OUTLINE",
+    "retrieve_evidence": "[3/7] RETRIEVAL - section queries + evidence packets",
+    "write_section": "[4/7] SECTIONS (written in parallel)",
+    "synthesize_summary": "[5/7] EXECUTIVE SUMMARY",
+    "compile_report": "[6/7] COMPILE & WRITE FILES",
+    "persist_report": "[7/7] PERSIST (database)",
 }
 
 _PHASES_INTERACTIVE = {
-    "research": "[1/7] RESEARCH   - ReAct agent with web tools",
-    "plan_outline": "[2/7] OUTLINE    - planning section structure",
-    "write_section": "[3/7] SECTIONS   - writing sections (parallel)",
-    "human_review": "[4/7] REVIEW     - human review (interactive)",
-    "synthesize_summary": "[5/7] SUMMARY    - writing executive summary",
-    "compile_report": "[6/7] COMPILE    - assembling final report",
-    "persist_report": "[7/7] PERSIST    - saving to database",
+    "research": "[1/8] RESEARCH   - ReAct agent with web tools",
+    "plan_outline": "[2/8] OUTLINE    - planning section structure",
+    "retrieve_evidence": "[3/8] RETRIEVAL  - section evidence packets",
+    "write_section": "[4/8] SECTIONS   - writing sections (parallel)",
+    "human_review": "[5/8] REVIEW     - human review (interactive)",
+    "synthesize_summary": "[6/8] SUMMARY    - writing executive summary",
+    "compile_report": "[7/8] COMPILE    - assembling final report",
+    "persist_report": "[8/8] PERSIST    - saving to database",
 }
 
 
