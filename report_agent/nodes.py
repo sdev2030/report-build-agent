@@ -1105,6 +1105,407 @@ def synthesize_summary_node(state: ReportState, settings: Settings) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 4.5) Report-level evaluator + bounded revision loop (SOTA quality gate)
+# ---------------------------------------------------------------------------
+
+
+def _deterministic_evaluation(
+    audit: dict, sections: list[dict], settings: Settings
+) -> dict:
+    """Deterministic fallback evaluation derived from the claim audit."""
+    metrics = audit.get("metrics") or {}
+    coverage = float(metrics.get("citation_coverage", 1.0) or 0.0)
+    support = float(metrics.get("supported_cited_ratio", 0.0) or 0.0)
+    orphans = int(metrics.get("orphan_citations", 0) or 0)
+    score = round(
+        10.0
+        * (
+            0.45 * coverage
+            + 0.35 * support
+            + 0.20 * (0.0 if orphans else 1.0)
+        ),
+        2,
+    )
+    issues = list(audit.get("issues") or [])
+    claims = audit.get("claims") or []
+    bad_by_heading: dict[str, int] = {}
+    for claim in claims:
+        if claim.get("status") in ("unverified", "uncited"):
+            heading = str(claim.get("section") or "")
+            bad_by_heading[heading] = bad_by_heading.get(heading, 0) + 1
+    flagged: list[int] = []
+    for pos, sec in enumerate(sections):
+        heading = str(sec.get("heading") or f"Section {pos + 1}")
+        if bad_by_heading.get(heading, 0) > 0:
+            flagged.append(pos)
+    flagged = flagged[: settings.evaluator_max_sections_to_revise]
+    suggestions = ""
+    if metrics.get("citation_coverage", 1.0) < settings.citation_min_coverage:
+        suggestions = (
+            f"Increase citation coverage to at least {settings.citation_min_coverage:.0%} "
+            "and cite retrieved evidence."
+        )
+    elif metrics.get("supported_cited_ratio", 0.0) < 1.0:
+        suggestions = (
+            "Replace unsupported claims with claims backed by verbatim evidence "
+            "quotes from retrieved sources, or mark them [unverified]."
+        )
+    if not suggestions and issues:
+        suggestions = "Address the deterministic claim/evidence audit issues."
+    return {
+        "score": score,
+        "issues": issues,
+        "revise_sections": flagged,
+        "suggestions": suggestions,
+    }
+
+
+def _format_audit_summary(audit: dict) -> str:
+    metrics = audit.get("metrics") or {}
+    lines = [
+        f"citation_coverage={float(metrics.get('citation_coverage', 0.0) or 0.0):.0%}",
+        f"evidence_coverage={float(metrics.get('evidence_coverage', 0.0) or 0.0):.0%}",
+        f"supported_cited_ratio={float(metrics.get('supported_cited_ratio', 0.0) or 0.0):.0%}",
+        f"prose_sentences={metrics.get('prose_sentences', 0)} "
+        f"cited={metrics.get('cited_sentences', 0)} "
+        f"supported={metrics.get('supported_sentences', 0)} "
+        f"orphan_citations={metrics.get('orphan_citations', 0)}",
+    ]
+    issues = [str(i) for i in (audit.get("issues") or []) if str(i).strip()]
+    if issues:
+        lines.append("Audit issues:")
+        lines.extend(f"- {issue[:220]}" for issue in issues[:20])
+    claims = audit.get("claims") or []
+    unsupported = [
+        f"{c.get('section')}: {c.get('claim')[:140]}"
+        for c in claims
+        if c.get("status") in ("unverified", "uncited")
+    ]
+    if unsupported:
+        lines.append("Unsupported/uncited claim samples:")
+        lines.extend(f"- {sample}" for sample in unsupported[:10])
+    return "\n".join(lines)
+
+
+def _parse_evaluator_response(raw: Any, section_count: int, settings: Settings) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    try:
+        score = float(raw.get("score"))
+    except (TypeError, ValueError):
+        return None
+    score = max(0.0, min(10.0, score))
+    issues = raw.get("issues") or []
+    if not isinstance(issues, list):
+        issues = [str(issues)]
+    issues = [str(issue).strip() for issue in issues if str(issue).strip()][:10]
+    suggestions = str(raw.get("suggestions") or "").strip()
+    raw_flags = raw.get("revise_sections") or []
+    if not isinstance(raw_flags, list):
+        raw_flags = [raw_flags]
+    flags: list[int] = []
+    for item in raw_flags:
+        try:
+            idx = int(item)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= idx < section_count and idx not in flags:
+            flags.append(idx)
+    flags = flags[: settings.evaluator_max_sections_to_revise]
+    return {
+        "score": round(score, 2),
+        "issues": issues,
+        "revise_sections": flags,
+        "suggestions": suggestions,
+    }
+
+
+def evaluate_report_node(state: ReportState, settings: Settings) -> dict:
+    """Evaluate the complete report and flag sections for bounded revision.
+
+    Combines deterministic claim/evidence metrics with an LLM report-level
+    rubric score. The deterministic audit caps the score so grounding failures
+    cannot be masked by a high LLM score. Falls back to deterministic scoring
+    when the evaluator LLM fails or returns invalid JSON.
+    """
+    errors: list[str] = []
+    usage: dict = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    sections = order_sections(state.get("sections") or [])
+    outline = state.get("outline") or {}
+    topic = state.get("topic", "")
+    title = outline.get("report_title") or topic
+    summary = state.get("summary") or ""
+    sources = state.get("sources") or []
+    rounds = int(state.get("revision_rounds") or 0)
+
+    audit = verify_claims(
+        sections,
+        sources,
+        min_coverage=settings.citation_min_coverage,
+        require_source_evidence=settings.require_source_evidence,
+        min_overlap=settings.evidence_min_overlap,
+    )
+    deterministic = _deterministic_evaluation(audit, sections, settings)
+    det_score = float(deterministic["score"])
+    det_issues = list(deterministic["issues"])
+    det_flags = list(deterministic["revise_sections"])
+    det_suggestions = str(deterministic["suggestions"])
+
+    if not settings.evaluator_enabled:
+        evaluation = {
+            "enabled": False,
+            "status": "disabled",
+            "score": det_score,
+            "deterministic_score": det_score,
+            "llm_score": None,
+            "min_score": settings.evaluator_min_score,
+            "issues": det_issues,
+            "suggestions": det_suggestions,
+            "revise_sections": [],
+            "revision_rounds": rounds,
+            "metrics": audit.get("metrics") or {},
+        }
+        return {"report_evaluation": evaluation, "claim_audit": audit, "usage": usage, "errors": errors}
+
+    llm_score: float | None = None
+    llm_issues: list[str] = []
+    llm_flags: list[int] = []
+    llm_suggestions = ""
+    status = "llm"
+    try:
+        overview = _build_summary_digest(
+            sections, outline, settings.summary_digest_char_budget
+        )
+        audit_summary = _format_audit_summary(audit)
+        llm = get_llm_with_fallback(
+            settings, temperature=0.0, max_tokens=settings.evaluator_max_tokens
+        )
+        resp = llm.invoke(
+            [
+                SystemMessage(prompts.REPORT_EVALUATOR_SYSTEM),
+                HumanMessage(
+                    prompts.report_evaluator_prompt(
+                        topic, title, overview, summary, audit_summary
+                    )
+                ),
+            ]
+        )
+        _add_usage(usage, _usage_of(resp))
+        parsed = extract_json(content_text(resp))
+        parsed_eval = _parse_evaluator_response(parsed, len(sections), settings)
+        if parsed_eval is None:
+            status = "fallback"
+            _note(errors, "report evaluator returned invalid JSON; using deterministic score")
+        else:
+            llm_score = float(parsed_eval["score"])
+            llm_issues = list(parsed_eval["issues"])
+            llm_flags = list(parsed_eval["revise_sections"])
+            llm_suggestions = str(parsed_eval["suggestions"])
+    except Exception as exc:  # noqa: BLE001 - evaluator degrades to deterministic
+        status = "fallback"
+        _note(
+            errors,
+            f"report evaluator failed: {type(exc).__name__}: {str(exc)[:160]}",
+        )
+
+    final_score = min(llm_score, det_score) if llm_score is not None else det_score
+    combined_issues: list[str] = []
+    seen: set[str] = set()
+    for issue in det_issues + llm_issues:
+        text = str(issue).strip()
+        if text and text not in seen:
+            combined_issues.append(text)
+            seen.add(text)
+    flags: list[int] = []
+    for idx in det_flags + llm_flags:
+        if 0 <= idx < len(sections) and idx not in flags:
+            flags.append(idx)
+    flags = flags[: settings.evaluator_max_sections_to_revise]
+    suggestions = llm_suggestions or det_suggestions
+    evaluation = {
+        "enabled": True,
+        "status": status,
+        "score": round(float(final_score), 2),
+        "deterministic_score": det_score,
+        "llm_score": llm_score,
+        "min_score": settings.evaluator_min_score,
+        "issues": combined_issues,
+        "suggestions": suggestions,
+        "revise_sections": flags,
+        "revision_rounds": rounds,
+        "metrics": audit.get("metrics") or {},
+    }
+    if (
+        evaluation["score"] < settings.evaluator_min_score
+        and flags
+        and rounds < settings.evaluator_max_revision_rounds
+    ):
+        _say(
+            f"report evaluator score {evaluation['score']:.2f} < "
+            f"{settings.evaluator_min_score:.2f}; revising section(s) {flags}"
+        )
+    else:
+        _say(f"report evaluator score {evaluation['score']:.2f}")
+    return {
+        "report_evaluation": evaluation,
+        "claim_audit": audit,
+        "usage": usage,
+        "errors": errors,
+    }
+
+
+def _validate_revised_body(
+    body: str,
+    heading: str,
+    word_min: int,
+    word_max: int,
+    sources: list,
+    errors: list,
+    idx: int,
+) -> bool:
+    if len(body) < 120:
+        _note(errors, f"section {idx + 1} revision rejected: body too short ({len(body)} chars)")
+        return False
+    words = len(body.split())
+    min_words = max(1, int(word_min * 0.8))
+    max_words = max(min_words, int(word_max * 1.2))
+    if not (min_words <= words <= max_words):
+        _note(
+            errors,
+            f"section {idx + 1} revision rejected: {words} words outside "
+            f"{min_words}-{max_words} budget",
+        )
+        return False
+    cit_issues = [
+        issue
+        for issue in validate_citations(
+            [{"heading": heading, "body": body}], sources
+        )
+        if issue.startswith("error:")
+    ]
+    if cit_issues:
+        _note(errors, f"section {idx + 1} revision rejected: {cit_issues[0]}")
+        return False
+    return True
+
+
+def revise_report_sections_node(state: ReportState, settings: Settings) -> dict:
+    """Rewrite flagged sections from evaluator feedback; bounded by evaluator settings."""
+    errors: list[str] = []
+    usage: dict = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    sections = order_sections(state.get("sections") or [])
+    outline = state.get("outline") or {}
+    specs = outline.get("sections") or []
+    packets = state.get("section_packets") or {}
+    brief = (state.get("research_brief") or "")[: settings.brief_char_budget]
+    sources = state.get("sources") or []
+    topic = state.get("topic", "")
+    title = outline.get("report_title") or topic
+    evaluation = state.get("report_evaluation") or {}
+    rounds = int(state.get("revision_rounds") or 0)
+    audit = state.get("claim_audit") or {}
+
+    targets: list[int] = []
+    for raw in evaluation.get("revise_sections") or []:
+        try:
+            idx = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= idx < len(sections) and idx not in targets:
+            targets.append(idx)
+    targets = targets[: settings.evaluator_max_sections_to_revise]
+
+    issues = evaluation.get("issues") or []
+    base_feedback = str(evaluation.get("suggestions") or "").strip()
+    if not base_feedback:
+        base_feedback = "; ".join(str(i) for i in issues[:5]) or (
+            "Improve grounding, coverage of the key points, and coherence."
+        )
+
+    updated = [dict(sec) for sec in sections]
+    word_min, word_max = settings.section_words
+    revised_count = 0
+    if targets:
+        llm = get_llm_with_fallback(
+            settings, max_tokens=settings.section_max_tokens
+        )
+        claims = audit.get("claims") or []
+        for idx in targets:
+            sec = updated[idx]
+            heading = str(sec.get("heading") or f"Section {idx + 1}")
+            raw_spec = specs[idx] if idx < len(specs) else {}
+            spec = dict(raw_spec) if isinstance(raw_spec, dict) else {"heading": heading}
+            spec.setdefault("heading", heading)
+            packet = packets.get(str(idx)) or packets.get(idx) or brief
+            others = [
+                str(s.get("heading") or "")
+                for pos, s in enumerate(specs)
+                if pos != idx and isinstance(s, dict)
+            ]
+            bad_claims = [
+                str(c.get("claim") or "")[:160]
+                for c in claims
+                if str(c.get("section") or "") == heading
+                and c.get("status") in ("unverified", "uncited")
+            ]
+            feedback = base_feedback
+            if bad_claims:
+                feedback += (
+                    " Unsupported/uncited claims to fix: "
+                    + "; ".join(bad_claims[:3])
+                )
+            prompt = prompts.section_revision_prompt(
+                topic,
+                title,
+                idx,
+                len(updated),
+                spec,
+                others,
+                packet,
+                str(sec.get("body") or ""),
+                feedback,
+                word_min=word_min,
+                word_max=word_max,
+            )
+            try:
+                _say(f"revising section {idx + 1}: {heading}")
+                resp = llm.invoke(
+                    [
+                        SystemMessage(prompts.REVISER_SYSTEM),
+                        HumanMessage(prompt),
+                    ]
+                )
+                _add_usage(usage, _usage_of(resp))
+                new_body = _clean_section_body(content_text(resp), heading)
+                if _validate_revised_body(
+                    new_body,
+                    heading,
+                    word_min,
+                    word_max,
+                    sources,
+                    errors,
+                    idx,
+                ):
+                    updated[idx] = {**sec, "body": new_body}
+                    revised_count += 1
+            except Exception as exc:  # noqa: BLE001 - revision must not crash
+                _note(
+                    errors,
+                    f"section {idx + 1} revision failed: "
+                    f"{type(exc).__name__}: {str(exc)[:120]}",
+                )
+    _say(
+        f"revision round {rounds + 1}: {revised_count} section(s) revised"
+    )
+    return {
+        "sections": updated,
+        "usage": usage,
+        "errors": errors,
+        "revision_rounds": rounds + 1,
+    }
+
+
+# ---------------------------------------------------------------------------
 # 5) Compile (deterministic)
 # ---------------------------------------------------------------------------
 

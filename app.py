@@ -52,6 +52,8 @@ PHASES = {
     "write_section": "sections",
     "human_review": "review",
     "synthesize_summary": "summary",
+    "evaluate_report": "evaluate",
+    "revise_sections": "revise",
     "compile_report": "compile",
     "persist_report": "persist",
 }

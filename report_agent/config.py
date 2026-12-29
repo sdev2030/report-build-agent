@@ -183,6 +183,23 @@ class Settings:
     critic_min_score: float = field(default_factory=lambda: _env_float("CRITIC_MIN_SCORE", 5.0))
     critic_max_tokens: int = field(default_factory=lambda: _env_int("CRITIC_MAX_TOKENS", 512))
 
+    # --- report-level evaluator / bounded revision loop --------------------
+    evaluator_enabled: bool = field(
+        default_factory=lambda: _env_bool("REPORT_ENABLE_EVALUATOR", True)
+    )
+    evaluator_min_score: float = field(
+        default_factory=lambda: _env_float("EVALUATOR_MIN_SCORE", 7.0)
+    )
+    evaluator_max_tokens: int = field(
+        default_factory=lambda: _env_int("EVALUATOR_MAX_TOKENS", 768)
+    )
+    evaluator_max_revision_rounds: int = field(
+        default_factory=lambda: _env_int("EVALUATOR_MAX_REVISION_ROUNDS", 1)
+    )
+    evaluator_max_sections_to_revise: int = field(
+        default_factory=lambda: _env_int("EVALUATOR_MAX_SECTIONS_TO_REVISE", 3)
+    )
+
     # --- output ------------------------------------------------------------
     out_dir: str = field(default_factory=lambda: _env("REPORT_OUT_DIR", "reports"))
     also_html: bool = field(default_factory=lambda: _env_bool("REPORT_HTML", True))
@@ -274,6 +291,14 @@ class Settings:
 
         self.critic_min_score = _clamp_float(self.critic_min_score, 0.0, 10.0)
         self.critic_max_tokens = _clamp_int(self.critic_max_tokens, 1)
+        self.evaluator_min_score = _clamp_float(self.evaluator_min_score, 0.0, 10.0)
+        self.evaluator_max_tokens = _clamp_int(self.evaluator_max_tokens, 1)
+        self.evaluator_max_revision_rounds = _clamp_int(
+            self.evaluator_max_revision_rounds, 0
+        )
+        self.evaluator_max_sections_to_revise = _clamp_int(
+            self.evaluator_max_sections_to_revise, 1
+        )
 
         self.out_dir = (self.out_dir or "reports").strip() or "reports"
         self.db_path = (self.db_path or "").strip()

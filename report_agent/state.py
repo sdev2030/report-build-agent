@@ -103,6 +103,8 @@ class ReportState(TypedDict, total=False):
     report_id: int  # database row id once persisted (absent when disabled)
     claim_audit: dict  # deterministic claim/evidence grounding audit
     section_packets: dict  # per-section evidence packets keyed by section index
+    report_evaluation: dict  # report-level evaluator result
+    revision_rounds: int  # bounded revision rounds completed
     # diagnostics (append-only)
     errors: Annotated[list[str], operator.add]
     # cumulative LLM token usage across all nodes/tasks

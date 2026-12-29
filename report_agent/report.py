@@ -135,6 +135,15 @@ def render_markdown(state: ReportState, settings: Settings) -> str:
             f"{usage.get('completion_tokens', 0):,} completion = "
             f"{total_tokens:,} total tokens*"
         )
+    evaluation = state.get("report_evaluation") or {}
+    if evaluation.get("enabled"):
+        score = float(evaluation.get("score", 0.0) or 0.0)
+        min_score = float(evaluation.get("min_score", 0.0) or 0.0)
+        rounds = int(state.get("revision_rounds") or evaluation.get("revision_rounds") or 0)
+        lines.append(
+            f"*Quality evaluation: {score:.2f}/10 (target >= {min_score:.2f}; "
+            f"revision rounds: {rounds})*"
+        )
     return "\n".join(lines)
 
 

@@ -52,6 +52,8 @@ class TestGraphStructure:
                 "plan_outline",
                 "retrieve_evidence",
                 "write_section",
+                "evaluate_report",
+                "revise_sections",
                 "synthesize_summary",
                 "compile_report",
                 "persist_report",

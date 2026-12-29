@@ -1,0 +1,351 @@
+"""Hermetic tests for report-level evaluator and bounded revision loop."""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock, patch
+
+from langchain_core.messages import HumanMessage
+
+from report_agent import nodes
+from report_agent.config import Settings
+from report_agent.graph import build_report_graph, route_after_evaluation
+from report_agent.report import render_markdown
+
+
+class FakeResp:
+    def __init__(self, content: str, usage: dict | None = None):
+        self.content = content
+        self.usage_metadata = usage or {}
+
+
+def _settings(**overrides) -> Settings:
+    s = Settings()
+    s.db_path = ""
+    s.evaluator_enabled = True
+    for key, value in overrides.items():
+        setattr(s, key, value)
+    return s
+
+
+SUPPORTED_SOURCES = [
+    {
+        "id": 1,
+        "title": "Quantum source",
+        "url": "https://example.com/q",
+        "snippet": "",
+        "read_state": "retrieved",
+        "evidence": "Quantum processors reached 100 qubits in 2025.",
+    }
+]
+
+
+def _supported_sections():
+    return [
+        {
+            "heading": "1. Quantum processors",
+            "body": "Quantum processors reached 100 qubits in 2025 [S1].",
+            "index": 0,
+        }
+    ]
+
+
+def _uncited_sections():
+    return [
+        {
+            "heading": "1. Quantum processors",
+            "body": "This paragraph contains uncited prose about quantum processors without citations.",
+            "index": 0,
+        },
+        {
+            "heading": "2. Outlook",
+            "body": "This paragraph contains uncited outlook prose without citations.",
+            "index": 1,
+        },
+    ]
+
+
+def test_evaluator_settings_clamped():
+    s = Settings(
+        evaluator_min_score=99,
+        evaluator_max_tokens=0,
+        evaluator_max_revision_rounds=-2,
+        evaluator_max_sections_to_revise=0,
+    )
+    assert s.evaluator_min_score == 10.0
+    assert s.evaluator_max_tokens == 1
+    assert s.evaluator_max_revision_rounds == 0
+    assert s.evaluator_max_sections_to_revise == 1
+
+
+def test_evaluator_llm_high_score_clean_report():
+    settings = _settings()
+    fake_llm = MagicMock()
+    fake_llm.invoke.return_value = FakeResp(
+        '{"score": 9.0, "issues": [], "revise_sections": [], "suggestions": ""}',
+        {"input_tokens": 20, "output_tokens": 10, "total_tokens": 30},
+    )
+    state = {
+        "topic": "quantum",
+        "outline": {"report_title": "Quantum Report", "sections": []},
+        "sections": _supported_sections(),
+        "summary": "summary",
+        "sources": SUPPORTED_SOURCES,
+    }
+    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+        out = nodes.evaluate_report_node(state, settings)
+    ev = out["report_evaluation"]
+    assert ev["enabled"] is True
+    assert ev["status"] == "llm"
+    assert ev["llm_score"] == 9.0
+    assert ev["deterministic_score"] == 10.0
+    assert ev["score"] == 9.0
+    assert ev["revise_sections"] == []
+    assert out["usage"]["total_tokens"] == 30
+    assert out["claim_audit"]["issues"] == []
+
+
+def test_evaluator_deterministic_caps_high_llm_score():
+    settings = _settings()
+    fake_llm = MagicMock()
+    fake_llm.invoke.return_value = FakeResp(
+        '{"score": 9.0, "issues": ["weak"], "revise_sections": [0], "suggestions": "fix"}'
+    )
+    state = {
+        "topic": "quantum",
+        "outline": {"report_title": "Quantum Report", "sections": []},
+        "sections": _uncited_sections(),
+        "summary": "",
+        "sources": SUPPORTED_SOURCES,
+    }
+    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+        out = nodes.evaluate_report_node(state, settings)
+    ev = out["report_evaluation"]
+    assert ev["llm_score"] == 9.0
+    assert ev["deterministic_score"] < settings.evaluator_min_score
+    assert ev["score"] == min(ev["llm_score"], ev["deterministic_score"])
+    assert ev["revise_sections"] == [0, 1]
+    assert ev["status"] == "llm"
+
+
+def test_evaluator_falls_back_on_llm_failure():
+    settings = _settings()
+    fake_llm = MagicMock()
+    fake_llm.invoke.side_effect = RuntimeError("down")
+    state = {
+        "topic": "quantum",
+        "outline": {"report_title": "Quantum Report", "sections": []},
+        "sections": _uncited_sections(),
+        "summary": "",
+        "sources": SUPPORTED_SOURCES,
+        "revision_rounds": 0,
+    }
+    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+        out = nodes.evaluate_report_node(state, settings)
+    ev = out["report_evaluation"]
+    assert ev["status"] == "fallback"
+    assert ev["llm_score"] is None
+    assert ev["score"] == ev["deterministic_score"]
+    assert ev["revise_sections"] == [0, 1]
+    assert any("report evaluator failed" in e for e in out["errors"])
+    assert ev["revision_rounds"] == 0
+
+
+def test_evaluator_falls_back_on_invalid_json():
+    settings = _settings()
+    fake_llm = MagicMock()
+    fake_llm.invoke.return_value = FakeResp("not valid json")
+    state = {
+        "topic": "quantum",
+        "outline": {"report_title": "Quantum Report", "sections": []},
+        "sections": _uncited_sections(),
+        "sources": SUPPORTED_SOURCES,
+    }
+    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+        out = nodes.evaluate_report_node(state, settings)
+    ev = out["report_evaluation"]
+    assert ev["status"] == "fallback"
+    assert ev["llm_score"] is None
+    assert any("invalid JSON" in e for e in out["errors"])
+
+
+def test_evaluator_filters_invalid_revision_indexes():
+    settings = _settings()
+    fake_llm = MagicMock()
+    fake_llm.invoke.return_value = FakeResp(
+        '{"score": 4.0, "issues": ["bad"], "revise_sections": [0, 99, "bad", -1], "suggestions": "fix"}'
+    )
+    state = {
+        "topic": "quantum",
+        "outline": {"report_title": "Quantum Report", "sections": []},
+        "sections": _supported_sections(),
+        "sources": SUPPORTED_SOURCES,
+    }
+    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+        out = nodes.evaluate_report_node(state, settings)
+    ev = out["report_evaluation"]
+    assert ev["score"] == 4.0
+    assert ev["revise_sections"] == [0]
+
+
+def test_evaluator_disabled_skips_llm():
+    settings = _settings(evaluator_enabled=False)
+    fake_llm = MagicMock()
+    state = {
+        "topic": "quantum",
+        "outline": {"report_title": "Quantum Report", "sections": []},
+        "sections": _supported_sections(),
+        "sources": SUPPORTED_SOURCES,
+    }
+    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+        out = nodes.evaluate_report_node(state, settings)
+    ev = out["report_evaluation"]
+    assert ev["enabled"] is False
+    assert ev["status"] == "disabled"
+    assert ev["revise_sections"] == []
+    fake_llm.invoke.assert_not_called()
+
+
+def test_revise_report_sections_replaces_body_and_accounts_usage():
+    settings = _settings(evaluator_max_sections_to_revise=2)
+    improved = " ".join(["grounded"] * 400) + " [S1]"
+    fake_llm = MagicMock()
+    fake_llm.invoke.return_value = FakeResp(
+        improved, {"input_tokens": 30, "output_tokens": 80, "total_tokens": 110}
+    )
+    state = {
+        "topic": "quantum",
+        "outline": {
+            "report_title": "Quantum Report",
+            "sections": [
+                {"heading": "1. Quantum processors", "objective": "o", "key_points": ["p"]},
+                {"heading": "2. Outlook", "objective": "o2", "key_points": ["p2"]},
+            ],
+        },
+        "sections": _uncited_sections(),
+        "sources": SUPPORTED_SOURCES,
+        "section_packets": {"0": "PACKET ZERO", "1": "PACKET ONE"},
+        "research_brief": "brief",
+        "claim_audit": {
+            "claims": [
+                {"section": "1. Quantum processors", "claim": "bad claim", "status": "uncited"}
+            ]
+        },
+        "report_evaluation": {
+            "revise_sections": [0],
+            "issues": ["weak grounding"],
+            "suggestions": "Add citations",
+        },
+        "revision_rounds": 0,
+    }
+    captured = []
+
+    def fake_invoke(messages):
+        captured.append(messages)
+        return fake_llm.invoke.return_value
+
+    fake_llm.invoke.side_effect = fake_invoke
+    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+        out = nodes.revise_report_sections_node(state, settings)
+    assert out["revision_rounds"] == 1
+    assert out["usage"]["total_tokens"] == 110
+    assert len(out["sections"]) == 2
+    assert out["sections"][0]["body"] == improved.strip()
+    assert out["sections"][1]["body"] == _uncited_sections()[1]["body"]
+    prompt = next(m.content for m in captured[0] if isinstance(m, HumanMessage))
+    assert "PACKET ZERO" in prompt
+    assert "bad claim" in prompt
+    assert "Add citations" in prompt
+    assert out["errors"] == []
+
+
+def test_revise_rejects_invalid_body_and_keeps_original():
+    settings = _settings()
+    fake_llm = MagicMock()
+    fake_llm.invoke.return_value = FakeResp("too short")
+    state = {
+        "topic": "quantum",
+        "outline": {
+            "report_title": "Quantum Report",
+            "sections": [{"heading": "1. Quantum processors", "objective": "o", "key_points": ["p"]}],
+        },
+        "sections": _uncited_sections(),
+        "sources": SUPPORTED_SOURCES,
+        "section_packets": {"0": "PACKET ZERO"},
+        "research_brief": "brief",
+        "report_evaluation": {"revise_sections": [0], "suggestions": "fix"},
+        "revision_rounds": 0,
+    }
+    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+        out = nodes.revise_report_sections_node(state, settings)
+    assert out["revision_rounds"] == 1
+    assert out["sections"][0]["body"] == _uncited_sections()[0]["body"]
+    assert any("revision rejected" in e for e in out["errors"])
+
+
+def test_revise_rejects_orphan_citations():
+    settings = _settings()
+    fake_llm = MagicMock()
+    fake_llm.invoke.return_value = FakeResp(" ".join(["word"] * 400) + " [S99]")
+    state = {
+        "topic": "quantum",
+        "outline": {
+            "report_title": "Quantum Report",
+            "sections": [{"heading": "1. Quantum processors", "objective": "o", "key_points": ["p"]}],
+        },
+        "sections": _uncited_sections(),
+        "sources": SUPPORTED_SOURCES,
+        "section_packets": {"0": "PACKET ZERO"},
+        "research_brief": "brief",
+        "report_evaluation": {"revise_sections": [0], "suggestions": "fix"},
+        "revision_rounds": 0,
+    }
+    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+        out = nodes.revise_report_sections_node(state, settings)
+    assert out["sections"][0]["body"] == _uncited_sections()[0]["body"]
+    assert any("[S99]" in e for e in out["errors"])
+
+
+def test_route_after_evaluation_is_bounded():
+    settings = _settings(evaluator_min_score=7.0, evaluator_max_revision_rounds=1)
+    assert route_after_evaluation({"report_evaluation": {"enabled": False}}, settings) == "compile_report"
+    assert route_after_evaluation(
+        {"report_evaluation": {"enabled": True, "score": 6.0, "revise_sections": [0]}, "revision_rounds": 0},
+        settings,
+    ) == "revise_sections"
+    assert route_after_evaluation(
+        {"report_evaluation": {"enabled": True, "score": 6.0, "revise_sections": [0]}, "revision_rounds": 1},
+        settings,
+    ) == "compile_report"
+    assert route_after_evaluation(
+        {"report_evaluation": {"enabled": True, "score": 8.0, "revise_sections": [0]}, "revision_rounds": 0},
+        settings,
+    ) == "compile_report"
+    assert route_after_evaluation(
+        {"report_evaluation": {"enabled": True, "score": 6.0, "revise_sections": []}, "revision_rounds": 0},
+        settings,
+    ) == "compile_report"
+
+
+def test_graph_includes_evaluator_and_revision_nodes():
+    for interactive in (False, True):
+        graph = build_report_graph(_settings(), interactive=interactive)
+        assert "evaluate_report" in graph.nodes
+        assert "revise_sections" in graph.nodes
+        assert "compile_report" in graph.nodes
+
+
+def test_render_markdown_includes_quality_evaluation_footer():
+    state = {
+        "topic": "T",
+        "outline": {"report_title": "Report", "sections": []},
+        "sections": [],
+        "summary": "S",
+        "sources": [],
+        "errors": [],
+        "usage": {},
+        "report_evaluation": {"enabled": True, "score": 7.5, "min_score": 7.0},
+        "revision_rounds": 1,
+    }
+    md = render_markdown(state, Settings())
+    assert "Quality evaluation: 7.50/10" in md
+    assert "revision rounds: 1" in md

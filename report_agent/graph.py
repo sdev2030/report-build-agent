@@ -32,11 +32,13 @@ from langgraph.types import Command, Send, interrupt
 from .config import Settings
 from .nodes import (
     compile_report_node,
+    evaluate_report_node,
     human_review_node,
     persist_report_node,
     plan_outline_node,
     research_node,
     retrieve_evidence_node,
+    revise_report_sections_node,
     synthesize_summary_node,
     write_section_node,
 )
@@ -100,6 +102,23 @@ def route_after_review(state: ReportState):
     return END if state.get("review_rejected") else "synthesize_summary"
 
 
+def route_after_evaluation(state: ReportState, settings: Settings):
+    """Bounded evaluator loop: revise flagged sections or move to compile."""
+    evaluation = state.get("report_evaluation") or {}
+    if not evaluation.get("enabled"):
+        return "compile_report"
+    score = float(evaluation.get("score", 10.0) or 0.0)
+    targets = evaluation.get("revise_sections") or []
+    rounds = int(state.get("revision_rounds") or 0)
+    if (
+        score < settings.evaluator_min_score
+        and targets
+        and rounds < settings.evaluator_max_revision_rounds
+    ):
+        return "revise_sections"
+    return "compile_report"
+
+
 def build_report_graph(settings: Settings, *, interactive: bool = False):
     """Compile the report-generation graph for the given settings.
 
@@ -129,6 +148,14 @@ def build_report_graph(settings: Settings, *, interactive: bool = False):
         "retrieve_evidence",
         partial(retrieve_evidence_node, settings=settings),
     )
+    graph.add_node(
+        "evaluate_report",
+        partial(evaluate_report_node, settings=settings),
+    )
+    graph.add_node(
+        "revise_sections",
+        partial(revise_report_sections_node, settings=settings),
+    )
     graph.add_edge(START, "research")
     graph.add_edge("research", "plan_outline")
     graph.add_edge("plan_outline", "retrieve_evidence")
@@ -150,7 +177,13 @@ def build_report_graph(settings: Settings, *, interactive: bool = False):
     else:
         graph.add_edge("write_section", "synthesize_summary")
 
-    graph.add_edge("synthesize_summary", "compile_report")
+    graph.add_edge("synthesize_summary", "evaluate_report")
+    graph.add_conditional_edges(
+        "evaluate_report",
+        partial(route_after_evaluation, settings=settings),
+        ["revise_sections", "compile_report"],
+    )
+    graph.add_edge("revise_sections", "synthesize_summary")
     graph.add_edge("compile_report", "persist_report")
     graph.add_edge("persist_report", END)
     return graph.compile(checkpointer=MemorySaver())

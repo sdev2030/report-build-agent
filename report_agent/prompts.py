@@ -282,3 +282,120 @@ Requirements:
 available.
 - Paragraph 3: key challenges and what to watch next.
 - Neutral, professional tone. Output ONLY the summary text, no heading."""
+
+
+# ---------------------------------------------------------------------------
+# Report-level evaluator / reviser
+# ---------------------------------------------------------------------------
+
+REPORT_EVALUATOR_SYSTEM = (
+    "You are a meticulous senior editor evaluating a complete report draft. "
+    "Score it against the report-level rubric and output strict JSON only — "
+    "no prose, no markdown fences, no commentary."
+)
+
+
+def report_evaluator_prompt(
+    topic: str,
+    report_title: str,
+    section_overview: str,
+    summary: str,
+    audit_summary: str,
+) -> str:
+    return f"""\
+Evaluate the quality of this complete report titled "{report_title}" on the \
+topic "{topic}".
+
+Section overview:
+---
+{section_overview}
+---
+
+Executive summary:
+---
+{summary or '(no summary generated)'}
+---
+
+Deterministic claim/evidence audit:
+---
+{audit_summary}
+---
+
+Score the report from 0 to 10 on:
+- Coherence and structure across sections (non-overlapping, logical flow).
+- Grounding: claims are cited [S#], cited sources carry evidence, and unsupported claims are marked [unverified].
+- Specification coverage: each section addresses its objective and key points.
+- Executive summary accuracy and completeness.
+- Factual consistency (no contradictions or invented statistics).
+
+Return ONLY valid JSON:
+{{
+  "score": <number 0-10>,
+  "issues": ["<specific global issue 1>", "<issue 2>"],
+  "revise_sections": [<0-based section indexes to rewrite>],
+  "suggestions": "<one or two concrete report-level fixes>"
+}}"""
+
+
+REVISER_SYSTEM = (
+    "You are a professional technical writer revising a report section after "
+    "an editor review. Output only the revised section body in markdown — no "
+    "preamble, no section heading, no closing remarks."
+)
+
+
+def section_revision_prompt(
+    topic: str,
+    report_title: str,
+    index: int,
+    total: int,
+    section: dict,
+    other_headings: list[str],
+    packet: str,
+    current_body: str,
+    feedback: str,
+    word_min: int = 350,
+    word_max: int = 600,
+) -> str:
+    key_points = "\n".join(
+        f"- {p}" for p in (section.get("key_points") or ["(no key points listed)"])
+    )
+    others = "\n".join(f"- {h}" for h in other_headings) or "(none)"
+    heading = section.get("heading", f"Section {index + 1}")
+    objective = section.get("objective", "Develop this section thoroughly.")
+    evidence = packet.strip() or "(no evidence packet)"
+
+    return f"""\
+Revise section {index + 1} of {total} for the professional report titled \
+"{report_title}" on "{topic}".
+
+Section specification:
+- Heading: {heading}
+- Objective: {objective}
+- Key points to cover:
+{key_points}
+
+Other section headings (do not repeat their content):
+{others}
+
+Section evidence packet (cite inline as [S#] from this packet; mark unsupported \
+claims [unverified]; never invent statistics or citations):
+---
+{evidence}
+---
+
+Current draft section body:
+---
+{current_body}
+---
+
+Editor feedback to fix:
+---
+{feedback or 'Improve grounding, coverage of the key points, and coherence.'}
+---
+
+Writing requirements:
+- Output ONLY the revised section body in markdown; do NOT repeat the heading.
+- Keep all claims grounded in the evidence packet with inline [S#] citations.
+- Stay within {word_min}-{word_max} words; 2-5 paragraphs; specific and factual.
+- Fix the editor feedback while preserving accurate material from the draft."""
