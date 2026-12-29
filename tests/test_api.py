@@ -598,6 +598,32 @@ def test_review_edit_resumes_with_section_bodies(client):
     assert fake_graph.resumes == [expected]
 
 
+def test_review_approve_with_section_edits_resumes_with_sections(client):
+    app = client.app
+    _install_awaiting_task(app, "approve-edit-task")
+    fake_graph = _FakeReviewGraph(
+        {
+            "report_id": 9,
+            "usage": {"prompt_tokens": 2, "completion_tokens": 4, "total_tokens": 6},
+        }
+    )
+    app.state.graphs["approve-edit-task"] = (
+        fake_graph,
+        {"configurable": {"thread_id": "approve-edit-task"}},
+    )
+    decision = {
+        "action": "approve",
+        "feedback": "one edit",
+        "sections": [{"index": 0, "body": "approved new body"}],
+    }
+    r = client.post("/api/tasks/approve-edit-task/review", json=decision)
+    assert r.status_code == 200
+    assert r.json()["status"] == "queued"
+    task = _wait_task(client, "approve-edit-task", "completed")
+    assert task["report_id"] == 9
+    assert fake_graph.resumes == [decision]
+
+
 def test_task_response_exposes_final_review_payload(client):
     app = client.app
     task = _install_awaiting_task(app, "payload-task")

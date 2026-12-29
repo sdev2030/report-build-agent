@@ -209,7 +209,11 @@ class SectionEdit(BaseModel):
 
 class ReviewDecision(BaseModel):
     action: Literal["approve", "edit", "reject"] = Field(
-        "approve", description="'approve' to continue, 'edit' to apply edits, 'reject' to cancel"
+        "approve",
+        description=(
+            "'approve' to compile the evaluated report (section edits may be included), "
+            "'edit' to apply edits and refresh summary/evaluation, 'reject' to cancel"
+        ),
     )
     feedback: str = Field("", description="Optional reviewer notes")
     sections: list[SectionEdit] | None = Field(

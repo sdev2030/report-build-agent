@@ -254,6 +254,23 @@ class TestHumanReviewNode:
         assert any("unknown section index" in e for e in out["errors"])
         assert out["review_refresh_required"] is True
 
+    def test_approve_with_section_edits_refreshes_summary_and_eval(self):
+        state = {"sections": SECTIONS, "outline": {}}
+        decision = {
+            "action": "approve",
+            "feedback": "looks good with one edit",
+            "sections": [{"index": 1, "body": "approved edit"}],
+        }
+        with patch("report_agent.nodes.interrupt", return_value=decision):
+            out = human_review_node(state, _settings())
+        assert out["review_metadata"]["action"] == "approve"
+        assert out["review_metadata"]["approved"] is True
+        assert out["review_metadata"]["edited_indices"] == [1]
+        assert out["review_refresh_required"] is True
+        assert out["final_review_completed"] is True
+        assert out["sections"][1]["body"] == "approved edit"
+        assert out["sections"][1]["human_edited"] is True
+
     def test_edit_without_valid_applied_edits_does_not_refresh(self):
         state = {"sections": SECTIONS, "outline": {}}
         decision = {
