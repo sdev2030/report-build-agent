@@ -21,6 +21,7 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 from langchain.tools import tool
+from requests.adapters import HTTPAdapter
 
 from ..cache import TTLResponseCache
 from ..citations import SOURCE_REGISTRY
@@ -79,16 +80,55 @@ def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     )
 
 
-def _validate_url(url: str) -> str | None:
-    """Validate URL scheme/host and block SSRF targets; return error or None."""
+class _PinnedHTTPAdapter(HTTPAdapter):
+    """Connect to one validated IP while preserving Host and TLS SNI identity.
+
+    DNS is resolved only once during validation; the adapter prevents urllib3
+    from resolving the hostname again for the actual connection, which closes
+    the DNS-rebinding TOCTOU window.
+    """
+
+    def __init__(self, pinned_ip: str, server_hostname: str) -> None:
+        self._pinned_ip = pinned_ip
+        self._server_hostname = server_hostname
+        super().__init__()
+
+    def get_connection_with_tls_context(
+        self, request, verify, proxies=None, cert=None
+    ):
+        if proxies:
+            raise RuntimeError("proxies are disabled for pinned web_fetch requests")
+        host_params, pool_kwargs = self.build_connection_pool_key_attributes(
+            request, verify, cert
+        )
+        scheme = str(host_params.get("scheme") or "http").lower()
+        port = host_params.get("port") or (443 if scheme == "https" else 80)
+        pool_kwargs = dict(pool_kwargs)
+        if scheme == "https":
+            pool_kwargs["server_hostname"] = self._server_hostname
+        return self.poolmanager.connection_from_host(
+            host=self._pinned_ip,
+            port=port,
+            scheme=scheme,
+            pool_kwargs=pool_kwargs,
+        )
+
+
+def _validate_url_target(url: str) -> tuple[str | None, tuple[str, str] | None]:
+    """Validate URL and return (error, (hostname, validated_ip))."""
     parsed = urlparse(url)
-    if parsed.scheme.lower() not in ("http", "https"):
-        return "unsupported URL scheme (only http/https allowed)"
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return "unsupported URL scheme (only http/https allowed)", None
     if parsed.username or parsed.password:
-        return "credentials in URL are not allowed"
+        return "credentials in URL are not allowed", None
     host = parsed.hostname
     if not host:
-        return "URL has no host"
+        return "URL has no host", None
+    try:
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        return "URL has an invalid port", None
     # IP literals need no DNS lookup; validate directly (and never trust a
     # resolver to report a loopback literal as public).
     try:
@@ -97,27 +137,61 @@ def _validate_url(url: str) -> str | None:
         literal_ip = None
     if literal_ip is not None:
         if not _is_public_ip(literal_ip):
-            return f"non-public address {literal_ip} blocked (SSRF protection)"
-        return None
-    try:
-        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
-    except ValueError:
-        return "URL has an invalid port"
+            return f"non-public address {literal_ip} blocked (SSRF protection)", None
+        return None, (host, str(literal_ip))
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except (socket.gaierror, OSError) as exc:  # noqa: BLE001
-        return f"host resolution failed: {exc}"
+        return f"host resolution failed: {exc}", None
     if not infos:
-        return f"host {host!r} did not resolve"
+        return f"host {host!r} did not resolve", None
+    validated_ip: str | None = None
     for info in infos:
         ip_str = str(info[4][0]).split("%", 1)[0]
         try:
             ip = ipaddress.ip_address(ip_str)
         except ValueError:
-            return f"resolved invalid IP address {ip_str!r}"
+            return f"resolved invalid IP address {ip_str!r}", None
         if not _is_public_ip(ip):
-            return f"non-public address {ip} blocked (SSRF protection)"
-    return None
+            return f"non-public address {ip} blocked (SSRF protection)", None
+        if validated_ip is None:
+            validated_ip = str(ip)
+    if validated_ip is None:
+        return f"host {host!r} did not resolve to a public address", None
+    return None, (host, validated_ip)
+
+
+def _validate_url(url: str) -> str | None:
+    """Validate URL scheme/host and block SSRF targets; return error or None."""
+    error, _ = _validate_url_target(url)
+    return error
+
+
+def _request_get(
+    url: str,
+    *,
+    pinned_ip: str,
+    server_hostname: str,
+    timeout_s: int,
+    headers: dict[str, str],
+):
+    """Issue one pinned GET request without proxy or DNS re-resolution."""
+    session = requests.Session()
+    session.trust_env = False
+    adapter = _PinnedHTTPAdapter(pinned_ip, server_hostname)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    resp = session.get(
+        url,
+        headers=headers,
+        timeout=(timeout_s, timeout_s),
+        allow_redirects=False,
+        stream=True,
+        proxies={},
+    )
+    # Keep the session alive until the streaming response is closed.
+    setattr(resp, "_reportagent_session", session)  # type: ignore[attr-defined]
+    return resp
 
 
 # ---------------------------------------------------------------------------
@@ -201,15 +275,17 @@ def _fetch_url(
             return hit
     try:
         for redirect_count in range(_MAX_REDIRECTS + 1):
-            err = _validate_url(current)
-            if err is not None:
-                return None, f"blocked URL {current}: {err}"
-            resp = requests.get(
+            validation_error, target = _validate_url_target(current)
+            if validation_error is not None:
+                return None, f"blocked URL {current}: {validation_error}"
+            assert target is not None
+            hostname, pinned_ip = target
+            resp = _request_get(
                 current,
+                pinned_ip=pinned_ip,
+                server_hostname=hostname,
+                timeout_s=timeout_s,
                 headers=headers,
-                timeout=(timeout_s, timeout_s),
-                allow_redirects=False,
-                stream=True,
             )
             try:
                 if resp.status_code in (301, 302, 303, 307, 308):
@@ -244,6 +320,9 @@ def _fetch_url(
                 return text, None
             finally:
                 resp.close()
+                session = getattr(resp, "_reportagent_session", None)
+                if session is not None:
+                    session.close()
     except Exception as exc:  # noqa: BLE001 - tools must not raise
         return None, f"{type(exc).__name__}: {str(exc)[:200]}"
     return None, "too many redirects"

@@ -374,7 +374,7 @@ def test_web_fetch_records_evidence_in_registry(monkeypatch):
     _public_dns(monkeypatch)
     body = b"<html><body><p>" + b"Quantum processors reached 100 qubits in 2025. " * 10 + b"</p></body></html>"
     resp = FakeResponse(200, {"content-type": "text/html"}, chunks=[body])
-    monkeypatch.setattr(tools.requests, "get", lambda url, **kwargs: resp)
+    monkeypatch.setattr(tools, "_request_get", lambda url, **kwargs: resp)
     s = Settings()
     s.db_path = ""
     reg = SourceRegistry()

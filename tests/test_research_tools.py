@@ -79,13 +79,13 @@ def test_public_fetch_is_capped_and_validated(monkeypatch):
         captured.append((url, kwargs))
         return fake_resp
 
-    monkeypatch.setattr(tools.requests, "get", fake_get)
+    monkeypatch.setattr(tools, "_request_get", fake_get)
     s = _settings(web_fetch_max_chars=1000, web_fetch_max_bytes=500000)
     out = tools._web_fetch("https://example.com/page", s, SourceRegistry())
     assert "readable content" in out
-    assert captured[0][1]["allow_redirects"] is False
-    assert captured[0][1]["stream"] is True
-    assert captured[0][1]["timeout"] == (s.web_fetch_timeout_s, s.web_fetch_timeout_s)
+    assert captured[0][1]["pinned_ip"] == "93.184.216.34"
+    assert captured[0][1]["server_hostname"] == "example.com"
+    assert captured[0][1]["timeout_s"] == s.web_fetch_timeout_s
     assert fake_resp.closed
 
 
@@ -100,7 +100,7 @@ def test_private_host_blocked_before_any_request(monkeypatch):
         called.append(url)
         return FakeResponse()
 
-    monkeypatch.setattr(tools.requests, "get", fake_get)
+    monkeypatch.setattr(tools, "_request_get", fake_get)
     out = tools._web_fetch("http://localhost:8888/v1/models", _settings(), SourceRegistry())
     assert "web_fetch failed" in out
     assert "non-public" in out
@@ -116,7 +116,7 @@ def test_redirect_to_private_target_is_blocked(monkeypatch):
         calls.append(url)
         return fake_resp
 
-    monkeypatch.setattr(tools.requests, "get", fake_get)
+    monkeypatch.setattr(tools, "_request_get", fake_get)
     out = tools._web_fetch("https://example.com/redirect", _settings(), SourceRegistry())
     assert "web_fetch failed" in out
     assert "non-public" in out
@@ -127,7 +127,7 @@ def test_redirect_to_private_target_is_blocked(monkeypatch):
 def test_unsupported_content_type_rejected(monkeypatch):
     _install_public_dns(monkeypatch)
     fake_resp = FakeResponse(200, {"content-type": "application/pdf"}, chunks=[b"%PDF-1.4"])
-    monkeypatch.setattr(tools.requests, "get", lambda url, **kwargs: fake_resp)
+    monkeypatch.setattr(tools, "_request_get", lambda url, **kwargs: fake_resp)
     out = tools._web_fetch("https://example.com/file.pdf", _settings(), SourceRegistry())
     assert "web_fetch failed" in out
     assert "unsupported content type" in out
@@ -137,8 +137,54 @@ def test_unsupported_content_type_rejected(monkeypatch):
 def test_fetch_url_byte_cap(monkeypatch):
     _install_public_dns(monkeypatch)
     fake_resp = FakeResponse(200, {"content-type": "text/html"}, chunks=[b"A" * 1000])
-    monkeypatch.setattr(tools.requests, "get", lambda url, **kwargs: fake_resp)
+    monkeypatch.setattr(tools, "_request_get", lambda url, **kwargs: fake_resp)
     text, err = tools._fetch_url("https://example.com/big", 30, max_bytes=100)
     assert err is None
     assert len(text) == 100
     assert fake_resp.closed
+
+
+def test_dns_rebinding_uses_validated_ip_only_once(monkeypatch):
+    answers = ["93.184.216.34", "127.0.0.1"]
+    calls = []
+
+    def fake_getaddrinfo(host, port, **kwargs):
+        calls.append(host)
+        ip = answers[min(len(calls) - 1, len(answers) - 1)]
+        return [(2, 1, 0, "", (ip, port))]
+
+    monkeypatch.setattr(tools.socket, "getaddrinfo", fake_getaddrinfo)
+    fake_resp = FakeResponse(
+        200, {"content-type": "text/html"}, chunks=[b"<html><body>rebind test</body></html>"]
+    )
+    captured = []
+
+    def fake_get(url, **kwargs):
+        captured.append((url, kwargs))
+        return fake_resp
+
+    monkeypatch.setattr(tools, "_request_get", fake_get)
+    text, err = tools._fetch_url("https://rebind.example.test/page", 30)
+    assert err is None
+    assert "rebind test" in text
+    assert calls == ["rebind.example.test"]
+    assert captured[0][1]["pinned_ip"] == "93.184.216.34"
+    assert captured[0][1]["server_hostname"] == "rebind.example.test"
+
+
+def test_pinned_adapter_connects_ip_with_sni_hostname():
+    class FakePoolManager:
+        def __init__(self):
+            self.calls = []
+
+        def connection_from_host(self, **kwargs):
+            self.calls.append(kwargs)
+            return object()
+
+    adapter = tools._PinnedHTTPAdapter("93.184.216.34", "example.com")
+    pool = FakePoolManager()
+    adapter.poolmanager = pool  # type: ignore[assignment]
+    prepared = tools.requests.Request("GET", "https://example.com/page").prepare()
+    adapter.get_connection_with_tls_context(prepared, verify=True)
+    assert pool.calls[0]["host"] == "93.184.216.34"
+    assert pool.calls[0]["pool_kwargs"]["server_hostname"] == "example.com"

@@ -299,7 +299,7 @@ def test_web_fetch_cache_hit_skips_http_request(monkeypatch):
         calls.append(url)
         return FakeResponse(200, {"content-type": "text/html"}, chunks=[body])
 
-    monkeypatch.setattr(tools.requests, "get", fake_get)
+    monkeypatch.setattr(tools, "_request_get", fake_get)
     s = _settings(web_cache_enabled=True)
     reg = SourceRegistry()
     out1 = tools._web_fetch("https://example.com/q", s, reg)
@@ -323,7 +323,7 @@ def test_web_fetch_cache_disabled_refetches(monkeypatch):
         calls.append(url)
         return FakeResponse(200, {"content-type": "text/html"}, chunks=[body])
 
-    monkeypatch.setattr(tools.requests, "get", fake_get)
+    monkeypatch.setattr(tools, "_request_get", fake_get)
     s = _settings(web_cache_enabled=False)
     reg = SourceRegistry()
     tools._web_fetch("https://example.com/no-cache", s, reg)
