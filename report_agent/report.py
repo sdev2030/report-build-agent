@@ -83,7 +83,7 @@ def render_markdown(state: ReportState, settings: Settings) -> str:
     errors = state.get("errors") or []
     now = datetime.now()
 
-    lines: list[str] = [f"# {report_title(state, settings)}", ""]
+    lines: list[str] = [f"# {report_title(state)}", ""]
     lines += [
         f"*Topic:* {topic}",
         f"*Generated:* {now:%Y-%m-%d %H:%M}",
@@ -348,7 +348,7 @@ def markdown_to_html(md: str, title: str = "Report") -> str:
 # ---------------------------------------------------------------------------
 
 
-def report_title(state: ReportState, settings: Settings) -> str:
+def report_title(state: ReportState) -> str:
     """The report title used in the H1 and the HTML <title>."""
     topic = state.get("topic", "")
     outline = state.get("outline") or {}
@@ -393,7 +393,7 @@ def write_report_files(md: str, state: ReportState, settings: Settings) -> list[
     if settings.also_html:
         try:
             html_path.write_text(
-                markdown_to_html(md, title=report_title(state, settings)),
+                markdown_to_html(md, title=report_title(state)),
                 encoding="utf-8",
             )
             paths.append(str(html_path))

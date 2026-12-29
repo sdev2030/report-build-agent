@@ -159,7 +159,7 @@ def _claims_audit_with_semantics(
             }
         else:
             result = verify_claims_semantically(
-                audited_sections, sources, audit, settings
+                sources, audit, settings
             )
             audit = result["audit"]
             usage = result["usage"]
@@ -1512,7 +1512,7 @@ def _review_claim_audit_summary(audit: dict) -> dict:
     }
 
 
-def human_review_node(state: ReportState, settings: Settings) -> dict:
+def human_review_node(state: ReportState) -> dict:
     """Final human review of the evaluated report before compilation.
 
     The graph is built with this node after the bounded evaluator/revision
@@ -2492,7 +2492,7 @@ def persist_report_node(state: ReportState, settings: Settings) -> dict:
     evaluation = state.get("report_evaluation") or {}
     record = {
         "topic": state.get("topic", ""),
-        "title": report_title(state, settings),
+        "title": report_title(state),
         "markdown": md,
         "html": html,
         "outline": json.dumps(state.get("outline") or {}, ensure_ascii=False),

@@ -102,7 +102,7 @@ class TestHumanReviewNode:
             },
         }
         with patch("report_agent.nodes.interrupt", return_value={"action": "approve"}):
-            out = human_review_node(state, _settings())
+            out = human_review_node(state)
         assert out["review_feedback"] == ""
         assert "sections" not in out
         assert out["review_metadata"]["action"] == "approve"
@@ -120,7 +120,7 @@ class TestHumanReviewNode:
             "report_agent.nodes.interrupt",
             return_value={"action": "approve", "feedback": "looks good overall"},
         ):
-            out = human_review_node(state, _settings())
+            out = human_review_node(state)
         assert out["review_feedback"] == "looks good overall"
         assert "sections" not in out
 
@@ -131,7 +131,7 @@ class TestHumanReviewNode:
             "sections": [{"index": 1, "body": "new B body"}],
         }
         with patch("report_agent.nodes.interrupt", return_value=decision):
-            out = human_review_node(state, _settings())
+            out = human_review_node(state)
         assert "sections" in out
         updated = out["sections"]
         assert len(updated) == 3
@@ -152,7 +152,7 @@ class TestHumanReviewNode:
     def test_non_dict_decision_is_safe(self):
         state = {"sections": SECTIONS, "outline": {}}
         with patch("report_agent.nodes.interrupt", return_value="approve"):
-            out = human_review_node(state, _settings())
+            out = human_review_node(state)
         assert out["review_feedback"] == ""
         assert out["review_rejected"] is False
         assert "sections" not in out
@@ -165,7 +165,7 @@ class TestHumanReviewNode:
             "report_agent.nodes.interrupt",
             return_value={"action": "reject", "feedback": "needs work"},
         ):
-            out = human_review_node(state, _settings())
+            out = human_review_node(state)
         assert out["review_rejected"] is True
         assert out["final_review_completed"] is False
         assert out["review_refresh_required"] is False
@@ -178,7 +178,7 @@ class TestHumanReviewNode:
     def test_unknown_action_fails_closed(self):
         state = {"sections": SECTIONS, "outline": {}}
         with patch("report_agent.nodes.interrupt", return_value={"action": "bogus"}):
-            out = human_review_node(state, _settings())
+            out = human_review_node(state)
         assert out["review_rejected"] is True
         assert out["final_review_completed"] is False
         assert any("invalid action" in e for e in out["errors"])
@@ -200,7 +200,7 @@ class TestHumanReviewNode:
         with patch(
             "report_agent.nodes.interrupt", return_value={"action": "approve"}
         ) as mock_interrupt:
-            human_review_node(state, _settings())
+            human_review_node(state)
         payload = mock_interrupt.call_args[0][0]
         assert payload["type"] == "final_report_review"
         assert payload["stage"] == "final"
@@ -229,7 +229,7 @@ class TestHumanReviewNode:
         with patch(
             "report_agent.nodes.interrupt", return_value={"action": "approve"}
         ) as mock_interrupt:
-            human_review_node(state, _settings())
+            human_review_node(state)
         payload = mock_interrupt.call_args[0][0]
         audit_summary = payload["claim_audit_summary"]
         assert audit_summary["issue_count"] == 25
@@ -248,7 +248,7 @@ class TestHumanReviewNode:
             ],
         }
         with patch("report_agent.nodes.interrupt", return_value=decision):
-            out = human_review_node(state, _settings())
+            out = human_review_node(state)
         assert out["sections"][1]["body"] == "new B"
         assert any("invalid section index" in e for e in out["errors"])
         assert any("unknown section index" in e for e in out["errors"])
@@ -262,7 +262,7 @@ class TestHumanReviewNode:
             "sections": [{"index": 1, "body": "approved edit"}],
         }
         with patch("report_agent.nodes.interrupt", return_value=decision):
-            out = human_review_node(state, _settings())
+            out = human_review_node(state)
         assert out["review_metadata"]["action"] == "approve"
         assert out["review_metadata"]["approved"] is True
         assert out["review_metadata"]["edited_indices"] == [1]
@@ -278,7 +278,7 @@ class TestHumanReviewNode:
             "sections": [{"index": 99, "body": "ignored"}],
         }
         with patch("report_agent.nodes.interrupt", return_value=decision):
-            out = human_review_node(state, _settings())
+            out = human_review_node(state)
         assert out["review_metadata"]["edited_indices"] == []
         assert out["review_refresh_required"] is False
         assert out["final_review_completed"] is True
@@ -290,7 +290,7 @@ class TestHumanReviewNode:
             "sections": [{"index": 0, "body": "   "}],
         }
         with patch("report_agent.nodes.interrupt", return_value=decision):
-            out = human_review_node(state, _settings())
+            out = human_review_node(state)
         assert out["review_metadata"]["edited_indices"] == []
         assert out["review_refresh_required"] is False
         assert "sections" not in out

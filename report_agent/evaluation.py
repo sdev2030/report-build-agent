@@ -118,11 +118,6 @@ def _extract_executive_summary(markdown: str) -> str:
     return match.group(1).strip() if match else ""
 
 
-def _normalize_heading(heading: str) -> str:
-    text = re.sub(r"^\s*\d+[.)]\s*", "", (heading or "").strip())
-    return re.sub(r"\s+", " ", text).strip().lower()
-
-
 def _evaluator_score_from_markdown(markdown: str) -> float | None:
     match = re.search(r"Quality evaluation:\s*([0-9]+(?:\.[0-9]+)?)/10", markdown or "")
     if match:
@@ -159,7 +154,6 @@ def evaluate_report_record(
     sections = [sec for sec in _as_list(record.get("sections")) if isinstance(sec, dict)]
     sources = [src for src in _as_list(record.get("sources")) if isinstance(src, dict)]
     errors = [str(e) for e in _as_list(record.get("errors"))]
-    outline = _as_dict(record.get("outline"))
     markdown = str(record.get("markdown") or "")
     topic = str(record.get("topic") or "")
     spec = topic_spec or match_benchmark_topic(topic)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -11,7 +11,6 @@ from report_agent.llm import (
     _FallbackChatModel,
     _FallbackRunnable,
     _is_connection_error,
-    get_llm,
     get_llm_with_fallback,
 )
 
@@ -31,12 +30,20 @@ class TestIsConnectionError:
 
     def test_apiconnectionerror_by_name(self):
         """openai exceptions may not be importable, but name matching works."""
-        class FakeAPITimeoutError(Exception):
+        class APITimeoutError(Exception):
             pass
-        # Simulate: the function checks type(exc).__name__ for markers
-        exc = Exception("x")
-        # Can't easily fake the class name, so test via subclass of ConnectionError
-        assert _is_connection_error(ConnectionError()) is True
+
+        class APIConnectionError(Exception):
+            pass
+
+        assert _is_connection_error(APITimeoutError("timed out")) is True
+        assert _is_connection_error(APIConnectionError("connection failed")) is True
+
+    def test_wrapped_connection_error_cause(self):
+        cause = ConnectionError("refused")
+        wrapped = RuntimeError("wrapper failed")
+        wrapped.__cause__ = cause
+        assert _is_connection_error(wrapped) is True
 
 
 class TestFallbackConfig:

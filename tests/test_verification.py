@@ -59,7 +59,7 @@ def test_semantic_verification_disabled_preserves_deterministic_audit():
         }
     ]
     audit = verify_claims(sections, SUPPORTED_SOURCES)
-    out = verify_claims_semantically(sections, SUPPORTED_SOURCES, audit, settings)
+    out = verify_claims_semantically(SUPPORTED_SOURCES, audit, settings)
     assert out["audit"]["semantic_verification"]["status"] == "disabled"
     assert out["audit"]["claims"][0]["status"] == "supported"
     assert out["usage"]["total_tokens"] == 0
@@ -89,9 +89,7 @@ def test_semantic_verifier_promotes_paraphrase_with_exact_quote():
     with patch(
         "report_agent.verification.get_llm_with_fallback", return_value=fake
     ):
-        out = verify_claims_semantically(
-            sections, SUPPORTED_SOURCES, audit, settings
-        )
+        out = verify_claims_semantically(SUPPORTED_SOURCES, audit, settings)
     enriched = out["audit"]
     claim = enriched["claims"][0]
     assert claim["status"] == "supported"
@@ -129,9 +127,7 @@ def test_semantic_verifier_rejects_deterministic_false_positive():
     with patch(
         "report_agent.verification.get_llm_with_fallback", return_value=fake
     ):
-        out = verify_claims_semantically(
-            sections, SUPPORTED_SOURCES, audit, settings
-        )
+        out = verify_claims_semantically(SUPPORTED_SOURCES, audit, settings)
     enriched = out["audit"]
     claim = enriched["claims"][0]
     assert claim["status"] == "unverified"
@@ -165,9 +161,7 @@ def test_semantic_verifier_rejects_non_verbatim_quote():
     with patch(
         "report_agent.verification.get_llm_with_fallback", return_value=fake
     ):
-        out = verify_claims_semantically(
-            sections, SUPPORTED_SOURCES, audit, settings
-        )
+        out = verify_claims_semantically(SUPPORTED_SOURCES, audit, settings)
     enriched = out["audit"]
     claim = enriched["claims"][0]
     assert claim["status"] == "unverified"
@@ -197,9 +191,7 @@ def test_semantic_verifier_failure_falls_back_to_deterministic_audit():
     with patch(
         "report_agent.verification.get_llm_with_fallback", return_value=fake
     ):
-        out = verify_claims_semantically(
-            sections, SUPPORTED_SOURCES, audit, settings
-        )
+        out = verify_claims_semantically(SUPPORTED_SOURCES, audit, settings)
     enriched = out["audit"]
     assert enriched["semantic_verification"]["status"] == "fallback"
     assert enriched["claims"][0]["status"] == "supported"
@@ -220,9 +212,7 @@ def test_semantic_verifier_invalid_json_falls_back():
     with patch(
         "report_agent.verification.get_llm_with_fallback", return_value=fake
     ):
-        out = verify_claims_semantically(
-            sections, SUPPORTED_SOURCES, audit, settings
-        )
+        out = verify_claims_semantically(SUPPORTED_SOURCES, audit, settings)
     assert out["audit"]["semantic_verification"]["status"] == "fallback"
     assert any("invalid JSON" in e for e in out["errors"])
 

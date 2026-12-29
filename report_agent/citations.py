@@ -241,7 +241,7 @@ def _stem_token(token: str) -> str:
         return token
     for suffix in (
         "ically", "isation", "ization", "ities", "ity", "ical", "ally",
-        "ally", "ly", "ing", "ed", "es", "s", "e",
+        "ly", "ing", "ed", "es", "s", "e",
     ):
         if len(token) - len(suffix) >= 3 and token.endswith(suffix):
             token = token[: -len(suffix)]

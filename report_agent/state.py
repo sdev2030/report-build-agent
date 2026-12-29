@@ -9,7 +9,7 @@ reducers (`operator.add`).
 from __future__ import annotations
 
 import operator
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, TypedDict
 
 
 def _merge_sections(existing: list, incoming: list) -> list:

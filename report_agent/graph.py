@@ -33,7 +33,7 @@ from functools import partial
 from langgraph.checkpoint.memory import MemorySaver
 
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command, Send, interrupt
+from langgraph.types import Send
 
 from .config import Settings
 from .nodes import (
@@ -196,9 +196,7 @@ def build_report_graph(settings: Settings, *, interactive: bool = False):
     graph.add_edge("synthesize_summary", "evaluate_report")
     evaluation_targets = ["revise_sections", "compile_report"]
     if interactive:
-        graph.add_node(
-            "human_review", partial(human_review_node, settings=settings)
-        )
+        graph.add_node("human_review", human_review_node)
         evaluation_targets.append("human_review")
     graph.add_conditional_edges(
         "evaluate_report",

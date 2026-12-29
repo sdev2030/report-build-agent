@@ -268,7 +268,6 @@ def _recompute_metrics_and_gates(
 
 
 def verify_claims_semantically(
-    sections: list[dict],
     sources: list[dict],
     audit: dict,
     settings: Settings,
@@ -317,7 +316,6 @@ def verify_claims_semantically(
         indices[i : i + settings.semantic_max_claims]
         for i in range(0, len(indices), settings.semantic_max_claims)
     ]
-    prompt_tokens = 0
     for batch in batches:
         batch_indices = set(batch)
         items = _build_items(enriched, sources_by_id, batch, settings)
@@ -325,7 +323,6 @@ def verify_claims_semantically(
             {"topic": "", "claims": items}, ensure_ascii=False
         )
         prompt = prompts.semantic_verification_prompt(payload_json)
-        prompt_tokens += len(prompt) // 4 + 1
         try:
             llm = get_llm_with_fallback(
                 settings,

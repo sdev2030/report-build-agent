@@ -45,21 +45,9 @@ def _configure_web_cache(settings: Settings) -> None:
         ttl_s=settings.web_cache_ttl_s,
     )
 
-# Module-level settings handle, bound at graph build time (see nodes.py).
-_settings: Settings | None = None
-
-
-def configure(settings: Settings) -> None:
-    """Bind the run's Settings to the tool layer."""
-    global _settings
-    _settings = settings
-
-
 def _cfg() -> Settings:
-    global _settings
-    if _settings is None:
-        _settings = Settings()
-    return _settings
+    """Settings for the legacy module-level compatibility tools."""
+    return Settings()
 
 
 def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -274,7 +262,8 @@ def _fetch_url(
         if hit is not None:
             return hit
     try:
-        for redirect_count in range(_MAX_REDIRECTS + 1):
+        redirect_count = 0
+        while True:
             validation_error, target = _validate_url_target(current)
             if validation_error is not None:
                 return None, f"blocked URL {current}: {validation_error}"
@@ -294,6 +283,7 @@ def _fetch_url(
                         return None, "redirect without Location header"
                     if redirect_count >= _MAX_REDIRECTS:
                         return None, f"too many redirects (limit {_MAX_REDIRECTS})"
+                    redirect_count += 1
                     current = urljoin(current, location)
                     continue
                 resp.raise_for_status()
@@ -325,7 +315,6 @@ def _fetch_url(
                     session.close()
     except Exception as exc:  # noqa: BLE001 - tools must not raise
         return None, f"{type(exc).__name__}: {str(exc)[:200]}"
-    return None, "too many redirects"
 
 
 # ---------------------------------------------------------------------------
