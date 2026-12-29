@@ -537,6 +537,30 @@ def test_interactive_final_review_reject_stops_without_compile(monkeypatch):
     assert final.get("report_markdown") is None
 
 
+def _review_payload(sections: list[dict]) -> dict:
+    return {
+        "type": "final_report_review",
+        "stage": "final",
+        "message": "Final review: evaluated report ready.",
+        "sections": sections,
+        "summary": "Executive summary text.",
+        "report_evaluation": {
+            "score": 7.5,
+            "min_score": 7.0,
+            "llm_score": 8.0,
+            "issues": ["weak grounding"],
+            "revise_sections": [0],
+            "revision_rounds": 2,
+        },
+        "revision_rounds": 2,
+        "claim_audit_summary": {
+            "metrics": {"evidence_coverage": 0.7},
+            "issues": ["evidence coverage below gate"],
+            "semantic_status": "llm",
+        },
+    }
+
+
 def test_cli_reject_returns_false_and_resumes_reject(monkeypatch):
     invoked = []
 
@@ -547,19 +571,24 @@ def test_cli_reject_returns_false_and_resumes_reject(monkeypatch):
     answers = iter(["q"])
     monkeypatch.setattr("builtins.input", lambda *_: next(answers))
     sections = [{"heading": "A", "body": "body", "index": 0}]
-    result = cli._interactive_review(sections, {}, FakeGraph())
+    result = cli._interactive_review(_review_payload(sections), {}, FakeGraph())
     assert result is False
     assert invoked == [{"action": "reject"}]
 
 
 class FakeStreamGraph:
-    def __init__(self):
+    def __init__(self, chunks=None):
         self.streamed = []
+        self.chunks = chunks or [
+            {"human_review": {"review_metadata": {"action": "approve"}}},
+            {"compile_report": {"report_markdown": "md"}},
+            {"persist_report": {"report_id": 1}},
+        ]
 
     def stream(self, inp, cfg, stream_mode=None):
         self.streamed.append(getattr(inp, "resume", inp))
-        yield {"synthesize_summary": {"summary": "S"}}
-        yield {"compile_report": {"report_markdown": "md"}}
+        for chunk in self.chunks:
+            yield chunk
 
 
 def test_cli_approve_streams_and_announces_remaining_nodes(monkeypatch, capsys):
@@ -568,26 +597,43 @@ def test_cli_approve_streams_and_announces_remaining_nodes(monkeypatch, capsys):
     monkeypatch.setattr("builtins.input", lambda *_: next(answers))
     sections = [{"heading": "A", "body": "body", "index": 0}]
     result = cli._interactive_review(
-        sections, {}, graph, quiet=False, interactive=True
+        _review_payload(sections), {}, graph, quiet=False, interactive=True
     )
     assert result is True
     assert graph.streamed == [{"action": "approve"}]
-    assert "SUMMARY" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "FINAL HUMAN REVIEW" in out
+    assert "Executive summary: Executive summary text." in out
+    assert "Quality evaluation: 7.50/10" in out
+    assert "Claim audit: semantic status=llm" in out
+    assert "REVIEW" in out
+    assert "COMPILE" in out
 
 
 def test_cli_edit_streams_resume_with_body(monkeypatch, capsys):
-    graph = FakeStreamGraph()
+    graph = FakeStreamGraph(
+        chunks=[
+            {"human_review": {"review_metadata": {"action": "edit"}}},
+            {"synthesize_summary": {"summary": "S"}},
+            {"evaluate_report": {"report_evaluation": {"score": 7.8}}},
+            {"compile_report": {"report_markdown": "md"}},
+            {"persist_report": {"report_id": 1}},
+        ]
+    )
     answers = iter(["e", "0", "new body", ""])
     monkeypatch.setattr("builtins.input", lambda *_: next(answers))
     sections = [{"heading": "A", "body": "old", "index": 0}]
     result = cli._interactive_review(
-        sections, {}, graph, quiet=False, interactive=True
+        _review_payload(sections), {}, graph, quiet=False, interactive=True
     )
     assert result is True
     assert graph.streamed == [
         {"action": "edit", "sections": [{"index": 0, "body": "new body"}]}
     ]
-    assert "SUMMARY" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "SUMMARY" in out
+    assert "EVALUATE" in out
+    assert "COMPILE" in out
 
 
 class TestMergeSectionsReducer:

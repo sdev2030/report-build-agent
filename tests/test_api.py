@@ -544,6 +544,124 @@ def test_review_reject_resumes_graph_and_fails_task(client):
     assert "reject-task" not in app.state.graphs
 
 
+def test_review_edit_resumes_with_section_bodies(client):
+    app = client.app
+    _install_awaiting_task(app, "edit-task")
+    fake_graph = _FakeReviewGraph(
+        {
+            "report_id": 8,
+            "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
+        }
+    )
+    app.state.graphs["edit-task"] = (
+        fake_graph,
+        {"configurable": {"thread_id": "edit-task"}},
+    )
+
+    decision = {
+        "action": "edit",
+        "feedback": "tighten wording",
+        "sections": [{"index": 0, "body": "reviewer-edited body"}],
+    }
+    r = client.post("/api/tasks/edit-task/review", json=decision)
+    assert r.status_code == 200
+    assert r.json()["status"] == "queued"
+    task = _wait_task(client, "edit-task", "completed")
+    assert task["report_id"] == 8
+    assert fake_graph.resumes == [decision]
+
+
+def test_task_response_exposes_final_review_payload(client):
+    app = client.app
+    task = _install_awaiting_task(app, "payload-task")
+    payload = {
+        "type": "final_report_review",
+        "stage": "final",
+        "message": "Final review: evaluated report ready.",
+        "outline": {"report_title": "T", "sections": []},
+        "sections": [{"heading": "1. A", "body": "body", "index": 0}],
+        "summary": "Executive summary.",
+        "report_evaluation": {
+            "score": 7.2,
+            "min_score": 7.0,
+            "llm_score": 8.0,
+            "issues": [],
+            "revise_sections": [],
+            "needs_revision": False,
+            "revision_rounds": 1,
+        },
+        "revision_rounds": 1,
+        "claim_audit_summary": {
+            "metrics": {"evidence_coverage": 0.7},
+            "issues": [],
+            "semantic_status": "llm",
+        },
+    }
+    task["review_payload"] = payload
+    r = client.get("/api/tasks/payload-task")
+    assert r.status_code == 200
+    assert r.json()["review_payload"] == payload
+
+
+def test_worker_waits_for_final_review_with_evaluated_payload(tmp_path, monkeypatch):
+    settings = Settings(db_path="", out_dir=str(tmp_path / "review-out"))
+    app = create_app(settings)
+    app.state.tasks["final-review-worker"] = app_module._new_task(
+        "final-review-worker", "topic"
+    )
+    payload = {
+        "type": "final_report_review",
+        "stage": "final",
+        "message": "Final review: evaluated report ready.",
+        "outline": {"report_title": "T", "sections": []},
+        "sections": [{"heading": "1. A", "body": "body", "index": 0}],
+        "summary": "Executive summary.",
+        "report_evaluation": {"score": 7.2, "min_score": 7.0},
+        "revision_rounds": 1,
+        "claim_audit_summary": {
+            "metrics": {"evidence_coverage": 0.7},
+            "issues": [],
+            "semantic_status": "llm",
+        },
+    }
+    seen_interactive = []
+
+    class FakeInterruptGraph:
+        def stream(self, inp, cfg, stream_mode=None):
+            yield {
+                "research": {
+                    "research_brief": "brief",
+                    "sources": [],
+                    "usage": {
+                        "prompt_tokens": 1,
+                        "completion_tokens": 2,
+                        "total_tokens": 3,
+                    },
+                }
+            }
+            yield {"__interrupt__": [SimpleNamespace(value=payload)]}
+
+        def get_state(self, cfg):
+            return SimpleNamespace(values={})
+
+    def fake_build(s, interactive=False):
+        seen_interactive.append(interactive)
+        return FakeInterruptGraph()
+
+    monkeypatch.setattr(app_module, "build_report_graph", fake_build)
+    app_module._worker(
+        app, "final-review-worker", "topic", None, None, True
+    )
+
+    task = app.state.tasks["final-review-worker"]
+    assert seen_interactive == [True]
+    assert task["status"] == "awaiting_review"
+    assert task["phase"] == "review"
+    assert task["review_payload"] == payload
+    assert task["token_usage"]["total_tokens"] == 3
+    assert "final-review-worker" in app.state.graphs
+
+
 def test_out_dir_traversal_rejected(client):
     assert client.post(
         "/api/reports",

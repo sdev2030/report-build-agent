@@ -34,10 +34,10 @@ _PHASES_INTERACTIVE = {
     "plan_outline": "[2/9] OUTLINE    - planning section structure",
     "retrieve_evidence": "[3/9] RETRIEVAL  - section evidence packets",
     "write_section": "[4/9] SECTIONS   - writing sections (parallel)",
-    "human_review": "[5/9] REVIEW     - human review (interactive)",
-    "synthesize_summary": "[6/9] SUMMARY    - writing executive summary",
-    "evaluate_report": "[7/9] EVALUATE   - report-level quality gate",
-    "revise_sections": "[7.5/9] REVISION - rewriting flagged sections",
+    "synthesize_summary": "[5/9] SUMMARY    - writing executive summary",
+    "evaluate_report": "[6/9] EVALUATE   - report-level quality gate",
+    "revise_sections": "[6.5/9] REVISION - rewriting flagged sections",
+    "human_review": "[7/9] REVIEW     - final human review (interactive)",
     "compile_report": "[8/9] COMPILE    - assembling final report",
     "persist_report": "[9/9] PERSIST    - saving to database",
 }
@@ -115,32 +115,75 @@ def _resume_and_announce(
 
 
 def _interactive_review(
-    sections: list[dict],
+    payload: dict,
     cfg: dict,
     graph,
     *,
     quiet: bool = False,
     interactive: bool = False,
 ) -> bool:
-    """Prompt the user to review drafted sections before final compilation.
+    """Prompt the user to perform the final review of the evaluated report.
 
     Runs inside the worker thread after the graph has been interrupted at the
-    ``human_review`` node. Resumes the graph with a ``Command(resume=...)`` and
-    streams the remaining node updates. Returns True when the pipeline was
-    resumed (approve/edit), False when the reviewer cancelled/rejected the report.
+    ``human_review`` node (after summary/evaluation/revisions). Resumes the
+    graph with a ``Command(resume=...)`` and streams the remaining node updates
+    (compile/persist, or summary/evaluation refresh after edits). Returns True
+    when the pipeline was resumed (approve/edit), False when cancelled/rejected.
     """
+    if isinstance(payload, list):
+        payload = {"sections": payload}
+    sections = payload.get("sections") or []
+
     print(f"\n{'=' * 60}")
-    print(f"  HUMAN REVIEW — {len(sections)} sections drafted")
+    print(f"  FINAL HUMAN REVIEW — {len(sections)} sections ready")
     print(f"{'=' * 60}")
+    message = str(payload.get("message") or "").strip()
+    if message:
+        print(message)
+    summary = str(payload.get("summary") or "").strip()
+    if summary:
+        summary_preview = summary[:600].replace("\n", " ")
+        suffix = "..." if len(summary) > 600 else ""
+        print(f"\nExecutive summary: {summary_preview}{suffix}")
+    evaluation = payload.get("report_evaluation") or {}
+    if isinstance(evaluation, dict) and evaluation:
+        score = evaluation.get("score")
+        min_score = evaluation.get("min_score")
+        rounds = payload.get("revision_rounds", evaluation.get("revision_rounds", 0))
+        score_text = f"{float(score):.2f}" if score is not None else "n/a"
+        min_text = f"{float(min_score):.2f}" if min_score is not None else "n/a"
+        print(
+            f"\nQuality evaluation: {score_text}/10 (target >= {min_text}); "
+            f"revision rounds: {rounds}"
+        )
+        llm_score = evaluation.get("llm_score")
+        if llm_score is not None:
+            print(f"LLM advisory score: {float(llm_score):.2f}/10")
+        issues = evaluation.get("issues") or []
+        if issues:
+            print("Issues: " + "; ".join(str(i)[:160] for i in issues[:5]))
+        flags = evaluation.get("revise_sections") or []
+        if flags:
+            print(f"Evaluator revision flags: {flags}")
+    audit = payload.get("claim_audit_summary") or {}
+    if isinstance(audit, dict) and audit:
+        metrics = audit.get("metrics") or {}
+        issues = audit.get("issues") or []
+        status = audit.get("semantic_status")
+        print(
+            f"\nClaim audit: semantic status={status}; issues={len(issues)}; "
+            f"metrics={metrics}"
+        )
+
     for i, sec in enumerate(sections):
         body_preview = (sec.get("body") or "")[:300].replace("\n", " ")
         print(f"\n--- Section {i + 1}: {sec.get('heading', '?')} ---")
         print(f"  {body_preview}{'...' if len(sec.get('body', '')) > 300 else ''}")
 
     print(f"\n{'=' * 60}")
-    print("  [a] Approve and continue")
+    print("  [a] Approve and compile the final report")
     print("  [e] Edit a section (enter index, then paste replacement)")
-    print("  [q] Cancel")
+    print("  [q] Cancel / reject")
     print(f"{'=' * 60}")
 
     while True:
@@ -221,7 +264,7 @@ def main(argv: list[str] | None = None) -> int:
             if "__interrupt__" in chunk:
                 interrupt_val = chunk["__interrupt__"][0].value
                 resumed = _interactive_review(
-                    interrupt_val.get("sections") or [],
+                    interrupt_val,
                     cfg,
                     graph,
                     quiet=args.quiet,

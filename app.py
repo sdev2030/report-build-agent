@@ -158,7 +158,7 @@ class ReportRequest(BaseModel):
     topic: str = Field(..., min_length=3, max_length=500, description="Topic to research and report on")
     sections: int | None = Field(None, description="Target section count (validated against configured bounds)")
     out_dir: str | None = Field(None, max_length=256, description="Override output directory for this run")
-    interactive: bool = Field(False, description="Pause after drafting for human review before final compile")
+    interactive: bool = Field(False, description="Pause after evaluation and revisions for final human review before compile")
 
     @field_validator("topic")
     @classmethod
@@ -410,8 +410,9 @@ def _worker(
                     interrupt_val = chunk["__interrupt__"][0].value
                     with state.tasks_lock:
                         task["status"] = "awaiting_review"
+                        task["phase"] = "review"
                         task["review_payload"] = interrupt_val
-                        _log(task, "paused: awaiting human review of drafted sections")
+                        _log(task, "paused: awaiting final human review of evaluated report")
                     paused = True
                     break
                 for node, update in chunk.items():
@@ -439,7 +440,7 @@ def _worker(
 
 
 def _resume_worker(app: FastAPI, task_id: str, decision: dict) -> None:
-    """Resume an interrupted graph in a concurrency-limited background thread."""
+    """Resume an interrupted final-review graph in a concurrency-limited background thread."""
     state = app.state
     semaphore: threading.Semaphore = state.runs_semaphore
 
@@ -470,8 +471,9 @@ def _resume_worker(app: FastAPI, task_id: str, decision: dict) -> None:
                     interrupt_val = chunk["__interrupt__"][0].value
                     with state.tasks_lock:
                         task["status"] = "awaiting_review"
+                        task["phase"] = "review"
                         task["review_payload"] = interrupt_val
-                        _log(task, "paused: awaiting human review of drafted sections")
+                        _log(task, "paused: awaiting final human review of evaluated report")
                     paused = True
                     break
                 for node, update in chunk.items():
@@ -700,7 +702,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/tasks/{task_id}/review")
     def review_task(task_id: str, body: ReviewDecision, request: Request) -> dict:
-        """Queue resume of an interactive report task in the worker pool."""
+        """Queue resume of an awaiting final-review report task in the worker pool."""
         _require_auth(app.state.settings, request)
         decision: dict = {"action": body.action, "feedback": body.feedback}
         if body.sections:
