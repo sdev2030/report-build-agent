@@ -219,6 +219,44 @@ def test_persisted_evaluation_and_audit_drive_unified_rubric():
     assert result["passed"] is True
 
 
+def test_golden_regression_unverified_heavy_report_fails_evidence_gate():
+    topic = BENCHMARK_TOPICS[1].topic
+    record = _clean_record(topic)
+    sentence = f"{topic} outlook assessment remains unverified [unverified]."
+    body = " ".join([sentence] * 40)
+    record["sections"] = [
+        {"heading": "1. Overview", "body": body, "index": 0},
+        {"heading": "2. Current state", "body": body, "index": 1},
+        {"heading": "3. Outlook", "body": body, "index": 2},
+    ]
+    result = evaluate_report_record(record, Settings(), BENCHMARK_TOPICS[1])
+    metrics = result["metrics"]
+    assert metrics["citation_coverage"] == 1.0
+    assert metrics["evidence_coverage"] == 0.0
+    assert metrics["supported_cited_ratio"] == 0.0
+    assert metrics["unverified_claims"] > 0
+    assert result["rubric"]["criteria"]["evidence_coverage"] is False
+    assert result["rubric"]["criteria"]["supported_cited_ratio"] is False
+    assert result["passed"] is False
+    assert any("evidence coverage 0% below benchmark minimum" in i for i in result["issues"])
+
+
+def test_golden_regression_low_retrieval_source_count_and_diversity_fail():
+    topic = BENCHMARK_TOPICS[1].topic
+    record = _clean_record(topic)
+    record["sources"] = record["sources"][:2]
+    result = evaluate_report_record(record, Settings(), BENCHMARK_TOPICS[1])
+    metrics = result["metrics"]
+    assert metrics["retrieved_source_count"] == 2
+    assert metrics["unique_domains"] == 2
+    criteria = result["rubric"]["criteria"]
+    assert criteria["retrieved_source_count"] is False
+    assert criteria["source_diversity"] is False
+    assert result["passed"] is False
+    assert any("retrieved source count 2 below benchmark minimum" in i for i in result["issues"])
+    assert any("unique source domains 2 below benchmark minimum" in i for i in result["issues"])
+
+
 def test_evaluate_saved_reports_and_run_benchmark(tmp_path):
     db_path = tmp_path / "eval.db"
     store = ReportStore(db_path)

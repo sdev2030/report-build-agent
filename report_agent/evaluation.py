@@ -37,8 +37,11 @@ class BenchmarkTopic:
     min_sections: int = 3
     max_sections: int = 8
     min_source_count: int = 5
+    min_retrieved_source_count: int = 5
+    min_unique_domains: int = 5
     min_citation_coverage: float = 0.6
     min_evidence_coverage: float = 0.5
+    min_supported_cited_ratio: float = 0.6
     min_word_compliance: float = 0.6
     min_rubric_score: float = 7.0
     min_keyword_coverage: float = 0.5
@@ -229,6 +232,9 @@ def evaluate_report_record(
         "citation_coverage": citation_coverage >= (spec.min_citation_coverage if spec else settings.citation_min_coverage),
         "evidence_coverage": evidence_coverage >= (spec.min_evidence_coverage if spec else settings.evidence_min_coverage),
         "source_count": source_metrics["source_count"] >= (spec.min_source_count if spec else 5),
+        "retrieved_source_count": source_metrics["retrieved_source_count"] >= (spec.min_retrieved_source_count if spec else 5),
+        "source_diversity": source_metrics["unique_domains"] >= (spec.min_unique_domains if spec else 5),
+        "supported_cited_ratio": supported_ratio >= (spec.min_supported_cited_ratio if spec else 0.6),
         "word_budget": float(word_metrics["word_compliance"]) >= (spec.min_word_compliance if spec else 0.6),
         "heading_structure": heading_metrics["heading_structure_ok"],
     }
@@ -256,9 +262,24 @@ def evaluate_report_record(
         issues.append(
             f"error: source count {source_metrics['source_count']} below benchmark minimum"
         )
+    if not criteria["retrieved_source_count"]:
+        issues.append(
+            f"error: retrieved source count {source_metrics['retrieved_source_count']} "
+            "below benchmark minimum"
+        )
+    if not criteria["source_diversity"]:
+        issues.append(
+            f"error: unique source domains {source_metrics['unique_domains']} "
+            "below benchmark minimum"
+        )
     if not criteria["evidence_coverage"]:
         issues.append(
             f"error: evidence coverage {evidence_coverage:.0%} below benchmark minimum"
+        )
+    if not criteria["supported_cited_ratio"]:
+        issues.append(
+            f"error: supported cited claim ratio {supported_ratio:.0%} "
+            "below benchmark minimum"
         )
     if errors:
         issues.append(f"error: {len(errors)} pipeline diagnostic(s) recorded")
