@@ -1,15 +1,15 @@
-# Report Generation Agent — pinned to the project venv versions
-langchain>=1.4,<2
-langchain-core>=1.6,<2
-langchain-openai>=1.6,<2
-langgraph>=1.2,<2
-langgraph-prebuilt>=1.1,<2
-openai>=3.9
-ddgs>=9.16
-requests>=2.31
-lxml>=6.0
-Markdown>=3.10
-python-dotenv>=1.2
+# Report Generation Agent — exact versions verified in the project venv
+langchain==1.4.0
+langchain-core==1.6.2
+langchain-openai==1.6.1
+langgraph==1.2.11
+langgraph-prebuilt==1.1.0
+openai==3.9.0
+ddgs==9.16.0
+requests==2.34.2
+lxml==6.1.3
+Markdown==3.10.3
+python-dotenv==1.2.3
 # Web API
-fastapi>=0.115
-uvicorn>=0.30
+fastapi==0.141.1
+uvicorn==0.52.4

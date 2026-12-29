@@ -316,10 +316,15 @@ def _prune_tasks_locked(state) -> None:
         removable = [
             (tid, task)
             for tid, task in state.tasks.items()
-            if task.get("status") in ("completed", "failed")
+            if task.get("status") in ("completed", "failed", "awaiting_review")
         ]
         removable.sort(
-            key=lambda item: item[1].get("finished_at") or item[1].get("created_at") or ""
+            key=lambda item: (
+                item[1].get("finished_at")
+                or item[1].get("started_at")
+                or item[1].get("created_at")
+                or ""
+            )
         )
         for tid, _ in removable:
             if len(state.tasks) <= max_tasks:
@@ -585,6 +590,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         s: Settings = app.state.settings
         probe = _probe_model_status(s)
         with app.state.tasks_lock:
+            _prune_tasks_locked(app.state)
             queued = sum(1 for t in app.state.tasks.values() if t["status"] == "queued")
             running = sum(1 for t in app.state.tasks.values() if t["status"] == "running")
             active_runs = app.state.active_runs
@@ -651,6 +657,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def get_task(task_id: str, request: Request) -> dict:
         _require_auth(app.state.settings, request)
         with app.state.tasks_lock:
+            _prune_tasks_locked(app.state)
             task = app.state.tasks.get(task_id)
             response = _task_response(task) if task is not None else None
         if response is None:
@@ -717,6 +724,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if body.sections:
             decision["sections"] = [s.model_dump() for s in body.sections]
         with app.state.tasks_lock:
+            _prune_tasks_locked(app.state)
             task = app.state.tasks.get(task_id)
             entry = app.state.graphs.get(task_id)
             if task is None:

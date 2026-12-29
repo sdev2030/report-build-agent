@@ -815,6 +815,43 @@ def test_stale_tasks_and_graphs_pruned(client):
     assert "old-task" not in app.state.graphs
 
 
+def test_stale_awaiting_review_task_pruned_on_read(client):
+    app = client.app
+    app.state.settings.task_ttl_seconds = 60
+    old = app_module._new_task("await-old", "old review topic")
+    old["status"] = "awaiting_review"
+    old["started_at"] = "2000-01-01T00:00:00"
+    app.state.tasks["await-old"] = old
+    app.state.graphs["await-old"] = (object(), {})
+    assert client.get("/api/tasks/await-old").status_code == 404
+    assert "await-old" not in app.state.tasks
+    assert "await-old" not in app.state.graphs
+
+
+def test_stored_task_cap_covers_awaiting_review(client):
+    app = client.app
+    app.state.settings.max_stored_tasks = 2
+    app.state.settings.task_ttl_seconds = 0
+    for tid, status, ts in (
+        ("old-done", "completed", "2000-01-01T00:00:00"),
+        ("old-review", "awaiting_review", "2001-01-01T00:00:00"),
+        ("mid-done", "completed", "2002-01-01T00:00:00"),
+        ("new-done", "completed", "2030-01-01T00:00:00"),
+    ):
+        task = app_module._new_task(tid, tid)
+        task["status"] = status
+        task["finished_at"] = ts if status == "completed" else None
+        task["started_at"] = ts
+        task["created_at"] = ts
+        app.state.tasks[tid] = task
+        app.state.graphs[tid] = (object(), {})
+    client.get("/api/health")
+    assert len(app.state.tasks) == 2
+    assert "old-done" not in app.state.tasks
+    assert "old-review" not in app.state.tasks
+    assert "new-done" in app.state.tasks
+
+
 class _FakePipelineGraph:
     def __init__(self, fail: bool = False):
         self.fail = fail
