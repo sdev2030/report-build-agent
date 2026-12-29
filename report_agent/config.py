@@ -228,7 +228,10 @@ class Settings:
         default_factory=lambda: _env_float("EVALUATOR_MIN_SCORE", 7.0)
     )
     evaluator_max_tokens: int = field(
-        default_factory=lambda: _env_int("EVALUATOR_MAX_TOKENS", 4096)
+        default_factory=lambda: _env_int("EVALUATOR_MAX_TOKENS", 6144)
+    )
+    evaluator_overview_char_budget: int = field(
+        default_factory=lambda: _env_int("EVALUATOR_OVERVIEW_CHAR_BUDGET", 6000)
     )
     evaluator_max_revision_rounds: int = field(
         default_factory=lambda: _env_int("EVALUATOR_MAX_REVISION_ROUNDS", 1)
@@ -344,6 +347,9 @@ class Settings:
         self.critic_max_tokens = _clamp_int(self.critic_max_tokens, 1)
         self.evaluator_min_score = _clamp_float(self.evaluator_min_score, 0.0, 10.0)
         self.evaluator_max_tokens = _clamp_int(self.evaluator_max_tokens, 1)
+        self.evaluator_overview_char_budget = _clamp_int(
+            self.evaluator_overview_char_budget, 400
+        )
         self.evaluator_max_revision_rounds = _clamp_int(
             self.evaluator_max_revision_rounds, 0
         )

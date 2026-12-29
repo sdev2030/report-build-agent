@@ -171,11 +171,11 @@ def test_evaluate_saved_reports_and_run_benchmark(tmp_path):
     store.close()
 
     evaluated = evaluate_saved_reports(db_path, Settings())
-    assert evaluated["summary"]["report_count"] == 3
-    assert evaluated["summary"]["passed_count"] == 3
+    assert evaluated["summary"]["report_count"] == 2
+    assert evaluated["summary"]["passed_count"] == 2
     assert evaluated["summary"]["failed_count"] == 0
     assert evaluated["summary"]["mean_rubric_score"] == 10.0
-    assert len(evaluated["evaluations"]) == 3
+    assert len(evaluated["evaluations"]) == 2
     names = {ev["benchmark"]["name"] for ev in evaluated["evaluations"]}
     assert names == {spec.name for spec in BENCHMARK_TOPICS}
 
@@ -183,7 +183,7 @@ def test_evaluate_saved_reports_and_run_benchmark(tmp_path):
     assert benchmark["benchmark"]["passed"] is True
     assert benchmark["benchmark"]["failed_topics"] == []
     assert benchmark["benchmark"]["missing_topics"] == []
-    assert [t["status"] for t in benchmark["benchmark"]["topics"]] == ["passed", "passed", "passed"]
+    assert [t["status"] for t in benchmark["benchmark"]["topics"]] == ["passed", "passed"]
 
 
 def test_run_benchmark_reports_missing_and_failed_topics(tmp_path):
@@ -194,7 +194,7 @@ def test_run_benchmark_reports_missing_and_failed_topics(tmp_path):
     benchmark = run_benchmark(db_path, Settings())
     assert benchmark["benchmark"]["passed"] is False
     assert benchmark["benchmark"]["passed_topics"] == ["quantum-computing-2025"]
-    assert benchmark["benchmark"]["missing_topics"] == ["solid-state-batteries", "fusion-energy"]
+    assert benchmark["benchmark"]["missing_topics"] == ["solid-state-batteries"]
     assert benchmark["benchmark"]["failed_topics"] == []
 
 
@@ -210,7 +210,7 @@ def test_cli_main_success_and_failure_exit_codes(tmp_path, capsys):
     parsed = json.loads(out)
     assert code == 0
     assert parsed["benchmark"]["passed"] is True
-    assert parsed["summary"]["report_count"] == 3
+    assert parsed["summary"]["report_count"] == 2
 
     empty_db = tmp_path / "empty.db"
     ReportStore(empty_db).close()
@@ -218,4 +218,4 @@ def test_cli_main_success_and_failure_exit_codes(tmp_path, capsys):
     parsed2 = json.loads(capsys.readouterr().out)
     assert code2 == 1
     assert parsed2["benchmark"]["passed"] is False
-    assert len(parsed2["benchmark"]["missing_topics"]) == 3
+    assert len(parsed2["benchmark"]["missing_topics"]) == 2

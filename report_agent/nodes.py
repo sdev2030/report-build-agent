@@ -1415,7 +1415,7 @@ def evaluate_report_node(state: ReportState, settings: Settings) -> dict:
     status = "llm"
     try:
         overview = _build_summary_digest(
-            sections, outline, settings.summary_digest_char_budget
+            sections, outline, settings.evaluator_overview_char_budget
         )
         audit_summary = _format_audit_summary(audit)
         llm = get_llm_with_fallback(

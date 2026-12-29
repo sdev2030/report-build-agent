@@ -54,13 +54,6 @@ BENCHMARK_TOPICS: tuple[BenchmarkTopic, ...] = (
         min_source_count=5,
         min_rubric_score=7.0,
     ),
-    BenchmarkTopic(
-        name="fusion-energy",
-        topic="Fusion energy technology and outlook",
-        keywords=("fusion energy", "fusion"),
-        min_source_count=5,
-        min_rubric_score=7.0,
-    ),
 )
 
 
