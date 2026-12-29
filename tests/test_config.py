@@ -1,0 +1,144 @@
+"""Tests for Settings invariants, outline validation, and fallback outlines."""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock, patch
+
+from langchain_core.messages import HumanMessage
+
+from report_agent import nodes
+from report_agent.config import Settings
+from report_agent.nodes import fallback_outline, normalize_outline
+
+
+class FakeResp:
+    def __init__(self, content: str, usage: dict | None = None):
+        self.content = content
+        self.usage_metadata = usage or {}
+
+
+def test_settings_invariants_are_clamped():
+    s = Settings(
+        min_sections=0,
+        max_sections=0,
+        target_sections=5,
+        critic_min_score=99,
+        temperature=-1,
+        max_research_steps=-5,
+        web_fetch_max_bytes=0,
+        web_fetch_timeout_s=0,
+        max_concurrent_runs=0,
+        max_queued_runs=-1,
+        task_ttl_seconds=-3,
+        max_stored_tasks=-1,
+        health_probe_timeout_s=0,
+        section_words=(600, 100),
+        brief_char_budget=1,
+        summary_digest_char_budget=1,
+    )
+    assert s.min_sections == 1
+    assert s.max_sections == 1
+    assert s.target_sections == 1
+    assert s.critic_min_score == 10.0
+    assert s.temperature == 0.0
+    assert s.max_research_steps == 1
+    assert s.web_fetch_max_bytes == 1
+    assert s.web_fetch_timeout_s == 1
+    assert s.max_concurrent_runs == 1
+    assert s.max_queued_runs == 0
+    assert s.task_ttl_seconds == 0
+    assert s.max_stored_tasks == 0
+    assert s.health_probe_timeout_s == 1
+    assert s.section_words == (600, 600)
+    assert s.brief_char_budget == 100
+    assert s.summary_digest_char_budget == 400
+
+
+def test_settings_min_greater_than_max_is_normalized():
+    s = Settings(min_sections=6, max_sections=3, target_sections=4)
+    assert s.min_sections == 6
+    assert s.max_sections == 6
+    assert s.target_sections == 6
+
+
+def test_settings_section_words_defaults_and_env_overrides(monkeypatch):
+    s = Settings()
+    assert s.section_words == (350, 600)
+    monkeypatch.setenv("SECTION_WORD_MIN", "300")
+    monkeypatch.setenv("SECTION_WORD_MAX", "500")
+    s2 = Settings()
+    assert s2.section_words == (300, 500)
+
+
+def test_normalize_outline_rejects_invalid_shapes():
+    s = Settings()
+    assert normalize_outline("not a dict", "topic", s) is None
+    assert normalize_outline({"report_title": "T", "sections": "oops"}, "topic", s) is None
+    assert normalize_outline({"report_title": "T", "sections": [{"objective": "no heading"}]}, "topic", s) is None
+    assert normalize_outline({"report_title": "T", "sections": [None, 42]}, "topic", s) is None
+
+
+def test_normalize_outline_coerces_fields_and_skips_malformed():
+    s = Settings()
+    raw = {
+        "report_title": "Validated Title",
+        "sections": [
+            {"heading": "1. Intro", "objective": None, "key_points": "one point"},
+            {"heading": "", "objective": "bad"},
+            {"heading": "2. Core", "key_points": [1, "two"]},
+            "bad section",
+        ],
+    }
+    out = normalize_outline(raw, "topic", s)
+    assert out is not None
+    assert out["report_title"] == "Validated Title"
+    assert len(out["sections"]) == s.min_sections
+    assert out["sections"][0]["heading"] == "1. Intro"
+    assert out["sections"][0]["objective"] == "Develop this section thoroughly."
+    assert out["sections"][0]["key_points"] == ["one point"]
+    assert out["sections"][1]["heading"] == "2. Core"
+    assert out["sections"][1]["key_points"] == ["1", "two"]
+
+
+def test_fallback_outline_honors_requested_section_count():
+    for n in (3, 4, 5, 6, 7, 8):
+        out = fallback_outline("topic", n)
+        assert len(out["sections"]) == n
+        assert len({s["heading"] for s in out["sections"]}) == n
+    assert len(fallback_outline("topic", 1)["sections"]) == 3
+    assert len(fallback_outline("topic", 20)["sections"]) == 12
+
+
+def test_plan_outline_retries_with_validation_feedback():
+    settings = Settings()
+    settings.db_path = ""
+    fake_llm = MagicMock()
+    calls = []
+
+    def fake_invoke(messages):
+        calls.append(messages)
+        if len(calls) == 1:
+            return FakeResp("this is not valid json")
+        return FakeResp(
+            '{"report_title":"Retry Report","sections":['
+            '{"heading":"1. Intro","objective":"o","key_points":["p"]},'
+            '{"heading":"2. Body","objective":"o","key_points":["p"]},'
+            '{"heading":"3. End","objective":"o","key_points":["p"]}]}',
+            {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        )
+
+    fake_llm.invoke.side_effect = fake_invoke
+    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+        out = nodes.plan_outline_node(
+            {"topic": "topic", "research_brief": "brief"}, settings
+        )
+
+    assert len(calls) == 2
+    second_prompt = next(
+        m.content for m in calls[1] if isinstance(m, HumanMessage)
+    )
+    assert "previous response could not be validated" in second_prompt
+    assert out["outline"]["report_title"] == "Retry Report"
+    assert len(out["outline"]["sections"]) == 3
+    assert out["usage"]["total_tokens"] == 2
+    assert any("attempt 1" in e for e in out["errors"])

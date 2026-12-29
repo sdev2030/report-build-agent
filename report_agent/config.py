@@ -46,6 +46,28 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _clamp_int(value: int, lo: int, hi: int | None = None) -> int:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        n = lo
+    n = max(lo, n)
+    if hi is not None:
+        n = min(hi, n)
+    return n
+
+
+def _clamp_float(value: float, lo: float, hi: float | None = None) -> float:
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        n = lo
+    n = max(lo, n)
+    if hi is not None:
+        n = min(hi, n)
+    return n
+
+
 @dataclass
 class Settings:
     """Tunables for model access, research, the pipeline, and output."""
@@ -110,7 +132,12 @@ class Settings:
     summary_digest_char_budget: int = field(
         default_factory=lambda: _env_int("SUMMARY_DIGEST_CHAR_BUDGET", 12000)
     )
-    section_words: tuple[int, int] = (350, 600)
+    section_words: tuple[int, int] = field(
+        default_factory=lambda: (
+            _env_int("SECTION_WORD_MIN", 350),
+            _env_int("SECTION_WORD_MAX", 600),
+        )
+    )
     # Concurrency cap for parallel section writing (Send fan-out). 0 = one
     # in-flight LLM call per section (fully parallel).
     section_max_parallel: int = field(
@@ -166,3 +193,57 @@ class Settings:
     max_stored_tasks: int = field(
         default_factory=lambda: _env_int("REPORT_MAX_STORED_TASKS", 200)
     )
+
+    def __post_init__(self) -> None:
+        """Validate/clamp configuration invariants so no invalid knob crashes a run."""
+        self.base_url = (self.base_url or DEFAULT_BASE_URL).strip() or DEFAULT_BASE_URL
+        self.model = (self.model or DEFAULT_MODEL).strip() or DEFAULT_MODEL
+        self.api_key = (self.api_key or "tensorfold").strip() or "tensorfold"
+        self.temperature = _clamp_float(self.temperature, 0.0, 2.0)
+        self.max_tokens = _clamp_int(self.max_tokens, 1)
+        self.outline_max_tokens = _clamp_int(self.outline_max_tokens, 1)
+        self.section_max_tokens = _clamp_int(self.section_max_tokens, 1)
+        self.llm_timeout_s = _clamp_int(self.llm_timeout_s, 1)
+        self.llm_max_retries = _clamp_int(self.llm_max_retries, 0)
+        self.fallback_base_url = (self.fallback_base_url or "").strip()
+        self.fallback_model = (self.fallback_model or "").strip()
+        self.fallback_api_key = (self.fallback_api_key or "").strip()
+
+        self.max_research_steps = _clamp_int(self.max_research_steps, 1)
+        self.web_search_results = _clamp_int(self.web_search_results, 1)
+        self.web_search_timeout_s = _clamp_int(self.web_search_timeout_s, 1)
+        self.web_fetch_max_chars = _clamp_int(self.web_fetch_max_chars, 1)
+        self.web_fetch_max_bytes = _clamp_int(self.web_fetch_max_bytes, 1)
+        self.web_fetch_timeout_s = _clamp_int(self.web_fetch_timeout_s, 1)
+
+        min_sections = _clamp_int(self.min_sections, 1)
+        max_sections = _clamp_int(self.max_sections, min_sections)
+        self.min_sections = min_sections
+        self.max_sections = max_sections
+        self.target_sections = _clamp_int(self.target_sections, min_sections, max_sections)
+        self.brief_char_budget = _clamp_int(self.brief_char_budget, 100)
+        self.summary_digest_char_budget = _clamp_int(
+            self.summary_digest_char_budget, 400
+        )
+
+        words = self.section_words
+        if isinstance(words, (list, tuple)) and len(words) == 2:
+            word_min = _clamp_int(words[0], 1)
+            word_max = _clamp_int(words[1], word_min)
+            self.section_words = (word_min, word_max)
+        else:
+            self.section_words = (350, 600)
+        self.section_max_parallel = _clamp_int(self.section_max_parallel, 0)
+
+        self.critic_min_score = _clamp_float(self.critic_min_score, 0.0, 10.0)
+        self.critic_max_tokens = _clamp_int(self.critic_max_tokens, 1)
+
+        self.out_dir = (self.out_dir or "reports").strip() or "reports"
+        self.db_path = (self.db_path or "").strip()
+        self.max_concurrent_runs = _clamp_int(self.max_concurrent_runs, 1)
+        self.max_queued_runs = _clamp_int(self.max_queued_runs, 0)
+        self.api_token = (self.api_token or "").strip()
+        self.cors_origins = (self.cors_origins or "").strip()
+        self.health_probe_timeout_s = _clamp_int(self.health_probe_timeout_s, 1)
+        self.task_ttl_seconds = _clamp_int(self.task_ttl_seconds, 0)
+        self.max_stored_tasks = _clamp_int(self.max_stored_tasks, 0)

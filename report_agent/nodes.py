@@ -30,6 +30,7 @@ from langchain_core.messages import (
     ToolMessage,
 )
 from langgraph.types import interrupt
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from . import prompts
 from .citations import SourceRegistry, validate_citations
@@ -325,7 +326,19 @@ def fallback_outline(topic: str, n: int) -> dict:
         "Challenges, Risks, and Limitations",
         "Future Outlook and Conclusion",
     ]
-    n = max(3, min(n, len(pool)))
+    n = max(3, min(int(n), 12))
+    while len(pool) < n:
+        extra = len(pool) + 1
+        pool.append(
+            {
+                "objective": "Cover any additional important considerations.",
+                "key_points": [
+                    "Notable nuances and edge cases",
+                    "Secondary implications and open questions",
+                ],
+            }
+        )
+        headings.append(f"Additional Considerations {extra - 5}")
     # Always keep the introduction (0) and the outlook (last); fill the
     # middle from pool[1:-1] until we reach n sections.
     mid_count = max(0, n - 2)
@@ -341,29 +354,69 @@ def fallback_outline(topic: str, n: int) -> dict:
     return {"report_title": f"{topic}: A Research Report", "sections": sections}
 
 
+class OutlineSectionSpec(BaseModel):
+    """Validated outline section specification (coerces loose LLM output)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    heading: str = Field(..., min_length=1, max_length=200)
+    objective: str = Field(default="Develop this section thoroughly.", min_length=1, max_length=1000)
+    key_points: list[str] = Field(default_factory=list)
+
+    @field_validator("heading", mode="before")
+    @classmethod
+    def _coerce_heading(cls, value: Any) -> str:
+        return str(value).strip()[:200] if value is not None else ""
+
+    @field_validator("objective", mode="before")
+    @classmethod
+    def _coerce_objective(cls, value: Any) -> str:
+        text = str(value).strip()[:1000] if value is not None else ""
+        return text or "Develop this section thoroughly."
+
+    @field_validator("key_points", mode="before")
+    @classmethod
+    def _coerce_key_points(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value.strip()] if value.strip() else []
+        if isinstance(value, (list, tuple)):
+            return [str(point).strip() for point in value if str(point).strip()]
+        return []
+
+
+class OutlineSpec(BaseModel):
+    """Validated outline wrapper."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    report_title: str = ""
+    sections: list[OutlineSectionSpec] = Field(default_factory=list)
+
+    @field_validator("report_title", mode="before")
+    @classmethod
+    def _coerce_title(cls, value: Any) -> str:
+        return str(value).strip()[:200] if value is not None else ""
+
+
 def normalize_outline(raw: Any, topic: str, settings: Settings) -> dict | None:
-    """Validate/normalize a parsed outline; None when unusable."""
+    """Validate/normalize a parsed outline via Pydantic; None when unusable."""
     if not isinstance(raw, dict):
         return None
-    sections = raw.get("sections")
-    if not isinstance(sections, list) or not sections:
+    sections_raw = raw.get("sections")
+    if not isinstance(sections_raw, list) or not sections_raw:
         return None
 
     cleaned: list[dict] = []
-    for s in sections:
-        if not isinstance(s, dict):
+    for item in sections_raw:
+        if not isinstance(item, dict):
             continue
-        heading = str(s.get("heading") or "").strip()
-        if not heading:
+        try:
+            section = OutlineSectionSpec.model_validate(item)
+        except ValidationError:
             continue
-        key_points = [str(p).strip() for p in (s.get("key_points") or []) if str(p).strip()]
-        cleaned.append(
-            {
-                "heading": heading,
-                "objective": str(s.get("objective") or "Develop this section thoroughly.").strip(),
-                "key_points": key_points,
-            }
-        )
+        cleaned.append(section.model_dump())
     if not cleaned:
         return None
 
@@ -379,7 +432,11 @@ def normalize_outline(raw: Any, topic: str, settings: Settings) -> dict | None:
             }
         )
 
-    title = str(raw.get("report_title") or "").strip() or f"{topic}: A Research Report"
+    title = OutlineSpec.model_validate(
+        {"report_title": raw.get("report_title") or ""}
+    ).report_title.strip()
+    if not title:
+        title = f"{topic}: A Research Report"
     return {"report_title": title[:160], "sections": cleaned}
 
 
@@ -391,14 +448,21 @@ def plan_outline_node(state: ReportState, settings: Settings) -> dict:
 
     outline: dict | None = None
     usage: dict = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    prompt = prompts.outline_prompt(
+    prompt_base = prompts.outline_prompt(
         topic,
         brief,
         settings.target_sections,
         settings.min_sections,
         settings.max_sections,
     )
+    last_error = ""
     for attempt in (1, 2):
+        prompt = prompt_base
+        if last_error:
+            prompt += (
+                "\n\nYour previous response could not be validated: "
+                f"{last_error}\nReturn ONLY valid JSON matching the required shape."
+            )
         try:
             llm = get_llm_with_fallback(settings, max_tokens=settings.outline_max_tokens)
             resp = llm.invoke([SystemMessage(prompts.OUTLINE_SYSTEM), HumanMessage(prompt)])
@@ -408,13 +472,18 @@ def plan_outline_node(state: ReportState, settings: Settings) -> dict:
             outline = normalize_outline(parsed, topic, settings)
             if outline is not None:
                 break
+            last_error = (
+                "JSON parse failed or outline schema validation failed "
+                "(need report_title plus non-empty sections with valid heading/objective/key_points)."
+            )
             _note(
                 errors,
                 f"outline JSON could not be parsed on attempt {attempt} "
                 f"(raw head: {raw_text[:120]!r})",
             )
         except Exception as exc:  # noqa: BLE001
-            _note(errors, f"outline generation failed on attempt {attempt}: {type(exc).__name__}: {str(exc)[:200]}")
+            last_error = f"{type(exc).__name__}: {str(exc)[:200]}"
+            _note(errors, f"outline generation failed on attempt {attempt}: {last_error}")
 
     if outline is None:
         _note(errors, "using deterministic fallback outline")
