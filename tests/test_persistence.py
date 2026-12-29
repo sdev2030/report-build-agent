@@ -197,7 +197,8 @@ def test_schema_file_matches_fallback(db, tmp_path):
             "html_path", "markdown", "html", "outline", "sections", "sources",
             "errors", "section_count", "source_count", "word_count", "status",
             "created_at", "token_usage", "claim_audit", "report_evaluation",
-            "revision_rounds", "retrieval_trace", "settings_snapshot", "model",
+            "revision_rounds", "retrieval_trace", "settings_snapshot",
+            "review_metadata", "model",
         }
         assert cols == expected
 
@@ -211,6 +212,7 @@ def test_sota_metadata_roundtrip(db):
             revision_rounds=2,
             retrieval_trace={"fetch_count": 3, "sections": []},
             settings_snapshot={"model": "test-model", "retrieval": {"fetch_top": 3}},
+            review_metadata={"action": "edit", "edited_indices": [1]},
             model="test-model",
         )
     )
@@ -220,6 +222,8 @@ def test_sota_metadata_roundtrip(db):
     assert row["revision_rounds"] == 2
     assert row["retrieval_trace"]["fetch_count"] == 3
     assert row["settings_snapshot"]["model"] == "test-model"
+    assert row["review_metadata"]["action"] == "edit"
+    assert row["review_metadata"]["edited_indices"] == [1]
     assert row["model"] == "test-model"
     summary = store.list_reports()[0]
     assert summary["model"] == "test-model"
@@ -267,5 +271,6 @@ def test_open_migrates_legacy_database(db):
     assert row["revision_rounds"] == 0
     assert row["retrieval_trace"] == {}
     assert row["settings_snapshot"] == {}
+    assert row["review_metadata"] == {}
     assert row["model"] == ""
     store.close()

@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from langchain.agents import create_agent
 from langchain_core.messages import (
@@ -709,12 +710,94 @@ def _section_keywords(spec: dict) -> str:
     return " ".join(part for part in (heading, objective, " ".join(points)) if part)
 
 
+_AUTHORITATIVE_DOMAINS = {
+    "arxiv.org", "nature.com", "science.org", "ieee.org", "acm.org",
+    "pubmed.ncbi.nlm.nih.gov", "nih.gov", "who.int", "nasa.gov",
+    "energy.gov", "iea.org", "weforum.org", "mit.edu", "stanford.edu",
+    "deloitte.com", "mckinsey.com", "bcg.com", "statista.com",
+    "reuters.com", "apnews.com", "bbc.com",
+}
+
+
+def _source_host(src: dict) -> str:
+    url = str(src.get("url") or "").strip()
+    if not url:
+        return ""
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+    return host[4:] if host.startswith("www.") else host
+
+
+def source_authority_score(src: dict) -> float:
+    """Heuristic authority/reliability score in [0.2, 1.0] from source domain."""
+    host = _source_host(src)
+    if not host:
+        return 0.3
+    root = host.split(".", 1)[-1] if host.count(".") > 1 else host
+    if host.endswith((".gov", ".edu")) or root in ("gov", "edu"):
+        return 0.95
+    if host in _AUTHORITATIVE_DOMAINS or any(
+        host.endswith("." + domain) or host == domain
+        for domain in _AUTHORITATIVE_DOMAINS
+    ):
+        return 0.9
+    if host.endswith(".org"):
+        return 0.7
+    if host.endswith(".arxiv.org") or host.startswith("arxiv."):
+        return 0.9
+    if host.endswith((".blog", ".medium.com", ".substack.com", ".wordpress.com")):
+        return 0.4
+    return 0.55
+
+
+def source_freshness_score(src: dict) -> float:
+    """Heuristic freshness score from publication years in source metadata."""
+    text = " ".join(
+        [
+            str(src.get("title") or ""),
+            str(src.get("url") or ""),
+            str(src.get("snippet") or ""),
+            str(src.get("evidence") or "")[:4000],
+        ]
+    )
+    years = [int(y) for y in re.findall(r"\b(19\d{2}|20\d{2})\b", text)]
+    if not years:
+        return 0.5
+    latest = max(years)
+    current_year = datetime.now().year
+    gap = current_year - latest
+    if gap <= 1:
+        return 1.0
+    if gap == 2:
+        return 0.8
+    if gap == 3:
+        return 0.65
+    if gap == 4:
+        return 0.45
+    return 0.25
+
+
+def _source_content_key(src: dict) -> str:
+    """Normalized content fingerprint used to deduplicate mirrored sources."""
+    evidence = re.sub(r"\s+", " ", str(src.get("evidence") or "").strip()).lower()
+    if evidence:
+        return "evidence:" + evidence[:900]
+    snippet = re.sub(r"\s+", " ", str(src.get("snippet") or "").strip()).lower()
+    if snippet:
+        return "snippet:" + snippet[:400]
+    title = re.sub(r"\s+", " ", str(src.get("title") or "").strip()).lower()
+    url = canonicalize_url(str(src.get("url") or ""))
+    return "title:" + (title[:160] or url)
+
+
 def _rank_sources_for_section(spec: dict, sources: list, limit: int) -> list[tuple[float, dict]]:
     keywords = _section_keywords(spec)
     keyword_set = set(content_tokens(keywords))
     if not keyword_set:
         return []
-    ranked: list[tuple[float, int, dict]] = []
+    raw_ranked: list[tuple[float, int, dict]] = []
     for src in sources or []:
         if not isinstance(src, dict) or not src.get("url"):
             continue
@@ -731,9 +814,30 @@ def _rank_sources_for_section(spec: dict, sources: list, limit: int) -> list[tup
             continue
         read_state = str(src.get("read_state") or "discovered")
         bonus = 0.45 if read_state == "retrieved" else 0.25 if read_state == "partial" else 0.0
-        ranked.append((overlap + bonus, int(src.get("id") or 0), src))
-    ranked.sort(key=lambda item: (-item[0], item[1]))
-    return [(score, src) for score, _, src in ranked[: max(1, int(limit))]]
+        authority = source_authority_score(src)
+        freshness = source_freshness_score(src)
+        score = overlap + bonus + 0.20 * authority + 0.15 * freshness
+        raw_ranked.append((score, int(src.get("id") or 0), src))
+    raw_ranked.sort(key=lambda item: (-item[0], item[1]))
+
+    # Drop content-duplicate sources (mirrors/reprints) while preserving the
+    # highest-ranked representative, then slightly penalize repeated domains
+    # to encourage source independence.
+    deduped: list[tuple[float, int, dict]] = []
+    seen_content: set[str] = set()
+    domain_counts: dict[str, int] = {}
+    for score, source_id, src in raw_ranked:
+        key = _source_content_key(src)
+        if key in seen_content:
+            continue
+        seen_content.add(key)
+        host = _source_host(src)
+        repeat = domain_counts.get(host, 0)
+        domain_counts[host] = repeat + 1
+        adjusted = score - min(0.15, 0.05 * repeat)
+        deduped.append((adjusted, source_id, src))
+    deduped.sort(key=lambda item: (-item[0], item[1]))
+    return [(score, src) for score, _, src in deduped[: max(1, int(limit))]]
 
 
 def build_section_packets(
@@ -1402,17 +1506,35 @@ def human_review_node(state: ReportState, settings: Settings) -> dict:
         }
     )
 
-    out: dict = {"review_feedback": "", "review_rejected": False}
+    out: dict = {
+        "review_feedback": "",
+        "review_rejected": False,
+        "review_metadata": {
+            "action": "approve",
+            "feedback": "",
+            "edited_indices": [],
+            "approved": True,
+            "rejected": False,
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+        },
+    }
     errors: list[str] = []
+    metadata = dict(out["review_metadata"])
     if isinstance(decision, dict):
         if decision.get("feedback"):
             out["review_feedback"] = str(decision["feedback"]).strip()
+            metadata["feedback"] = out["review_feedback"]
         action = str(decision.get("action") or "approve").strip().lower()
+        metadata["action"] = action
         if action == "reject":
             out["review_rejected"] = True
+            metadata["approved"] = False
+            metadata["rejected"] = True
             _note(errors, "human review rejected the report")
         elif action not in ("approve", "edit"):
             out["review_rejected"] = True
+            metadata["approved"] = False
+            metadata["rejected"] = True
             _note(errors, f"human review invalid action {action!r}; rejecting report")
         else:
             edited = decision.get("sections") or []
@@ -1430,18 +1552,32 @@ def human_review_node(state: ReportState, settings: Settings) -> dict:
                 known = {sec.get("index") for sec in sections if isinstance(sec.get("index"), int)}
                 updated = []
                 applied = 0
+                applied_indices: list[int] = []
                 for sec in sections:
                     idx = sec.get("index")
                     if isinstance(idx, int) and idx in edits:
-                        updated.append({**sec, "body": edits[idx]})
+                        updated.append(
+                            {
+                                **sec,
+                                "body": edits[idx],
+                                "human_reviewed": True,
+                                "human_edited": True,
+                            }
+                        )
                         applied += 1
+                        applied_indices.append(idx)
                     else:
-                        updated.append(sec)
+                        updated.append({**sec, "human_reviewed": True})
                 out["sections"] = updated
+                metadata["edited_indices"] = sorted(applied_indices)
                 _note(errors, f"human review: {applied} section(s) edited by reviewer")
                 unknown = set(edits) - known
                 if unknown:
                     _note(errors, f"human review ignored unknown section index(es): {sorted(unknown)}")
+            elif action == "edit":
+                # Reviewer requested edits but supplied none; mark reviewed only.
+                metadata["edited_indices"] = []
+    out["review_metadata"] = metadata
     out["errors"] = errors
     _say(f"human review decision: {str(decision)[:120]}")
     return out
@@ -1659,6 +1795,13 @@ def evaluate_report_node(state: ReportState, settings: Settings) -> dict:
     summary = state.get("summary") or ""
     sources = state.get("sources") or []
     rounds = int(state.get("revision_rounds") or 0)
+    protected_human_sections = [
+        pos
+        for pos, sec in enumerate(sections)
+        if isinstance(sec, dict)
+        and sec.get("human_edited")
+        and not settings.revise_human_edits
+    ]
 
     audit, semantic_usage, semantic_errors = _claims_audit_with_semantics(
         sections,
@@ -1700,6 +1843,7 @@ def evaluate_report_node(state: ReportState, settings: Settings) -> dict:
             "suggestions": det_suggestions,
             "revise_sections": [],
             "needs_revision": False,
+            "protected_human_sections": protected_human_sections,
             "revision_rounds": rounds,
             "diagnostic_count": diagnostic_count,
             "metrics": det_metrics,
@@ -1769,6 +1913,9 @@ def evaluate_report_node(state: ReportState, settings: Settings) -> dict:
     for idx in det_flags + llm_flags:
         if 0 <= idx < len(sections) and idx not in flags:
             flags.append(idx)
+    # Protect human-edited sections from automatic evaluator revisions unless
+    # explicitly allowed by settings.
+    flags = [idx for idx in flags if idx not in protected_human_sections]
     flags = flags[: settings.evaluator_max_sections_to_revise]
     suggestions = llm_suggestions or det_suggestions
     needs_revision = bool(flags) and rounds < settings.evaluator_max_revision_rounds and (
@@ -1787,6 +1934,7 @@ def evaluate_report_node(state: ReportState, settings: Settings) -> dict:
         "suggestions": suggestions,
         "revise_sections": flags,
         "needs_revision": needs_revision,
+        "protected_human_sections": protected_human_sections,
         "revision_rounds": rounds,
         "diagnostic_count": diagnostic_count,
         "metrics": det_metrics,
@@ -1867,6 +2015,21 @@ def revise_report_sections_node(state: ReportState, settings: Settings) -> dict:
         if 0 <= idx < len(sections) and idx not in targets:
             targets.append(idx)
     targets = targets[: settings.evaluator_max_sections_to_revise]
+    protected_indices = {
+        idx
+        for idx, sec in enumerate(sections)
+        if isinstance(sec, dict)
+        and sec.get("human_edited")
+        and not settings.revise_human_edits
+    }
+    skipped_protected = [idx for idx in targets if idx in protected_indices]
+    if skipped_protected:
+        _note(
+            errors,
+            f"revision skipped human-edited section(s) {skipped_protected} "
+            "(protected by REPORT_REVISE_HUMAN_EDITS=false)",
+        )
+        targets = [idx for idx in targets if idx not in protected_indices]
 
     issues = evaluation.get("issues") or []
     base_feedback = str(evaluation.get("suggestions") or "").strip()
@@ -1948,7 +2111,12 @@ def revise_report_sections_node(state: ReportState, settings: Settings) -> dict:
                     errors,
                     idx,
                 ):
-                    updated[idx] = {**sec, "body": new_body}
+                    updated[idx] = {
+                        **sec,
+                        "body": new_body,
+                        "revised_by": "auto_revision",
+                        "revision_round": rounds + 1,
+                    }
                     revised_count += 1
             except Exception as exc:  # noqa: BLE001 - revision must not crash
                 _note(
@@ -2083,6 +2251,7 @@ def _settings_snapshot(settings: Settings) -> dict:
             "overview_char_budget": settings.evaluator_overview_char_budget,
             "max_revision_rounds": settings.evaluator_max_revision_rounds,
             "max_sections_to_revise": settings.evaluator_max_sections_to_revise,
+            "revise_human_edits": settings.revise_human_edits,
         },
         "critic": {
             "enabled": settings.critic_enabled,
@@ -2161,6 +2330,7 @@ def persist_report_node(state: ReportState, settings: Settings) -> dict:
         ),
         "retrieval_trace": state.get("retrieval_trace") or {},
         "settings_snapshot": _settings_snapshot(settings),
+        "review_metadata": state.get("review_metadata") or {},
         "model": settings.model,
     }
 

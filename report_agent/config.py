@@ -286,6 +286,11 @@ class Settings:
     evaluator_max_sections_to_revise: int = field(
         default_factory=lambda: _env_int("EVALUATOR_MAX_SECTIONS_TO_REVISE", 3)
     )
+    # By default human-edited sections are protected from the evaluator's
+    # automatic revision loop; set true to allow automatic rewrites.
+    revise_human_edits: bool = field(
+        default_factory=lambda: _env_bool("REPORT_REVISE_HUMAN_EDITS", False)
+    )
 
     # --- output ------------------------------------------------------------
     out_dir: str = field(default_factory=lambda: _env("REPORT_OUT_DIR", "reports"))

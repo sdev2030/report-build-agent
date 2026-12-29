@@ -164,6 +164,18 @@ def render_markdown(state: ReportState, settings: Settings) -> str:
                 f"source diversity {float(breakdown.get('source_diversity', 0.0)):.2f}"
                 f"{advisory}*"
             )
+    review = state.get("review_metadata") or {}
+    if review:
+        edited = review.get("edited_indices") or []
+        feedback = str(review.get("feedback") or "").strip()
+        review_line = (
+            f"*Human review: {review.get('action', 'approve')}; "
+            f"approved={bool(review.get('approved', True))}; "
+            f"edited sections={edited}"
+        )
+        if feedback:
+            review_line += f"; feedback: {feedback[:160]}"
+        lines.append(review_line + "*")
     return "\n".join(lines)
 
 

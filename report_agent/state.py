@@ -78,12 +78,17 @@ class SectionDraft(TypedDict, total=False):
 
     `index` is the position of this section in the outline; it is written by
     the parallel writer (each `Send` task) and used to restore outline order
-    after the fan-out completes.
+    after the fan-out completes. Human review provenance and revision metadata
+    are preserved on the section draft.
     """
 
     heading: str
     body: str
     index: int
+    human_reviewed: bool
+    human_edited: bool
+    revised_by: str
+    revision_round: int
 
 
 class ReportState(TypedDict, total=False):
@@ -114,3 +119,4 @@ class ReportState(TypedDict, total=False):
     # human-in-the-loop: notes/edits supplied on resume after an interrupt
     review_feedback: str
     review_rejected: bool
+    review_metadata: dict  # recorded reviewer action/edits/approval provenance

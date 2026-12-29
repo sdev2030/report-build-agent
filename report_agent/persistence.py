@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS reports (
     revision_rounds INTEGER NOT NULL DEFAULT 0,
     retrieval_trace TEXT    NOT NULL DEFAULT '{}',
     settings_snapshot TEXT  NOT NULL DEFAULT '{}',
+    review_metadata TEXT    NOT NULL DEFAULT '{}',
     model           TEXT    NOT NULL DEFAULT '',
     status          TEXT    NOT NULL DEFAULT 'completed',
     created_at      TEXT    NOT NULL
@@ -95,6 +96,7 @@ _JSON_COLUMNS = (
     "report_evaluation",
     "retrieval_trace",
     "settings_snapshot",
+    "review_metadata",
 )
 _JSON_DEFAULTS = {
     "outline": {},
@@ -106,6 +108,7 @@ _JSON_DEFAULTS = {
     "report_evaluation": {},
     "retrieval_trace": {},
     "settings_snapshot": {},
+    "review_metadata": {},
 }
 
 # Columns added after the initial schema; applied idempotently on open so
@@ -117,6 +120,7 @@ _MIGRATION_COLUMNS = {
     "revision_rounds": "INTEGER NOT NULL DEFAULT 0",
     "retrieval_trace": "TEXT NOT NULL DEFAULT '{}'",
     "settings_snapshot": "TEXT NOT NULL DEFAULT '{}'",
+    "review_metadata": "TEXT NOT NULL DEFAULT '{}'",
     "model": "TEXT NOT NULL DEFAULT ''",
 }
 
@@ -219,6 +223,7 @@ class ReportStore:
             "revision_rounds": int(record.get("revision_rounds") or 0),
             "retrieval_trace": _json_text(record.get("retrieval_trace") or {}),
             "settings_snapshot": _json_text(record.get("settings_snapshot") or {}),
+            "review_metadata": _json_text(record.get("review_metadata") or {}),
             "model": str(record.get("model") or ""),
             "status": str(record.get("status") or "completed"),
             "created_at": str(record.get("created_at") or ""),

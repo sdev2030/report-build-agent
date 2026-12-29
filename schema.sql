@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS reports (
     revision_rounds INTEGER NOT NULL DEFAULT 0,
     retrieval_trace TEXT    NOT NULL DEFAULT '{}',
     settings_snapshot TEXT  NOT NULL DEFAULT '{}',
+    review_metadata TEXT    NOT NULL DEFAULT '{}',
     model           TEXT    NOT NULL DEFAULT '',
     status          TEXT    NOT NULL DEFAULT 'completed',
     created_at      TEXT    NOT NULL

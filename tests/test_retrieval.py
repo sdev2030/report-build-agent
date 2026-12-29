@@ -138,6 +138,93 @@ def test_build_section_packets_attaches_multiple_relevant_quotes():
     assert "Quantum roadmap targets 1000 qubits." in packet
 
 
+def test_packet_ranking_prefers_authoritative_fresh_sources_and_dedupes():
+    authoritative = {
+        "id": 1,
+        "title": "Quantum processors roadmap arXiv",
+        "url": "https://arxiv.org/abs/quantum-2025",
+        "snippet": "quantum processors roadmap qubits",
+        "read_state": "retrieved",
+        "evidence": (
+            "Quantum processors reached 100 qubits in 2025. "
+            "Quantum roadmap targets 1000 qubits."
+        ),
+    }
+    blog = {
+        "id": 2,
+        "title": "Quantum processors roadmap blog",
+        "url": "https://blog.example.com/quantum",
+        "snippet": "quantum processors roadmap qubits",
+        "read_state": "retrieved",
+        "evidence": "Quantum processors roadmap qubits processors updates.",
+    }
+    packet = nodes.build_section_packets(
+        [QUANTUM_SECTION],
+        "",
+        [blog, authoritative],
+        budget=3000,
+        source_limit=2,
+        quotes_per_source=2,
+    )["0"]
+    assert "[S1]" in packet and "[S2]" in packet
+    assert packet.index("[S1]") < packet.index("[S2]")
+
+    fresh = {
+        "id": 3,
+        "title": "Quantum processors roadmap 2025",
+        "url": "https://example.com/new",
+        "snippet": "",
+        "read_state": "retrieved",
+        "evidence": "Quantum processors roadmap targets 1000 qubits in 2025.",
+    }
+    stale = {
+        "id": 4,
+        "title": "Quantum processors roadmap archive",
+        "url": "https://example.com/old",
+        "snippet": "",
+        "read_state": "retrieved",
+        "evidence": "Quantum processors roadmap targets 990 qubits in 2015.",
+    }
+    packet_fresh = nodes.build_section_packets(
+        [QUANTUM_SECTION],
+        "",
+        [stale, fresh],
+        budget=3000,
+        source_limit=2,
+        quotes_per_source=1,
+    )["0"]
+    assert packet_fresh.index("[S3]") < packet_fresh.index("[S4]")
+
+    duplicate_evidence = "Quantum processors reached 100 qubits in 2025."
+    dup_a = {
+        "id": 5,
+        "title": "Quantum processors mirror A",
+        "url": "https://arxiv.org/abs/a",
+        "snippet": "",
+        "read_state": "retrieved",
+        "evidence": duplicate_evidence,
+    }
+    dup_b = {
+        "id": 6,
+        "title": "Quantum processors mirror B",
+        "url": "https://blog.example.com/b",
+        "snippet": "",
+        "read_state": "retrieved",
+        "evidence": duplicate_evidence,
+    }
+    packet_dedupe = nodes.build_section_packets(
+        [QUANTUM_SECTION],
+        "",
+        [dup_b, dup_a],
+        budget=3000,
+        source_limit=3,
+        quotes_per_source=2,
+    )["0"]
+    assert "[S5]" in packet_dedupe
+    assert "[S6]" not in packet_dedupe
+    assert packet_dedupe.count("Quote:") == 1
+
+
 def test_build_section_packets_respects_budget_and_snippet_fallback():
     sources = [
         {

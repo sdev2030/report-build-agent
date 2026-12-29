@@ -77,6 +77,7 @@ def test_sota_budget_and_overlap_defaults():
     assert "plan_outline=medium" in s.reasoning_efforts
     assert "evaluate_report=medium" in s.reasoning_efforts
     assert "semantic_verify=low" in s.reasoning_efforts
+    assert s.revise_human_edits is False
 
 
 def test_settings_min_greater_than_max_is_normalized():

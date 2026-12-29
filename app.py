@@ -235,6 +235,7 @@ class ReportDetail(ReportSummary):
     report_evaluation: dict = Field(default_factory=dict)
     retrieval_trace: dict = Field(default_factory=dict)
     settings_snapshot: dict = Field(default_factory=dict)
+    review_metadata: dict = Field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -679,6 +680,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "report_evaluation": row.get("report_evaluation") or {},
             "retrieval_trace": row.get("retrieval_trace") or {},
             "settings_snapshot": row.get("settings_snapshot") or {},
+            "review_metadata": row.get("review_metadata") or {},
         }
 
     @app.post("/api/tasks/{task_id}/review")

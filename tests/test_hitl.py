@@ -11,14 +11,15 @@ Covers:
 
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from langgraph.graph import END
 
-from report_agent import cli
+from report_agent import cli, nodes
 from report_agent.config import Settings
 from report_agent.graph import build_report_graph, route_after_review
 from report_agent.nodes import human_review_node
+from report_agent.report import render_markdown
 from report_agent.state import _merge_sections
 
 
@@ -68,6 +69,9 @@ class TestHumanReviewNode:
             out = human_review_node(state, _settings())
         assert out["review_feedback"] == ""
         assert "sections" not in out
+        assert out["review_metadata"]["action"] == "approve"
+        assert out["review_metadata"]["approved"] is True
+        assert out["review_metadata"]["edited_indices"] == []
 
     def test_approve_with_feedback(self):
         state = {"sections": SECTIONS, "outline": {}}
@@ -94,6 +98,12 @@ class TestHumanReviewNode:
         assert updated[0]["body"] == "original A"
         assert updated[1]["body"] == "new B body"
         assert updated[2]["body"] == "original C"
+        assert updated[0].get("human_reviewed") is True
+        assert updated[0].get("human_edited") is not True
+        assert updated[1]["human_edited"] is True
+        assert updated[1]["human_reviewed"] is True
+        assert out["review_metadata"]["action"] == "edit"
+        assert out["review_metadata"]["edited_indices"] == [1]
 
     def test_non_dict_decision_is_safe(self):
         state = {"sections": SECTIONS, "outline": {}}
@@ -114,6 +124,8 @@ class TestHumanReviewNode:
         assert out["review_feedback"] == "needs work"
         assert "sections" not in out
         assert any("rejected" in e for e in out["errors"])
+        assert out["review_metadata"]["approved"] is False
+        assert out["review_metadata"]["rejected"] is True
 
     def test_unknown_action_fails_closed(self):
         state = {"sections": SECTIONS, "outline": {}}
@@ -137,6 +149,141 @@ class TestHumanReviewNode:
         assert out["sections"][1]["body"] == "new B"
         assert any("invalid section index" in e for e in out["errors"])
         assert any("unknown section index" in e for e in out["errors"])
+
+
+class FakeResp:
+    def __init__(self, content: str):
+        self.content = content
+        self.usage_metadata = {}
+
+
+SUPPORTED_SOURCES = [
+    {
+        "id": 1,
+        "title": "Quantum source",
+        "url": "https://example.com/q",
+        "snippet": "",
+        "read_state": "retrieved",
+        "evidence": "Quantum processors reached 100 qubits in 2025.",
+    }
+]
+
+
+def test_evaluator_protects_human_edited_sections_from_revision_flags():
+    settings = Settings()
+    settings.db_path = ""
+    settings.evaluator_enabled = True
+    sections = [
+        {
+            "heading": "1. Edited",
+            "body": "Uncited reviewer-edited prose about quantum processors without citations.",
+            "index": 0,
+            "human_edited": True,
+            "human_reviewed": True,
+        },
+        {
+            "heading": "2. Draft",
+            "body": "Uncited drafted prose about quantum outlook without citations.",
+            "index": 1,
+        },
+    ]
+    fake_llm = MagicMock()
+    fake_llm.invoke.return_value = FakeResp(
+        '{"score": 9.0, "issues": [], "revise_sections": [], "suggestions": ""}'
+    )
+    state = {
+        "topic": "quantum",
+        "outline": {"report_title": "Quantum Report", "sections": []},
+        "sections": sections,
+        "summary": "summary",
+        "sources": SUPPORTED_SOURCES,
+    }
+    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+        out = nodes.evaluate_report_node(state, settings)
+    ev = out["report_evaluation"]
+    assert ev["protected_human_sections"] == [0]
+    assert ev["revise_sections"] == [1]
+    assert ev["needs_revision"] is True
+
+    settings.revise_human_edits = True
+    state["usage"] = {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+        out2 = nodes.evaluate_report_node(state, settings)
+    assert out2["report_evaluation"]["protected_human_sections"] == []
+    assert out2["report_evaluation"]["revise_sections"] == [0, 1]
+
+
+def test_revision_skips_human_edited_section_and_records_revision_provenance():
+    settings = Settings()
+    settings.db_path = ""
+    settings.evaluator_max_sections_to_revise = 2
+    improved = " ".join(["grounded"] * 400) + " [S1]"
+    fake_llm = MagicMock()
+    fake_llm.invoke.return_value = FakeResp(improved)
+    sections = [
+        {
+            "heading": "1. Edited",
+            "body": "Reviewer-edited body that must stay unchanged.",
+            "index": 0,
+            "human_edited": True,
+            "human_reviewed": True,
+        },
+        {
+            "heading": "2. Draft",
+            "body": "Drafted body that may be revised automatically.",
+            "index": 1,
+        },
+    ]
+    state = {
+        "topic": "quantum",
+        "outline": {
+            "report_title": "Quantum Report",
+            "sections": [
+                {"heading": "1. Edited", "objective": "o", "key_points": ["p"]},
+                {"heading": "2. Draft", "objective": "o2", "key_points": ["p2"]},
+            ],
+        },
+        "sections": sections,
+        "sources": SUPPORTED_SOURCES,
+        "section_packets": {"0": "PACKET ZERO", "1": "PACKET ONE"},
+        "research_brief": "brief",
+        "report_evaluation": {
+            "revise_sections": [0, 1],
+            "issues": ["weak grounding"],
+            "suggestions": "Add citations",
+        },
+        "revision_rounds": 0,
+    }
+    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+        out = nodes.revise_report_sections_node(state, settings)
+    assert fake_llm.invoke.call_count == 1
+    assert out["sections"][0]["body"] == sections[0]["body"]
+    assert out["sections"][0]["human_edited"] is True
+    assert out["sections"][1]["body"] == improved.strip()
+    assert out["sections"][1]["revised_by"] == "auto_revision"
+    assert out["sections"][1]["revision_round"] == 1
+    assert any("revision skipped human-edited section(s) [0]" in e for e in out["errors"])
+
+
+def test_render_markdown_records_human_review_provenance():
+    state = {
+        "topic": "T",
+        "outline": {"report_title": "Report", "sections": []},
+        "sections": [],
+        "summary": "S",
+        "sources": [],
+        "errors": [],
+        "review_metadata": {
+            "action": "edit",
+            "feedback": "clarified timeline",
+            "edited_indices": [1],
+            "approved": True,
+        },
+    }
+    md = render_markdown(state, Settings())
+    assert "Human review: edit" in md
+    assert "edited sections=[1]" in md
+    assert "feedback: clarified timeline" in md
 
 
 def test_route_after_review():

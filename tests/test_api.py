@@ -322,6 +322,7 @@ def test_report_detail_includes_sota_metadata(client, app_env):
             "report_evaluation": {"score": 8.4, "rubric": {"score": 8.4}},
             "retrieval_trace": {"fetch_count": 4, "sections": []},
             "settings_snapshot": {"model": "DeepSeek-V4.1-Flash-1214"},
+            "review_metadata": {"action": "edit", "edited_indices": [0]},
             "created_at": "2026-01-01T00:00:00",
         }
     )
@@ -333,6 +334,8 @@ def test_report_detail_includes_sota_metadata(client, app_env):
     assert detail["report_evaluation"]["rubric"]["score"] == 8.4
     assert detail["retrieval_trace"]["fetch_count"] == 4
     assert detail["settings_snapshot"]["model"] == "DeepSeek-V4.1-Flash-1214"
+    assert detail["review_metadata"]["action"] == "edit"
+    assert detail["review_metadata"]["edited_indices"] == [0]
     summary = next(
         r for r in client.get("/api/reports").json()["reports"] if r["id"] == rid
     )
