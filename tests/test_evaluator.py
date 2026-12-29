@@ -315,6 +315,9 @@ def test_route_after_evaluation_is_bounded():
     settings = _settings(evaluator_min_score=7.0, evaluator_max_revision_rounds=1)
     assert route_after_evaluation({"report_evaluation": {"enabled": False}}, settings) == "compile_report"
     assert route_after_evaluation(
+        {"report_evaluation": {"enabled": False}}, settings, interactive=True
+    ) == "human_review"
+    assert route_after_evaluation(
         {"report_evaluation": {"enabled": True, "score": 6.0, "revise_sections": [0]}, "revision_rounds": 0},
         settings,
     ) == "revise_sections"
@@ -327,6 +330,11 @@ def test_route_after_evaluation_is_bounded():
         settings,
     ) == "compile_report"
     assert route_after_evaluation(
+        {"report_evaluation": {"enabled": True, "score": 8.0, "revise_sections": [0]}, "revision_rounds": 0},
+        settings,
+        interactive=True,
+    ) == "human_review"
+    assert route_after_evaluation(
         {"report_evaluation": {"enabled": True, "score": 8.0, "revise_sections": [0], "needs_revision": True}, "revision_rounds": 0},
         settings,
     ) == "revise_sections"
@@ -337,6 +345,15 @@ def test_route_after_evaluation_is_bounded():
     assert route_after_evaluation(
         {"report_evaluation": {"enabled": True, "score": 6.0, "revise_sections": []}, "revision_rounds": 0},
         settings,
+    ) == "compile_report"
+    assert route_after_evaluation(
+        {
+            "report_evaluation": {"enabled": True, "score": 6.0, "revise_sections": [0]},
+            "revision_rounds": 0,
+            "final_review_completed": True,
+        },
+        settings,
+        interactive=True,
     ) == "compile_report"
 
 

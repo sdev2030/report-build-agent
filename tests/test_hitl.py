@@ -14,6 +14,8 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 from langgraph.graph import END
+from langgraph.types import Command
+import report_agent.graph as graph_mod
 
 from report_agent import cli, nodes
 from report_agent.config import Settings
@@ -61,10 +63,44 @@ class TestGraphStructure:
             ):
                 assert name in graph.nodes, f"{name} missing (interactive={interactive})"
 
+    def test_final_review_gate_edges(self):
+        interactive_graph = build_report_graph(_settings(), interactive=True)
+        interactive_edges = {
+            (edge.source, edge.target) for edge in interactive_graph.get_graph().edges
+        }
+        assert ("write_section", "synthesize_summary") in interactive_edges
+        assert ("evaluate_report", "human_review") in interactive_edges
+        assert ("human_review", "synthesize_summary") in interactive_edges
+        assert ("human_review", "compile_report") in interactive_edges
+        assert ("human_review", "__end__") in interactive_edges
+        assert ("compile_report", "persist_report") in interactive_edges
+
+        default_graph = build_report_graph(_settings(), interactive=False)
+        default_edges = {
+            (edge.source, edge.target) for edge in default_graph.get_graph().edges
+        }
+        assert ("write_section", "synthesize_summary") in default_edges
+        assert ("compile_report", "persist_report") in default_edges
+        assert not any(
+            src == "human_review" or dst == "human_review"
+            for src, dst in default_edges
+        )
+
 
 class TestHumanReviewNode:
     def test_approve_sets_no_sections(self):
-        state = {"sections": SECTIONS, "outline": {"report_title": "T"}}
+        state = {
+            "sections": SECTIONS,
+            "outline": {"report_title": "T"},
+            "summary": "Summary.",
+            "report_evaluation": {"score": 8.5},
+            "revision_rounds": 1,
+            "claim_audit": {
+                "metrics": {"evidence_coverage": 0.8},
+                "issues": [],
+                "semantic_verification": {"status": "llm"},
+            },
+        }
         with patch("report_agent.nodes.interrupt", return_value={"action": "approve"}):
             out = human_review_node(state, _settings())
         assert out["review_feedback"] == ""
@@ -72,6 +108,11 @@ class TestHumanReviewNode:
         assert out["review_metadata"]["action"] == "approve"
         assert out["review_metadata"]["approved"] is True
         assert out["review_metadata"]["edited_indices"] == []
+        assert out["review_metadata"]["stage"] == "final"
+        assert out["review_metadata"]["evaluation_score_at_review"] == 8.5
+        assert out["review_metadata"]["revision_rounds_at_review"] == 1
+        assert out["final_review_completed"] is True
+        assert out["review_refresh_required"] is False
 
     def test_approve_with_feedback(self):
         state = {"sections": SECTIONS, "outline": {}}
@@ -104,6 +145,9 @@ class TestHumanReviewNode:
         assert updated[1]["human_reviewed"] is True
         assert out["review_metadata"]["action"] == "edit"
         assert out["review_metadata"]["edited_indices"] == [1]
+        assert out["review_metadata"]["stage"] == "final"
+        assert out["final_review_completed"] is True
+        assert out["review_refresh_required"] is True
 
     def test_non_dict_decision_is_safe(self):
         state = {"sections": SECTIONS, "outline": {}}
@@ -112,6 +156,8 @@ class TestHumanReviewNode:
         assert out["review_feedback"] == ""
         assert out["review_rejected"] is False
         assert "sections" not in out
+        assert out["final_review_completed"] is True
+        assert out["review_refresh_required"] is False
 
     def test_reject_terminates_with_flag(self):
         state = {"sections": SECTIONS, "outline": {}}
@@ -121,6 +167,8 @@ class TestHumanReviewNode:
         ):
             out = human_review_node(state, _settings())
         assert out["review_rejected"] is True
+        assert out["final_review_completed"] is False
+        assert out["review_refresh_required"] is False
         assert out["review_feedback"] == "needs work"
         assert "sections" not in out
         assert any("rejected" in e for e in out["errors"])
@@ -132,7 +180,40 @@ class TestHumanReviewNode:
         with patch("report_agent.nodes.interrupt", return_value={"action": "bogus"}):
             out = human_review_node(state, _settings())
         assert out["review_rejected"] is True
+        assert out["final_review_completed"] is False
         assert any("invalid action" in e for e in out["errors"])
+
+    def test_interrupt_payload_includes_evaluated_report_context(self):
+        state = {
+            "sections": SECTIONS,
+            "outline": {"report_title": "T"},
+            "summary": "Executive summary.",
+            "report_evaluation": {"score": 7.4, "revise_sections": []},
+            "revision_rounds": 2,
+            "claim_audit": {
+                "metrics": {"evidence_coverage": 0.75},
+                "issues": ["weak section"],
+                "semantic_verification": {"status": "llm"},
+                "claims": [{"claim": "full claim list stays persisted"}],
+            },
+        }
+        with patch(
+            "report_agent.nodes.interrupt", return_value={"action": "approve"}
+        ) as mock_interrupt:
+            human_review_node(state, _settings())
+        payload = mock_interrupt.call_args[0][0]
+        assert payload["type"] == "final_report_review"
+        assert payload["stage"] == "final"
+        assert payload["summary"] == "Executive summary."
+        assert payload["report_evaluation"] == {"score": 7.4, "revise_sections": []}
+        assert payload["revision_rounds"] == 2
+        assert payload["claim_audit_summary"] == {
+            "metrics": {"evidence_coverage": 0.75},
+            "issues": ["weak section"],
+            "semantic_status": "llm",
+        }
+        assert payload["sections"] == SECTIONS
+        assert "claims" not in payload["claim_audit_summary"]
 
     def test_invalid_and_unknown_section_edits_are_reported(self):
         state = {"sections": SECTIONS, "outline": {}}
@@ -149,6 +230,19 @@ class TestHumanReviewNode:
         assert out["sections"][1]["body"] == "new B"
         assert any("invalid section index" in e for e in out["errors"])
         assert any("unknown section index" in e for e in out["errors"])
+        assert out["review_refresh_required"] is True
+
+    def test_edit_without_valid_applied_edits_does_not_refresh(self):
+        state = {"sections": SECTIONS, "outline": {}}
+        decision = {
+            "action": "edit",
+            "sections": [{"index": 99, "body": "ignored"}],
+        }
+        with patch("report_agent.nodes.interrupt", return_value=decision):
+            out = human_review_node(state, _settings())
+        assert out["review_metadata"]["edited_indices"] == []
+        assert out["review_refresh_required"] is False
+        assert out["final_review_completed"] is True
 
 
 class FakeResp:
@@ -288,8 +382,159 @@ def test_render_markdown_records_human_review_provenance():
 
 def test_route_after_review():
     assert route_after_review({"review_rejected": True}) == END
-    assert route_after_review({"review_rejected": False}) == "synthesize_summary"
-    assert route_after_review({}) == "synthesize_summary"
+    assert route_after_review({"review_rejected": False}) == "compile_report"
+    assert route_after_review({}) == "compile_report"
+    assert (
+        route_after_review({"review_rejected": False, "review_refresh_required": True})
+        == "synthesize_summary"
+    )
+
+
+def _stub_final_review_nodes(monkeypatch):
+    """Patch graph node functions to exercise final-review wiring hermetically."""
+
+    def fake_research(state, settings=None):
+        return {"research_brief": "brief", "sources": []}
+
+    def fake_outline(state, settings=None):
+        return {
+            "outline": {
+                "report_title": "T",
+                "sections": [
+                    {"heading": "1. A", "objective": "o", "key_points": ["p"]}
+                ],
+            }
+        }
+
+    def fake_retrieve(state, settings=None):
+        return {"section_packets": {"0": "packet"}, "retrieval_trace": {}}
+
+    def fake_write(state, settings=None, semaphore=None):
+        return {"sections": [{"heading": "1. A", "body": "body", "index": 0}]}
+
+    def fake_summary(state, settings=None):
+        return {"summary": f"summary-round-{state.get('revision_rounds', 0)}"}
+
+    def fake_evaluate(state, settings=None):
+        rounds = int(state.get("revision_rounds") or 0)
+        needs = rounds < 2
+        return {
+            "report_evaluation": {
+                "enabled": True,
+                "status": "llm",
+                "score": 6.0 if needs else 8.0,
+                "revise_sections": [0] if needs else [],
+                "needs_revision": needs,
+            }
+        }
+
+    def fake_revise(state, settings=None):
+        return {"revision_rounds": int(state.get("revision_rounds") or 0) + 1}
+
+    def fake_compile(state, settings=None):
+        return {"report_markdown": "md"}
+
+    def fake_persist(state, settings=None):
+        return {"report_id": 1}
+
+    monkeypatch.setattr(graph_mod, "research_node", fake_research)
+    monkeypatch.setattr(graph_mod, "plan_outline_node", fake_outline)
+    monkeypatch.setattr(graph_mod, "retrieve_evidence_node", fake_retrieve)
+    monkeypatch.setattr(graph_mod, "write_section_node", fake_write)
+    monkeypatch.setattr(graph_mod, "synthesize_summary_node", fake_summary)
+    monkeypatch.setattr(graph_mod, "evaluate_report_node", fake_evaluate)
+    monkeypatch.setattr(graph_mod, "revise_report_sections_node", fake_revise)
+    monkeypatch.setattr(graph_mod, "compile_report_node", fake_compile)
+    monkeypatch.setattr(graph_mod, "persist_report_node", fake_persist)
+
+
+def _run_to_final_review(monkeypatch):
+    _stub_final_review_nodes(monkeypatch)
+    settings = Settings()
+    settings.db_path = ""
+    graph = build_report_graph(settings, interactive=True)
+    cfg = {"configurable": {"thread_id": "hitl-final-review"}}
+    pre_nodes = []
+    payload = None
+    for chunk in graph.stream({"topic": "T"}, cfg, stream_mode="updates"):
+        if "__interrupt__" in chunk:
+            payload = chunk["__interrupt__"][0].value
+            break
+        pre_nodes.extend(chunk.keys())
+    assert payload is not None
+    assert payload["stage"] == "final"
+    return graph, cfg, pre_nodes, payload
+
+
+def test_interactive_final_review_approve_runs_eval_before_review(monkeypatch):
+    graph, cfg, pre_nodes, payload = _run_to_final_review(monkeypatch)
+    assert pre_nodes == [
+        "research",
+        "plan_outline",
+        "retrieve_evidence",
+        "write_section",
+        "synthesize_summary",
+        "evaluate_report",
+        "revise_sections",
+        "synthesize_summary",
+        "evaluate_report",
+        "revise_sections",
+        "synthesize_summary",
+        "evaluate_report",
+    ]
+    assert payload["summary"] == "summary-round-2"
+    assert payload["revision_rounds"] == 2
+
+    post_nodes = []
+    for chunk in graph.stream(
+        Command(resume={"action": "approve"}), cfg, stream_mode="updates"
+    ):
+        post_nodes.extend(chunk.keys())
+    assert post_nodes == ["human_review", "compile_report", "persist_report"]
+    final = graph.get_state(cfg).values
+    assert final.get("revision_rounds") == 2
+    assert final.get("final_review_completed") is True
+
+
+def test_interactive_final_review_edit_refreshes_summary_and_eval(monkeypatch):
+    graph, cfg, _, _ = _run_to_final_review(monkeypatch)
+    post_nodes = []
+    for chunk in graph.stream(
+        Command(
+            resume={
+                "action": "edit",
+                "sections": [{"index": 0, "body": "reviewer-edited body"}],
+            }
+        ),
+        cfg,
+        stream_mode="updates",
+    ):
+        post_nodes.extend(chunk.keys())
+    assert post_nodes == [
+        "human_review",
+        "synthesize_summary",
+        "evaluate_report",
+        "compile_report",
+        "persist_report",
+    ]
+    assert "revise_sections" not in post_nodes
+    final = graph.get_state(cfg).values
+    assert final.get("final_review_completed") is True
+    assert final.get("review_refresh_required") is True
+    assert final.get("review_metadata", {}).get("edited_indices") == [0]
+
+
+def test_interactive_final_review_reject_stops_without_compile(monkeypatch):
+    graph, cfg, _, _ = _run_to_final_review(monkeypatch)
+    post_nodes = []
+    for chunk in graph.stream(
+        Command(resume={"action": "reject"}), cfg, stream_mode="updates"
+    ):
+        post_nodes.extend(chunk.keys())
+    assert post_nodes == ["human_review"]
+    final = graph.get_state(cfg).values
+    assert final.get("review_rejected") is True
+    assert final.get("report_markdown") is None
 
 
 def test_cli_reject_returns_false_and_resumes_reject(monkeypatch):

@@ -1494,43 +1494,79 @@ def write_section_node(
 # ---------------------------------------------------------------------------
 
 
+def _review_claim_audit_summary(audit: dict) -> dict:
+    """Compact claim-audit fields safe/compact enough for the review payload."""
+    if not isinstance(audit, dict):
+        return {}
+    semantic = audit.get("semantic_verification") or {}
+    return {
+        "metrics": audit.get("metrics") or {},
+        "issues": audit.get("issues") or [],
+        "semantic_status": (
+            semantic.get("status") if isinstance(semantic, dict) else None
+        ),
+    }
+
+
 def human_review_node(state: ReportState, settings: Settings) -> dict:
-    """Pause for human review of the drafted sections (interactive mode only).
+    """Final human review of the evaluated report before compilation.
 
-    The graph is built with this node between `write_section` and
-    `synthesize_summary` only when interactive mode is on. The first
-    execution raises an interrupt (graph pauses, caller inspects state);
-    on resume, `interrupt()` returns the caller's decision:
+    The graph is built with this node after the bounded evaluator/revision
+    loop and before ``compile_report`` only when interactive mode is on. The
+    first execution raises an interrupt (graph pauses, caller inspects state);
+    on resume, ``interrupt()`` returns the caller's decision:
 
-        {"action": "approve"}                          -> proceed as-is
+        {"action": "approve"}                          -> compile evaluated report
         {"action": "edit", "sections": [{"index": i, "body": ...}, ...]}
-                                                         -> apply edits
+                                                         -> apply edits, refresh
+                                                            summary/evaluation,
+                                                            then compile
         {"action": "reject"}                           -> terminate the graph
                                                          without writing a report
 
     Sections are returned as the *full* ordered list so the index-based
-    `_merge_sections` reducer replaces edited bodies in place.
+    `_merge_sections` reducer replaces edited bodies in place. Reviewer edits
+    set ``review_refresh_required`` so the graph regenerates the summary and
+    reruns the evaluator/claim audit before compile, without another automatic
+    revision pass after the final decision.
     """
     sections = order_sections(state.get("sections") or [])
+    evaluation = state.get("report_evaluation") or {}
+    rounds = int(state.get("revision_rounds") or 0)
     decision = interrupt(
         {
-            "type": "review_sections",
-            "message": "Review the drafted sections, then approve or edit.",
+            "type": "final_report_review",
+            "stage": "final",
+            "message": (
+                "Final review: evaluated report ready. Review the summary, "
+                "quality evaluation, and sections, then approve, edit, or reject."
+            ),
             "outline": state.get("outline") or {},
             "sections": sections,
+            "summary": state.get("summary") or "",
+            "report_evaluation": dict(evaluation),
+            "revision_rounds": rounds,
+            "claim_audit_summary": _review_claim_audit_summary(
+                state.get("claim_audit") or {}
+            ),
         }
     )
 
     out: dict = {
         "review_feedback": "",
         "review_rejected": False,
+        "final_review_completed": True,
+        "review_refresh_required": False,
         "review_metadata": {
             "action": "approve",
+            "stage": "final",
             "feedback": "",
             "edited_indices": [],
             "approved": True,
             "rejected": False,
             "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "evaluation_score_at_review": evaluation.get("score"),
+            "revision_rounds_at_review": rounds,
         },
     }
     errors: list[str] = []
@@ -1543,11 +1579,13 @@ def human_review_node(state: ReportState, settings: Settings) -> dict:
         metadata["action"] = action
         if action == "reject":
             out["review_rejected"] = True
+            out["final_review_completed"] = False
             metadata["approved"] = False
             metadata["rejected"] = True
             _note(errors, "human review rejected the report")
         elif action not in ("approve", "edit"):
             out["review_rejected"] = True
+            out["final_review_completed"] = False
             metadata["approved"] = False
             metadata["rejected"] = True
             _note(errors, f"human review invalid action {action!r}; rejecting report")
@@ -1585,6 +1623,8 @@ def human_review_node(state: ReportState, settings: Settings) -> dict:
                         updated.append({**sec, "human_reviewed": True})
                 out["sections"] = updated
                 metadata["edited_indices"] = sorted(applied_indices)
+                if applied_indices:
+                    out["review_refresh_required"] = True
                 _note(errors, f"human review: {applied} section(s) edited by reviewer")
                 unknown = set(edits) - known
                 if unknown:

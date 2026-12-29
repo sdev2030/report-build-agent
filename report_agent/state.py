@@ -116,7 +116,9 @@ class ReportState(TypedDict, total=False):
     errors: Annotated[list[str], operator.add]
     # cumulative LLM token usage across all nodes/tasks
     usage: Annotated[dict, _merge_usage]
-    # human-in-the-loop: notes/edits supplied on resume after an interrupt
+    # human-in-the-loop: final review after evaluation/revision loop
     review_feedback: str
     review_rejected: bool
     review_metadata: dict  # recorded reviewer action/edits/approval provenance
+    final_review_completed: bool  # True after reviewer approves/edits final evaluated report
+    review_refresh_required: bool  # True when reviewer edits require summary/evaluation refresh
