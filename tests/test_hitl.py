@@ -307,6 +307,44 @@ def test_cli_reject_returns_false_and_resumes_reject(monkeypatch):
     assert invoked == [{"action": "reject"}]
 
 
+class FakeStreamGraph:
+    def __init__(self):
+        self.streamed = []
+
+    def stream(self, inp, cfg, stream_mode=None):
+        self.streamed.append(getattr(inp, "resume", inp))
+        yield {"synthesize_summary": {"summary": "S"}}
+        yield {"compile_report": {"report_markdown": "md"}}
+
+
+def test_cli_approve_streams_and_announces_remaining_nodes(monkeypatch, capsys):
+    graph = FakeStreamGraph()
+    answers = iter(["a"])
+    monkeypatch.setattr("builtins.input", lambda *_: next(answers))
+    sections = [{"heading": "A", "body": "body", "index": 0}]
+    result = cli._interactive_review(
+        sections, {}, graph, quiet=False, interactive=True
+    )
+    assert result is True
+    assert graph.streamed == [{"action": "approve"}]
+    assert "SUMMARY" in capsys.readouterr().out
+
+
+def test_cli_edit_streams_resume_with_body(monkeypatch, capsys):
+    graph = FakeStreamGraph()
+    answers = iter(["e", "0", "new body", ""])
+    monkeypatch.setattr("builtins.input", lambda *_: next(answers))
+    sections = [{"heading": "A", "body": "old", "index": 0}]
+    result = cli._interactive_review(
+        sections, {}, graph, quiet=False, interactive=True
+    )
+    assert result is True
+    assert graph.streamed == [
+        {"action": "edit", "sections": [{"index": 0, "body": "new body"}]}
+    ]
+    assert "SUMMARY" in capsys.readouterr().out
+
+
 class TestMergeSectionsReducer:
     def test_hitl_resume_replaces_by_index(self):
         """On resume the full section list is merged back; matching indices

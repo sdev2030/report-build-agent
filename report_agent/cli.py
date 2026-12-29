@@ -11,6 +11,8 @@ from __future__ import annotations
 import argparse
 import sys
 
+from langgraph.types import Command
+
 from . import __version__
 from .config import Settings
 from .graph import build_report_graph
@@ -99,16 +101,34 @@ def _announce(node: str, update: dict, quiet: bool, interactive: bool = False) -
         print(phases.get(node, f"[..] {node}"))
 
 
-def _interactive_review(sections: list[dict], cfg: dict, graph) -> bool:
+def _resume_and_announce(
+    graph, decision: dict, cfg: dict, quiet: bool, interactive: bool
+) -> None:
+    """Resume an interrupted graph and announce streamed node updates."""
+    for chunk in graph.stream(
+        Command(resume=decision), cfg, stream_mode="updates"
+    ):
+        if "__interrupt__" in chunk:
+            continue
+        for node, update in chunk.items():
+            _announce(node, update, quiet, interactive)
+
+
+def _interactive_review(
+    sections: list[dict],
+    cfg: dict,
+    graph,
+    *,
+    quiet: bool = False,
+    interactive: bool = False,
+) -> bool:
     """Prompt the user to review drafted sections before final compilation.
 
     Runs inside the worker thread after the graph has been interrupted at the
-    ``human_review`` node. Resumes the graph with a ``Command(resume=...)``.
-    Returns True when the pipeline was resumed (approve/edit), False when the
-    reviewer cancelled/rejected the report.
+    ``human_review`` node. Resumes the graph with a ``Command(resume=...)`` and
+    streams the remaining node updates. Returns True when the pipeline was
+    resumed (approve/edit), False when the reviewer cancelled/rejected the report.
     """
-    from langgraph.types import Command
-
     print(f"\n{'=' * 60}")
     print(f"  HUMAN REVIEW — {len(sections)} sections drafted")
     print(f"{'=' * 60}")
@@ -126,7 +146,9 @@ def _interactive_review(sections: list[dict], cfg: dict, graph) -> bool:
     while True:
         choice = input("Decision [a/e/q]: ").strip().lower()
         if choice in ("a", "approve", ""):
-            graph.invoke(Command(resume={"action": "approve"}), cfg)
+            _resume_and_announce(
+                graph, {"action": "approve"}, cfg, quiet, interactive
+            )
             return True
         if choice in ("q", "quit", "cancel"):
             print("Aborted: review rejected, pipeline stopped.")
@@ -147,14 +169,15 @@ def _interactive_review(sections: list[dict], cfg: dict, graph) -> bool:
                     break
                 lines.append(line)
             new_body = "\n".join(lines).strip()
-            graph.invoke(
-                Command(
-                    resume={
-                        "action": "edit",
-                        "sections": [{"index": idx, "body": new_body}] if new_body else [],
-                    }
-                ),
+            _resume_and_announce(
+                graph,
+                {
+                    "action": "edit",
+                    "sections": [{"index": idx, "body": new_body}] if new_body else [],
+                },
                 cfg,
+                quiet,
+                interactive,
             )
             return True
         print("Invalid choice. Enter a, e, or q.")
@@ -197,14 +220,16 @@ def main(argv: list[str] | None = None) -> int:
         for chunk in graph.stream({"topic": args.topic}, cfg, stream_mode="updates"):
             if "__interrupt__" in chunk:
                 interrupt_val = chunk["__interrupt__"][0].value
-                resumed = _interactive_review(interrupt_val.get("sections") or [], cfg, graph)
+                resumed = _interactive_review(
+                    interrupt_val.get("sections") or [],
+                    cfg,
+                    graph,
+                    quiet=args.quiet,
+                    interactive=interactive,
+                )
                 if not resumed:
                     print("Report cancelled during human review.", file=sys.stderr)
                     return 2
-                # After resume, continue streaming the remaining nodes
-                for chunk2 in graph.stream(None, cfg, stream_mode="updates"):
-                    for node, update in chunk2.items():
-                        _announce(node, update, args.quiet, interactive)
                 break
             for node, update in chunk.items():
                 _announce(node, update, args.quiet, interactive)
