@@ -25,7 +25,7 @@ tensorfold-dsv41, OpenAI-compatible API) — no external LLM provider required.
 | Model | `DeepSeek-V4.1-Flash-1214` (1M context, tool/reasoning capable) |
 | Server | tensorfold-dsv41, OpenAI-compatible endpoint `http://localhost:8888/v1` |
 | Tool calling | Native tool support (`tools: true` in model capabilities; verified endpoint probe) |
-| Thinking mode | Off by default (`LLM_ENABLE_THINKING=false`). The endpoint returns reasoning separately in `reasoning_content` and accepts `chat_template_kwargs={"enable_thinking": false}`; leaving thinking off keeps structured output clean and fast. |
+| Thinking mode | Per-node reasoning policy (`LLM_THINKING_NODES`, default `research,plan_outline,evaluate_report`; empty falls back to `LLM_ENABLE_THINKING=false`). DeepSeek-V4.1 returns reasoning separately in `reasoning_content`; raw curl verified `enable_thinking: false` and `true` both keep `content` clean. Drafting/critic/summary/revise run thinking-off for speed; token budgets: `RESEARCH_MAX_TOKENS=8192`, `SUMMARY_MAX_TOKENS=900`, `REVISE_MAX_TOKENS=2600`, outline/section/critic/evaluator budgets in config. |
 | LangChain | `1.4.0` — ReAct agent built with `langchain.agents.create_agent` (the ReAct loop: LLM → tool call → observation → …) |
 | LangGraph | `1.2.11` — pipeline as a typed `StateGraph` |
 | Web access | `ddgs` (search) + `requests` + `lxml` (page text extraction) |
@@ -42,12 +42,11 @@ Two layers:
 ┌────────────────────────────────────────────────────────────────────────┐
 │  TOP-LEVEL PIPELINE  (LangGraph StateGraph, deterministic edges)       │
 │                                                                       │
-│  START ─► research ─► plan_outline ─┬► write_section #0 ─┐           │
-│                                     ├► write_section #1 ─┤  Send     │
-│                                     ├► write_section #k ─┤  fan-out  │
-│                                     └► …                ─┤  (x N,    │
-│                                        all N tasks done ►┤  parallel) │
-│  ─► [human_review?] ─► synthesize_summary ─► compile_report ─► persist_report ─► END  │
+│  START ─► research ─► plan_outline ─► retrieve_evidence ─┬► write_section #0 ─┐ │
+│                                                          ├► write_section #1 ─┤ │
+│                                                          ├► write_section #k ─┤ │
+│                                                          └► …                 ─┤ │
+│  ─► [human_review?] ─► synthesize_summary ─► evaluate_report ─► [revise_sections ↻ summary] ─► compile_report ─► persist_report ─► END │
 └────────────────────────────────────────────────────────────────────────┘
         │
         ▼  (inside the research node)
@@ -64,7 +63,7 @@ Research is open-ended: how many searches, which pages to open, and whether more
 evidence is needed are genuine decisions that benefit from an
 *action → observation → reason* loop with tools. Outline planning, section
 writing, and compilation are fixed-stage transformations of prior artifacts —
-routing them through an LLM "router" with a local 27B model adds latency,
+routing them through an LLM "router" with the local DeepSeek-V4.1 model adds latency,
 non-determinism, and failure modes for zero benefit. The pipeline is a normal
 LangGraph, so a fully agentic router (or a critic/retry loop) can be swapped in
 per-stage later without touching the rest.
@@ -90,12 +89,15 @@ in both the CLI and the API server.
 | Node | Kind | Input (state) | Output (state) | Notes |
 |---|---|---|---|---|
 | `research` | ReAct sub-agent (LLM + tools) | `topic` | `research_brief`, `sources`, `errors` | Up to `max_research_steps` graph steps. Streaming tool-call/observation log to console. Graceful degradation: if the agent is cut off at the step limit, its collected tool results are distilled into a brief by one extra (tool-less) LLM call; if web is unavailable, the brief falls back to the model's internal knowledge. Gaps are recorded in `errors`; per-call token usage is accumulated in `usage` (v0.3.0). |
-| `plan_outline` | LLM (strict JSON) + validator | `topic`, `research_brief` | `outline`, `sections=[]` (channel init) | Robust JSON extraction (fences, brace-balancing, trailing-comma repair); section count clamped to `min/max_sections`. On total parse failure, a deterministic fallback outline (6 canonical sections) is used. |
-| `write_section` | LLM, **N parallel instances** (`Send` fan-out) | Send payload per task: `spec`, `other_headings`, truncated brief, word limits | appends `{heading, body, index}` to `sections` (append-only reducer) | One LLM call per section; all N tasks run **concurrently** (capped by `SECTION_MAX_PARALLEL`). Writer sees: section spec, all other headings (continuity), truncated research brief (token budget). 350–600 words, inline `[S#]` citations. Completion order is nondeterministic — each section carries its outline `index`, `report.order_sections` restores outline order at render time. Optional **critic** pass (v0.3.0, off by default) scores each draft and rewrites it once when below `critic_min_score`. |
-| `human_review` *(optional, v0.3.0)* | `interrupt()` pause | `sections`, `outline` | `sections` (edited), `review_feedback` | Present only when `interactive=True`. First execution pauses the graph with the ordered section drafts; on resume the decision (`approve` / `edit` / `reject`) is applied — edits replace section bodies in place via the `_merge_sections` reducer. |
-| `synthesize_summary` | LLM | `sections` (truncated digest) | `summary` | 150–250 word executive summary. Deterministic fallback if the LLM fails. |
-| `compile_report` | Deterministic | everything | `report_markdown`, `output_paths` | Runs the deterministic **citation audit** (`validate_citations`, v0.3.0 — orphan/missing `[S#]` markers go to `errors`), then renders the final document: title, metadata block, executive summary, TOC with anchor links, numbered sections, references list, data-quality notes, token-usage footer. Writes `.md` (+ optional `.html` via the `markdown` lib). |
-| `persist_report` | Deterministic + SQLite | everything | `report_id` | Inserts the finished report (md/html bodies, outline/sections/sources/errors as JSON, counts) into `reports.db` via `persistence.ReportStore`. Best-effort: failures are recorded in `errors`, never fatal. Disabled when `REPORT_DB_PATH` is empty. Stores cumulative `token_usage` (v0.3.0). |
+| `plan_outline` | LLM (strict JSON) + validator | `topic`, `research_brief` | `outline` (sections include per-section retrieval `queries`), `sections=[]` (channel init) | Robust JSON extraction (fences, brace-balancing, trailing-comma repair); Pydantic validation/coercion; section count clamped to `min/max_sections`; retry includes validation feedback. On total parse failure, deterministic fallback outline. |
+| `retrieve_evidence` | Deterministic web retrieval + packet builder | `topic`, `outline` (queries), `research_brief`, `sources` | `section_packets` (`{str(idx): packet}`), updated `sources` | Runs up to `SECTION_RETRIEVAL_QUERIES` per section, fetches up to `SECTION_RETRIEVAL_FETCH_TOP` new sources, records evidence/read_state in registry, builds budgeted per-section packets (relevant sources + verbatim quotes + brief extracts). Failures recorded in `errors`, never fatal. |
+| `write_section` | LLM, **N parallel instances** (`Send` fan-out) | Send payload: `spec`, `other_headings`, evidence `packet`, word limits, `sources` | appends `{heading, body, index}` to `sections` | One LLM call per section grounded in its evidence packet; cite `[S#]`, mark unsupported `[unverified]`. Concurrency capped by `SECTION_MAX_PARALLEL`; order restored via `order_sections`. Optional critic retry; retries validate word budget and orphan citations. |
+| `human_review` *(optional, v0.3.0)* | `interrupt()` pause | `sections`, `outline` | `sections` (edited), `review_feedback`, `review_rejected` | Present only when `interactive=True`. First execution pauses; resume decision (`approve`/`edit`/`reject`) applied; reject terminates graph via conditional route; edits replace bodies by `index`. |
+| `synthesize_summary` | LLM | structured full-section digest (`_build_summary_digest`) | `summary` | 150–250 words grounded in digest; full bodies included when budget allows, otherwise salient sentences ranked across entire body (citations/numbers/keywords); fallback deterministic excerpt covers all sections. |
+| `evaluate_report` | LLM rubric + deterministic claim audit | sections, summary, sources, `claim_audit` | `report_evaluation`, `claim_audit`, `usage` | Deterministic score caps LLM score; flags sections for bounded revision; falls back to deterministic scoring on LLM failure/invalid JSON. |
+| `revise_sections` *(bounded)* | LLM per flagged section | evaluator feedback + evidence packet + current body | updated `sections`, `revision_rounds` | Rewrites up to `EVALUATOR_MAX_SECTIONS_TO_REVISE`; rejects <120 chars, word-budget out-of-range, orphan citations; loops to summary/evaluate at most `EVALUATOR_MAX_REVISION_ROUNDS`. |
+| `compile_report` | Deterministic | everything | `report_markdown`, `output_paths`, `claim_audit` | Runs `verify_claims` (orphan/missing citations, cited sources without fetched evidence, unsupported quote claims, citation coverage gate), renders title/metadata/summary/TOC/sections/references/data-quality notes/token usage/quality evaluation footer. Writes `.md` (+ optional `.html`). |
+| `persist_report` | Deterministic + SQLite | everything | `report_id` | Inserts report (md/html bodies, outline/sections/sources/errors, counts, `token_usage`) via `ReportStore`; best-effort, never fatal; sources include evidence/read_state. |
 
 ### 3.2 ReAct research tools
 
@@ -114,9 +116,13 @@ network is down, and the agent is instructed to note the gap in its brief.
 class ReportState(TypedDict, total=False):
     topic: str
     research_brief: str                      # ReAct agent's final brief
-    sources: list[Source]                    # [{id, title, url, snippet}]
-    outline: dict                            # {report_title, sections: [{heading, objective, key_points}]}
+    sources: list[Source]                    # [{id, title, url, snippet, read_state, evidence}]
+    outline: dict                            # {report_title, sections: [{heading, objective, key_points, queries}]}
+    section_packets: dict                    # per-section evidence packets keyed by index str
     sections: Annotated[list, _merge_sections]  # parallel fan-out appends; HITL resume replaces by `index`
+    claim_audit: dict                        # deterministic claim/evidence audit
+    report_evaluation: dict                  # evaluator score/issues/revise target indexes
+    revision_rounds: int                     # bounded revision rounds completed
     summary: str
     report_markdown: str
     output_paths: Annotated[list, operator.add]
@@ -157,7 +163,7 @@ report_agent/
 app.py                   # FastAPI server: task API, background worker threads, static UI
 index.html               # web UI (vanilla JS + hand-written CSS; no CDN deps, works offline)
 schema.sql               # `reports` table DDL (single source of truth; embedded fallback in persistence.py)
-tests/                   # pytest suite (131 tests): persistence, API, citations, critic, fallback, usage, HITL, research/tools, security, renderer, config/outline, JSON
+tests/                   # pytest suite (186 tests): persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON
 Dockerfile, docker-compose.yml   # containerized API server (network_mode: host)
 ```
 
@@ -302,7 +308,7 @@ appended to the prompt.
 | File | Change |
 |------|--------|
 | `report_agent/prompts.py` | Add `CRITIC_SYSTEM` constant and `critic_prompt(spec, body, word_min, word_max)` builder. Critic returns JSON: `{"score": 0–10, "issues": [...], "suggestions": "..."}`. |
-| `report_agent/config.py` | Add `critic_enabled: bool` (env `REPORT_ENABLE_CRITIC`, default `False`), `critic_min_score: float` (default `0.5`), `critic_max_tokens: int` (default 512). |
+| `report_agent/config.py` | Add `critic_enabled: bool` (env `REPORT_ENABLE_CRITIC`, default `False`), `critic_min_score: float` (default `5.0` on the 0-10 prompt scale), `critic_max_tokens: int` (default 512). |
 | `report_agent/nodes.py` | In `write_section_node`: after the initial LLM call, if `settings.critic_enabled`, call the critic. Parse score via `extract_json`. If score < threshold, append critique to the original prompt and retry once. Record outcome in `errors`. |
 | `tests/test_critic.py` (new) | Mock LLM: low-score response → assert retry was attempted (two LLM calls). High-score → no retry. Critic failure → no retry, original body kept. |
 
@@ -398,8 +404,10 @@ On approval, the pipeline resumes to summary + compile + persist.
 | `tests/test_usage.py` | `_merge_usage` reducer; `render_markdown` includes token footer. |
 | `tests/test_hitl.py` | Interrupt fires at correct node; resume completes; reject cancels. |
 
-All existing tests must still pass after each item is landed (current: 131 tests
-hermetic + green).
+All existing tests must still pass after each item is landed (current: 186 tests
+hermetic + green). SOTA additions: claim-level evidence gate, section retrieval packets,
+report evaluator/revision loop, structured summary digest, per-node thinking/token budgets
++ LLM/web caches, and offline evaluation harness/benchmarks.
 
 ### 8.3 Ops & testing
 

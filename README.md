@@ -9,14 +9,18 @@ Built with **LangChain 1.x + LangGraph 1.x**: the research stage is a
 **ReAct agent** (LLM + web tools in a think→act→observe loop) inside a typed
 LangGraph pipeline, and sections are written **concurrently** via LangGraph
 `Send` fan-out. A **per-section critic** optionally scores and rewrites each
-draft before final compilation. A **citation validator** checks that every
-`[S#]` marker resolves to a registered source. An optional
-**human-in-the-loop review** pause lets you inspect and edit sections before
-the summary and final report are produced. A **multi-provider fallback**
-tries a secondary LLM endpoint when the primary is unreachable. **Token
-cost accounting** tracks cumulative LLM usage across all pipeline stages.
-Finished reports are stored in **SQLite** and served by a **FastAPI** web app.
-See **[plan.md](plan.md)** for the full design.
+draft before final compilation. A **claim-level evidence ledger** captures
+fetched page text, checks verbatim supporting quotes, and gates citation
+coverage (`verify_claims`). An outline-level **query decomposition** drives
+per-section retrieval packets, and a **report-level evaluator** scores the
+assembled report and runs a bounded section-revision loop. The executive
+summary synthesises a structured full-section digest. Optional
+**human-in-the-loop review** pauses for inspection/editing; a **multi-provider
+fallback** retries a secondary endpoint; and a **per-node reasoning/token
+budget + LLM/web response cache** controls cost. Finished reports are stored
+in **SQLite**, served by a **FastAPI** web app, and can be scored offline with
+the `report_agent.evaluation` quality harness. See **[plan.md](plan.md)** for
+the full design.
 
 ## Quickstart (CLI)
 
@@ -94,60 +98,85 @@ docker compose up --build -d
 ## How it works
 
 ```
-START ─► research ─► plan_outline ═(Send fan-out)═► write_section × N (parallel)
-        ─► [human_review] ─► synthesize_summary ─► compile_report ─► persist_report ─► END
+START ─► research ─► plan_outline ─► retrieve_evidence ═(Send fan-out)═► write_section × N
+        ─► [human_review] ─► synthesize_summary ─► evaluate_report ─► [revise_sections ↻ summary]
+        ─► compile_report ─► persist_report ─► END
 ```
 
-(`human_review` is only in the graph when `interactive=True`; otherwise
-`write_section` flows directly to `synthesize_summary`.)
+(`human_review` is only in the graph when `interactive=True`; `revise_sections`
+loops back to `synthesize_summary` at most `EVALUATOR_MAX_REVISION_ROUNDS` times
+when the evaluator flags sections below `EVALUATOR_MIN_SCORE`.)
 
 | Stage | What happens |
 |---|---|
-| **research** | ReAct sub-agent: `web_search` (ddgs) + `web_fetch` (requests + lxml), per-run `SourceRegistry` with stable `[S#]` ids, structured brief; token usage tracked |
-| **plan_outline** | LLM → strict JSON outline (title, sections, objectives, key points); robust JSON parsing + deterministic fallback |
-| **write_section** | **One parallel LLM call per section** (LangGraph `Send`), 350–600 words, inline `[S#]` citations; optional **critic** pass scores the draft and rewrites once if below threshold; order restored at render time |
+| **research** | ReAct sub-agent with deterministic query decomposition (overview, latest developments, data, risks, outlook) + `web_search` (ddgs, cached raw results) + `web_fetch` (requests + lxml, SSRF-safe, cached); per-run `SourceRegistry` tracks stable `[S#]` ids, `read_state` (`discovered/partial/retrieved/unavailable`), snippet and verbatim fetched `evidence` |
+| **plan_outline** | LLM → strict JSON outline (title, sections, objectives, key points, per-section retrieval `queries`); robust JSON parsing/validation + deterministic fallback; retries include validation feedback |
+| **retrieve_evidence** | Runs outline-derived section queries, fetches up to `SECTION_RETRIEVAL_FETCH_TOP` new sources per section, updates the evidence ledger, and builds a budgeted section-specific evidence packet (relevant sources + verbatim quotes + brief extracts) |
+| **write_section** | **One parallel LLM call per section** (LangGraph `Send`) using its evidence packet; inline `[S#]` citations, `[unverified]` for unsupported claims; optional **critic** pass scores and rewrites once if below threshold; order restored at render time |
 | **human_review** *(interactive)* | `interrupt()` pauses the graph; CLI or API caller approves, edits sections, or rejects |
-| **synthesize_summary** | 150–250 word executive summary distilled from the finished sections |
-| **compile_report** | Deterministic assembly: title, metadata, summary, TOC, sections, references, **citation audit**, data-quality notes, token-usage footer → `.md` + `.html` |
-| **persist_report** | Best-effort `INSERT` into SQLite (`ReportStore`); failures are recorded, never fatal; stores `token_usage` |
+| **synthesize_summary** | Structured full-section digest (full bodies when budget permits, else salient sentences ranked by citations/numbers/keywords across the entire body) → grounded 150–250 word executive summary; deterministic fallback covers all sections |
+| **evaluate_report** | Report-level rubric evaluator (LLM score capped by deterministic claim/evidence metrics) flags sections for bounded revision; falls back to deterministic scoring on LLM failure/invalid JSON |
+| **revise_sections** *(bounded)* | Rewrites flagged sections with evaluator feedback + evidence packet; rejects revisions outside word budget or with orphan citations; increments `revision_rounds` |
+| **compile_report** | Deterministic assembly with **claim-level grounding audit** (`verify_claims`: orphan/missing markers, cited sources without fetched evidence, claims lacking verbatim quotes, citation coverage gate), data-quality notes, token usage and quality evaluation footer → `.md` + `.html` |
+| **persist_report** | Best-effort `INSERT` into SQLite (`ReportStore`); failures recorded, never fatal; stores `token_usage` and sources/evidence |
 
 ## Module layout
 
 ```
 report_agent/
-├── config.py          # Settings (env/.env driven, incl. db_path / concurrency / critic / fallback)
-├── llm.py             # ChatOpenAI factory + get_llm_with_fallback (multi-provider failover)
-├── state.py           # ReportState (ordered sections, usage reducer, review_feedback)
-├── prompts.py         # every prompt template (incl. critic system + prompt)
+├── config.py          # Settings (env/.env driven: budgets, critic/evaluator, retrieval packets, caches)
+├── cache.py           # thread-safe TTL/LRU response cache (LLM + web)
+├── llm.py             # ChatOpenAI factory + fallback + per-node thinking policy + cache wrapper
+├── state.py           # ReportState (ordered sections, packets, evaluation, usage reducer, review flags)
+├── prompts.py         # prompt templates (research/outline/section/critic/evaluator/reviser/summary)
 ├── json_utils.py      # robust JSON extraction from LLM output
-├── citations.py       # SourceRegistry + validate_citations (deterministic [S#] check)
-├── tools/research.py  # web_search / web_fetch + make_research_tools(registry, settings)
-├── nodes.py           # pipeline nodes incl. human_review, critic retry, usage tracking, persistence
-├── graph.py           # build_report_graph(): Send fan-out + optional human_review + persistence
-├── report.py          # markdown/html rendering, ordering, file writing, token-usage footer
+├── citations.py       # SourceRegistry (read_state/evidence), validate_citations, verify_claims, quote selection
+├── tools/research.py  # cached web_search/web_fetch + SSRF checks + evidence recording
+├── nodes.py           # research/outline/retrieval/write/critic/review/evaluate/revise/summary/compile/persist
+├── graph.py           # build_report_graph(): retrieval, Send fan-out, bounded evaluator loop, persistence
+├── report.py          # markdown/html rendering, ordering, file writing, usage/evaluation footer
+├── evaluation.py      # offline quality harness: rubric metrics + benchmark topics (CLI)
 ├── persistence.py     # ReportStore — thread-safe SQLite wrapper (WAL, token_usage column)
 ├── cli.py             # argparse entry point (--interactive, token-usage print)
 └── __main__.py        # python -m report_agent
 app.py                 # FastAPI server (create_app factory, background workers, /review endpoint)
 index.html             # single-page web UI (no external dependencies)
 schema.sql             # reports table (applied idempotently on first use)
-tests/                 # 131 hermetic tests: persistence, API, citations, critic, fallback, usage, HITL, research/tools, security, renderer, config/outline, JSON
+tests/                 # 186 hermetic tests: persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON
 ```
 
 ## Testing
 
 ```bash
-.venv/bin/python -m pytest tests/ -q     # 131 tests, no LLM / network needed
+.venv/bin/python -m pytest tests/ -q     # 186 tests, no LLM / network needed
 ```
 
 Covers `ReportStore` (roundtrip, paging, delete, concurrency, schema incl.
 `token_usage`), the API (task lifecycle with a fake worker, validation, 429
 queue limit, library CRUD, download fallbacks, token-usage in responses), plus
-the v0.3.0 pipeline-quality features: citation validation, critic retry logic,
-LLM multi-provider fallback, the `usage` reducer, and HITL (graph structure,
-`human_review_node` decisions, `_merge_sections` resume semantics).
+the SOTA pipeline features: claim-level evidence/quoted-support verification,
+section query decomposition and retrieval packets, report evaluator + bounded
+revision loop, structured summary digests, per-node thinking/token budgets,
+LLM/web caching, and the offline evaluation harness/benchmark rubric (186 tests,
+hermetic — no LLM or network calls). CI runs the suite plus a compile check via
+`.github/workflows/ci.yml`.
 
-All 131 tests are hermetic — no LLM or network calls are made. CI runs the
+## Quality evaluation harness
+
+```bash
+.venv/bin/python -m report_agent.evaluation --db reports.db
+.venv/bin/python -m report_agent.evaluation --db reports.db --compact
+```
+
+Scores every saved report offline against deterministic rubric metrics:
+citation/evidence coverage, supported-claim ratio, section-count compliance,
+word-budget compliance, heading duplication, source diversity, topic keyword
+coverage, diagnostics and persisted evaluator score. Benchmark topics
+(solid-state batteries, quantum computing 2025, fusion energy) require the
+report to pass the rubric threshold and all criteria; exit code is 0 only when
+all benchmark topics pass.
+
+All 186 tests are hermetic — no LLM or network calls are made. CI runs the
 suite plus a compile check via `.github/workflows/ci.yml`.
 
 ## Environment
@@ -155,8 +184,16 @@ suite plus a compile check via `.github/workflows/ci.yml`.
 All knobs (endpoint, model, token budgets, section counts, timeouts,
 `REPORT_DB_PATH`, `REPORT_MAX_CONCURRENT_RUNS`, `REPORT_MAX_QUEUED_RUNS`,
 `REPORT_TASK_TTL_SECONDS`, `REPORT_MAX_STORED_TASKS`, `REPORT_API_TOKEN`,
-`REPORT_CORS_ORIGINS`, critic settings, fallback endpoint, `SECTION_WORD_MIN` /
-`SECTION_WORD_MAX`, `SUMMARY_DIGEST_CHAR_BUDGET`, `HEALTH_PROBE_TIMEOUT_S`,
+`REPORT_CORS_ORIGINS`, critic/evaluator settings, claim audit thresholds
+(`REPORT_ENABLE_CLAIM_AUDIT`, `CITATION_MIN_COVERAGE`, `EVIDENCE_MIN_OVERLAP`,
+`REQUIRE_SOURCE_EVIDENCE`), retrieval packet settings
+(`SECTION_RETRIEVAL_ENABLED`, `SECTION_RETRIEVAL_QUERIES`,
+`SECTION_RETRIEVAL_FETCH_TOP`, `SECTION_PACKET_CHAR_BUDGET`,
+`SECTION_PACKET_SOURCE_LIMIT`), per-node thinking/token budgets
+(`LLM_THINKING_NODES`, `RESEARCH_MAX_TOKENS`, `SUMMARY_MAX_TOKENS`,
+`REVISE_MAX_TOKENS`), caches (`LLM_CACHE_ENABLED`, `WEB_CACHE_ENABLED`, TTL/max
+entries), fallback endpoint, `SECTION_WORD_MIN` / `SECTION_WORD_MAX`,
+`SUMMARY_DIGEST_CHAR_BUDGET`, `HEALTH_PROBE_TIMEOUT_S`,
 `REPORT_INTERACTIVE_REVIEW`, …) can be set via `.env` —
 start from [`.env.example`](.env.example). Python 3.10+, packages in
 [`requirements.txt`](requirements.txt). A reachable local model endpoint and
