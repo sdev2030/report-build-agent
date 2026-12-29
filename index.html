@@ -70,6 +70,7 @@ border-radius:8px;background:var(--panel2);color:var(--txt);font:13px/1.5 ui-mon
   <h1>Report Agent</h1>
   <span id="ver">…</span>
   <span class="mut" style="margin-left:auto" id="llm"></span>
+  <input type="password" id="apiToken" placeholder="API token (optional)" style="width:150px;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--panel2);color:var(--txt)">
 </header>
 
 <div class="grid">
@@ -129,7 +130,13 @@ const PHASES_BASE=["research","outline","sections","summary","compile","persist"
 const PHASES_INTER=["research","outline","sections","review","summary","compile","persist"];
 let taskId=null,timer=null,runInteractive=false,reviewSections=[],secsReady=false;
 
-async function j(url,opts){const r=await fetch(url,opts);
+function authToken(){return localStorage.getItem("apiToken")||""}
+
+async function j(url,opts){
+  const o=Object.assign({},opts||{});
+  const t=authToken();
+  if(t){o.headers=Object.assign({},o.headers||{});o.headers.Authorization="Bearer "+t}
+  const r=await fetch(url,o);
   if(!r.ok){let d="";try{d=(await r.json()).detail||""}catch(e){}
     throw new Error(d||r.status+" "+r.statusText)}
   return r.json()}
@@ -194,8 +201,8 @@ async function loadLibrary(){
       <td>${r.section_count}</td><td>${r.source_count}</td><td>${r.word_count}</td>
       <td class="mut">${r.created_at.slice(0,16)}</td>
       <td><div class="acts">
-        <a href="/api/reports/${r.id}/download?format=md"><button class="ghost">.md</button></a>
-        <a href="/api/reports/${r.id}/download?format=html"><button class="ghost">.html</button></a>
+        <button class="ghost" onclick="download(${r.id},'md')">.md</button>
+        <button class="ghost" onclick="download(${r.id},'html')">.html</button>
         <button class="danger" onclick="del(${r.id})">del</button>
       </div></td></tr>`).join("");
     $("rows").innerHTML=rows||'<tr><td colspan="7" class="mut">no reports yet</td></tr>';
@@ -208,9 +215,20 @@ async function view(id){
     $("vBody").textContent=r.markdown;$("viewBox").showModal()}
   catch(e){alert("load failed: "+e.message)}}
 
+async function download(id,format){
+  try{
+    const t=authToken();
+    const r=await fetch(`/api/reports/${id}/download?format=${format}`,t?{headers:{Authorization:"Bearer "+t}}:{});
+    if(!r.ok){let d="";try{d=(await r.json()).detail||""}catch(e){}
+      throw new Error(d||r.status+" "+r.statusText)}
+    const blob=await r.blob(),a=document.createElement("a");
+    a.href=URL.createObjectURL(blob);a.download=`report-${id}.${format}`;
+    document.body.appendChild(a);a.click();a.remove();URL.revokeObjectURL(a.href)
+  }catch(e){alert("download failed: "+e.message)}}
+
 async function del(id){
   if(!confirm("Delete report #"+id+"?"))return;
-  try{await fetch("/api/reports/"+id,{method:"DELETE"});loadLibrary()}
+  try{await j("/api/reports/"+id,{method:"DELETE"});loadLibrary()}
   catch(e){alert("delete failed: "+e.message)}}
 
 function openReview(t){
@@ -264,6 +282,9 @@ $("go").onclick=start;
 $("topic").addEventListener("keydown",e=>{if(e.key==="Enter")start()});
 $("approveBtn").onclick=approveReview;
 $("rejectBtn").onclick=rejectReview;
+const tokenInput=$("apiToken");
+tokenInput.value=authToken();
+tokenInput.addEventListener("input",()=>localStorage.setItem("apiToken",tokenInput.value.trim()));
 health();loadLibrary();setInterval(health,15000);
 </script>
 </body>

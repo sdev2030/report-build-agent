@@ -156,6 +156,14 @@ def test_create_app_defers_db_initialization_to_lifespan(tmp_path, monkeypatch):
         assert c.get("/api/health").status_code == 200
 
 
+def test_index_html_supports_optional_api_token(client):
+    text = client.get("/").text
+    assert "apiToken" in text
+    assert "Authorization" in text
+    assert "function download(" in text
+    assert "download(${r.id},'md')" in text
+
+
 # ---------------------------------------------------------------------------
 # Task lifecycle
 # ---------------------------------------------------------------------------
