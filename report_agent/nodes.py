@@ -33,7 +33,7 @@ from langgraph.types import interrupt
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from . import prompts
-from .citations import SourceRegistry, validate_citations
+from .citations import SourceRegistry, validate_citations, verify_claims
 from .config import Settings
 from .json_utils import extract_json
 from .llm import content_text, get_llm_with_fallback
@@ -823,19 +823,29 @@ def synthesize_summary_node(state: ReportState, settings: Settings) -> dict:
 def compile_report_node(state: ReportState, settings: Settings) -> dict:
     _say("compiling final report")
 
-    # Deterministic citation audit: flag orphan/missing [S#] markers before
-    # the report is rendered so they surface in the data-quality footer.
-    citations_issues = validate_citations(
-        state.get("sections") or [], state.get("sources") or []
+    # Deterministic claim-level grounding audit: orphan/missing citations,
+    # cited sources without fetched evidence, claims without verbatim support,
+    # and citation coverage below the configured threshold. Issues surface in
+    # the report's data-quality footer; compilation still completes.
+    audit = verify_claims(
+        state.get("sections") or [],
+        state.get("sources") or [],
+        min_coverage=settings.citation_min_coverage,
+        require_source_evidence=settings.require_source_evidence,
+        min_overlap=settings.evidence_min_overlap,
     )
-    if citations_issues:
-        _note(state["errors"], "; ".join(citations_issues))
+    if settings.claim_audit_enabled and audit.get("issues"):
+        _note(state["errors"], "; ".join(audit["issues"]))
 
     md = render_markdown(state, settings)
     paths = write_report_files(md, state, settings)
     for p in paths:
         _say(f"  wrote {p}")
-    return {"report_markdown": md, "output_paths": paths}
+    return {
+        "report_markdown": md,
+        "output_paths": paths,
+        "claim_audit": audit if settings.claim_audit_enabled else {},
+    }
 
 
 # ---------------------------------------------------------------------------

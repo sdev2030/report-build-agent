@@ -100,6 +100,20 @@ class Settings:
     fallback_model: str = field(default_factory=lambda: _env("LLM_FALLBACK_MODEL", ""))
     fallback_api_key: str = field(default_factory=lambda: _env("LLM_FALLBACK_API_KEY", ""))
 
+    # --- claim-level evidence verification (SOTA grounding gate) -----------
+    claim_audit_enabled: bool = field(
+        default_factory=lambda: _env_bool("REPORT_ENABLE_CLAIM_AUDIT", True)
+    )
+    citation_min_coverage: float = field(
+        default_factory=lambda: _env_float("CITATION_MIN_COVERAGE", 0.6)
+    )
+    evidence_min_overlap: float = field(
+        default_factory=lambda: _env_float("EVIDENCE_MIN_OVERLAP", 0.45)
+    )
+    require_source_evidence: bool = field(
+        default_factory=lambda: _env_bool("REQUIRE_SOURCE_EVIDENCE", True)
+    )
+
     # --- research (ReAct stage) -------------------------------------------
     max_research_steps: int = field(
         default_factory=lambda: _env_int("RESEARCH_MAX_STEPS", 32)
@@ -208,6 +222,9 @@ class Settings:
         self.fallback_base_url = (self.fallback_base_url or "").strip()
         self.fallback_model = (self.fallback_model or "").strip()
         self.fallback_api_key = (self.fallback_api_key or "").strip()
+
+        self.citation_min_coverage = _clamp_float(self.citation_min_coverage, 0.0, 1.0)
+        self.evidence_min_overlap = _clamp_float(self.evidence_min_overlap, 0.0, 1.0)
 
         self.max_research_steps = _clamp_int(self.max_research_steps, 1)
         self.web_search_results = _clamp_int(self.web_search_results, 1)

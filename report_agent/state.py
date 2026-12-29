@@ -41,12 +41,20 @@ def _merge_usage(left: dict, right: dict) -> dict:
 
 
 class Source(TypedDict, total=False):
-    """A web source registered by the research tools."""
+    """A web source registered by the research tools.
+
+    ``read_state`` tracks whether the source was only discovered in search
+    results, partially read (truncated), fully retrieved via web_fetch, or
+    unavailable. ``evidence`` holds verbatim fetched page text used by the
+    claim-level grounding gate.
+    """
 
     id: int
     title: str
     url: str
     snippet: str
+    read_state: str
+    evidence: str
 
 
 class OutlineSection(TypedDict, total=False):
@@ -92,6 +100,7 @@ class ReportState(TypedDict, total=False):
     report_markdown: str
     output_paths: Annotated[list[str], operator.add]
     report_id: int  # database row id once persisted (absent when disabled)
+    claim_audit: dict  # deterministic claim/evidence grounding audit
     # diagnostics (append-only)
     errors: Annotated[list[str], operator.add]
     # cumulative LLM token usage across all nodes/tasks

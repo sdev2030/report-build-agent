@@ -327,6 +327,7 @@ def _web_fetch(url: str, settings: Settings, registry: SourceRegistry) -> str:
 
     page, err = _fetch_url(url, settings.web_fetch_timeout_s, settings.web_fetch_max_bytes)
     if err is not None:
+        registry.record_state(url, "unavailable")
         return (
             f"web_fetch failed for {url} ({err}). Use other sources or your "
             "own knowledge, and note the gap."
@@ -334,11 +335,16 @@ def _web_fetch(url: str, settings: Settings, registry: SourceRegistry) -> str:
 
     text = html_to_text(page or "")
     if len(text) < 150:
+        registry.record_fetch(url, text, read_state="partial")
         return (
             f"Page at {url} returned little readable text "
             f"({len(text)} chars). Try another source."
         )
     limit = settings.web_fetch_max_chars
-    if len(text) > limit:
+    truncated = len(text) > limit
+    if truncated:
         text = text[:limit] + "\n[... truncated ...]"
+    registry.record_fetch(
+        url, text, read_state="partial" if truncated else "retrieved"
+    )
     return text
