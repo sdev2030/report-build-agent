@@ -19,6 +19,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import fields
 from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
@@ -2366,80 +2367,21 @@ def _split_output_paths(paths: list[str]) -> tuple[str, str]:
     return md_path, html_path
 
 
+_SETTINGS_SNAPSHOT_SECRET_FIELDS = frozenset(
+    {"api_key", "fallback_api_key", "api_token"}
+)
+
+
 def _settings_snapshot(settings: Settings) -> dict:
-    """Non-secret settings snapshot stored for reproducibility/observability."""
+    """Non-secret settings snapshot auto-derived for reproducibility/observability.
+
+    Every Settings dataclass field is persisted except explicit credential fields,
+    so new configuration knobs are included automatically without hand-mapping.
+    """
     return {
-        "model": settings.model,
-        "base_url": settings.base_url,
-        "fallback_enabled": bool(settings.fallback_base_url),
-        "fallback_model": settings.fallback_model,
-        "enable_thinking": settings.enable_thinking,
-        "thinking_nodes": settings.thinking_nodes,
-        "reasoning_efforts": settings.reasoning_efforts,
-        "temperature": settings.temperature,
-        "run_token_budget": settings.run_token_budget,
-        "run_deadline_s": settings.run_deadline_s,
-        "token_budgets": {
-            "max_tokens": settings.max_tokens,
-            "outline_max_tokens": settings.outline_max_tokens,
-            "section_max_tokens": settings.section_max_tokens,
-            "research_max_tokens": settings.research_max_tokens,
-            "summary_max_tokens": settings.summary_max_tokens,
-            "revise_max_tokens": settings.revise_max_tokens,
-            "critic_max_tokens": settings.critic_max_tokens,
-            "evaluator_max_tokens": settings.evaluator_max_tokens,
-            "semantic_max_tokens": settings.semantic_max_tokens,
-        },
-        "grounding": {
-            "claim_audit_enabled": settings.claim_audit_enabled,
-            "citation_min_coverage": settings.citation_min_coverage,
-            "evidence_min_overlap": settings.evidence_min_overlap,
-            "evidence_min_coverage": settings.evidence_min_coverage,
-            "require_source_evidence": settings.require_source_evidence,
-            "semantic_verification_enabled": settings.semantic_verification_enabled,
-            "semantic_max_claims": settings.semantic_max_claims,
-            "semantic_evidence_char_budget": settings.semantic_evidence_char_budget,
-        },
-        "retrieval": {
-            "enabled": settings.section_retrieval_enabled,
-            "queries": settings.section_retrieval_queries,
-            "fetch_top": settings.section_retrieval_fetch_top,
-            "packet_char_budget": settings.section_packet_char_budget,
-            "packet_source_limit": settings.section_packet_source_limit,
-            "packet_quotes_per_source": settings.section_packet_quotes_per_source,
-            "max_parallel": settings.section_retrieval_max_parallel,
-        },
-        "evaluator": {
-            "enabled": settings.evaluator_enabled,
-            "min_score": settings.evaluator_min_score,
-            "overview_char_budget": settings.evaluator_overview_char_budget,
-            "max_revision_rounds": settings.evaluator_max_revision_rounds,
-            "max_sections_to_revise": settings.evaluator_max_sections_to_revise,
-            "revise_human_edits": settings.revise_human_edits,
-        },
-        "critic": {
-            "enabled": settings.critic_enabled,
-            "min_score": settings.critic_min_score,
-        },
-        "pipeline": {
-            "target_sections": settings.target_sections,
-            "min_sections": settings.min_sections,
-            "max_sections": settings.max_sections,
-            "section_words": list(settings.section_words),
-            "section_max_parallel": settings.section_max_parallel,
-            "summary_digest_char_budget": settings.summary_digest_char_budget,
-            "summary_word_min": settings.summary_word_min,
-            "summary_word_max": settings.summary_word_max,
-        },
-        "web": {
-            "web_search_results": settings.web_search_results,
-            "web_fetch_max_chars": settings.web_fetch_max_chars,
-            "web_fetch_max_bytes": settings.web_fetch_max_bytes,
-        },
-        "cache": {
-            "llm_cache_enabled": settings.llm_cache_enabled,
-            "web_cache_enabled": settings.web_cache_enabled,
-        },
+        field.name: getattr(settings, field.name)
+        for field in fields(settings)
+        if field.name not in _SETTINGS_SNAPSHOT_SECRET_FIELDS
     }
 
 
