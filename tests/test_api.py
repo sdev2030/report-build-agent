@@ -154,6 +154,10 @@ def test_create_app_defers_db_initialization_to_lifespan(tmp_path, monkeypatch):
         assert app.state.store is not None
         assert db_path.exists()
         assert c.get("/api/health").status_code == 200
+    assert app.state.store is None
+    with TestClient(app) as c:
+        assert app.state.store is not None
+        assert c.get("/api/health").status_code == 200
 
 
 def test_index_html_supports_optional_api_token(client):

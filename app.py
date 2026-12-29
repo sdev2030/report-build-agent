@@ -530,6 +530,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         store = app.state.store
         if store is not None:
             store.close()
+            app.state.store = None
 
     app = FastAPI(
         title="Report Generation Agent API",

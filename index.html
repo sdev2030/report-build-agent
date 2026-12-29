@@ -143,9 +143,11 @@ async function j(url,opts){
 
 function fillSecs(min,max,target){
   if(secsReady||min==null||max==null)return;
-  const sel=$("secs"),opts=['<option value="">default</option>'];
+  const sel=$("secs"),cur=sel.value,opts=['<option value="">default</option>'];
   for(let n=min;n<=max;n++)opts.push(`<option${n===target?" selected":""}>${n}</option>`);
-  sel.innerHTML=opts.join("");secsReady=true}
+  sel.innerHTML=opts.join("");
+  if(cur&&[...sel.options].some(o=>o.value===cur))sel.value=cur;
+  secsReady=true}
 
 async function health(){
   try{const h=await j("/api/health");
