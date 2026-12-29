@@ -313,7 +313,168 @@ def _bind_signature(tools: Any, kwargs: dict | None = None) -> str:
         return repr(payload)
 
 
-class _CachedBoundRunnable:
+def _fallback_invoke(
+    primary: Any, fallback: Any, inp: Any, config: Any, kwargs: dict
+) -> Any:
+    try:
+        return _invoke_one(primary, inp, config, kwargs)
+    except Exception as exc:  # noqa: BLE001
+        if _is_connection_error(exc):
+            logger.warning(
+                "Primary LLM endpoint failed (%s); falling back to %s",
+                type(exc).__name__,
+                getattr(fallback, "openai_api_base", "fallback"),
+            )
+            return _invoke_one(fallback, inp, config, kwargs)
+        raise
+
+
+async def _fallback_ainvoke(
+    primary: Any, fallback: Any, inp: Any, config: Any, kwargs: dict
+) -> Any:
+    try:
+        return await _ainvoke_one(primary, inp, config, kwargs)
+    except Exception as exc:  # noqa: BLE001
+        if _is_connection_error(exc):
+            logger.warning(
+                "Primary LLM endpoint failed (%s); falling back to %s",
+                type(exc).__name__,
+                getattr(fallback, "openai_api_base", "fallback"),
+            )
+            return await _ainvoke_one(fallback, inp, config, kwargs)
+        raise
+
+
+def _fallback_stream(primary: Any, fallback: Any, inp: Any, config: Any, kwargs: dict):
+    emitted = False
+    try:
+        iterator = (
+            primary.stream(inp, config, **kwargs)
+            if config is not None
+            else primary.stream(inp, **kwargs)
+        )
+        for chunk in iterator:
+            emitted = True
+            yield chunk
+    except Exception as exc:  # noqa: BLE001
+        if emitted or not _is_connection_error(exc):
+            raise
+        logger.warning(
+            "Primary LLM stream failed (%s); falling back to %s",
+            type(exc).__name__,
+            getattr(fallback, "openai_api_base", "fallback"),
+        )
+        iterator = (
+            fallback.stream(inp, config, **kwargs)
+            if config is not None
+            else fallback.stream(inp, **kwargs)
+        )
+        yield from iterator
+
+
+async def _fallback_astream(
+    primary: Any, fallback: Any, inp: Any, config: Any, kwargs: dict
+):
+    emitted = False
+    try:
+        iterator = (
+            primary.astream(inp, config, **kwargs)
+            if config is not None
+            else primary.astream(inp, **kwargs)
+        )
+        async for chunk in iterator:
+            emitted = True
+            yield chunk
+    except Exception as exc:  # noqa: BLE001
+        if emitted or not _is_connection_error(exc):
+            raise
+        logger.warning(
+            "Primary LLM stream failed (%s); falling back to %s",
+            type(exc).__name__,
+            getattr(fallback, "openai_api_base", "fallback"),
+        )
+        iterator = (
+            fallback.astream(inp, config, **kwargs)
+            if config is not None
+            else fallback.astream(inp, **kwargs)
+        )
+        async for chunk in iterator:
+            yield chunk
+
+
+class _CachedWrapperBase:
+    """Shared settings/cache setup and invoke caching for wrapper clients."""
+
+    def __init__(
+        self,
+        base: Any,
+        settings: Settings,
+        *,
+        node: str = "",
+        thinking: bool | None = None,
+        reasoning_effort: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> None:
+        self._base = base
+        self._settings = settings
+        self._node = node or ""
+        self._reasoning_effort = _resolve_reasoning_effort(
+            settings, node, thinking, reasoning_effort
+        )
+        self._thinking = self._reasoning_effort != "none"
+        self._temperature = (
+            settings.temperature if temperature is None else temperature
+        )
+        self._max_tokens = (
+            settings.max_tokens if max_tokens is None else max_tokens
+        )
+        self._cache_enabled = bool(settings.llm_cache_enabled)
+        if self._cache_enabled:
+            _configure_cache(settings)
+
+    def _key(self, inp: Any, kwargs: dict) -> str:
+        raise NotImplementedError
+
+    def invoke(self, inp: Any, config: Any = None, **kwargs: Any) -> Any:
+        key = self._key(inp, kwargs) if self._cache_enabled else None
+        if key is not None:
+            hit = LLM_CACHE.get(key)
+            if hit is not None:
+                return hit
+        result = _invoke_one(self._base, inp, config, kwargs)
+        if key is not None:
+            LLM_CACHE.set(key, result)
+        return result
+
+    async def ainvoke(self, inp: Any, config: Any = None, **kwargs: Any) -> Any:
+        key = self._key(inp, kwargs) if self._cache_enabled else None
+        if key is not None:
+            hit = LLM_CACHE.get(key)
+            if hit is not None:
+                return hit
+        result = await _ainvoke_one(self._base, inp, config, kwargs)
+        if key is not None:
+            LLM_CACHE.set(key, result)
+        return result
+
+    def _wrap_bound(self, bound: Any, bind_signature: str) -> Any:
+        return _wrap_cached_bound(
+            bound,
+            self._settings,
+            node=self._node,
+            thinking=self._thinking,
+            reasoning_effort=self._reasoning_effort,
+            temperature=self._temperature,
+            max_tokens=self._max_tokens,
+            bind_signature=bind_signature,
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._base, name)
+
+
+class _CachedBoundRunnable(_CachedWrapperBase):
     """Cache wrapper for bound tool/stream runnables (ReAct research calls).
 
     Caches both invoke/ainvoke responses and streamed chunk lists so repeated
@@ -333,23 +494,16 @@ class _CachedBoundRunnable:
         max_tokens: int | None = None,
         bind_signature: str = "",
     ) -> None:
-        self._base = base
-        self._settings = settings
-        self._node = node or ""
-        self._reasoning_effort = _resolve_reasoning_effort(
-            settings, node, thinking, reasoning_effort
-        )
-        self._thinking = self._reasoning_effort != "none"
-        self._temperature = (
-            settings.temperature if temperature is None else temperature
-        )
-        self._max_tokens = (
-            settings.max_tokens if max_tokens is None else max_tokens
+        super().__init__(
+            base,
+            settings,
+            node=node,
+            thinking=thinking,
+            reasoning_effort=reasoning_effort,
+            temperature=temperature,
+            max_tokens=max_tokens,
         )
         self._bind_signature = bind_signature
-        self._cache_enabled = bool(settings.llm_cache_enabled)
-        if self._cache_enabled:
-            _configure_cache(settings)
 
     def _key(self, inp: Any, kwargs: dict) -> str:
         return _cache_key(
@@ -365,30 +519,6 @@ class _CachedBoundRunnable:
                 "call_kwargs": kwargs,
             },
         )
-
-    def invoke(self, inp: Any, config: Any = None, **kwargs: Any) -> Any:
-        key = None
-        if self._cache_enabled:
-            key = self._key(inp, kwargs)
-            hit = LLM_CACHE.get(key)
-            if hit is not None:
-                return hit
-        result = _invoke_one(self._base, inp, config, kwargs)
-        if key is not None:
-            LLM_CACHE.set(key, result)
-        return result
-
-    async def ainvoke(self, inp: Any, config: Any = None, **kwargs: Any) -> Any:
-        key = None
-        if self._cache_enabled:
-            key = self._key(inp, kwargs)
-            hit = LLM_CACHE.get(key)
-            if hit is not None:
-                return hit
-        result = await _ainvoke_one(self._base, inp, config, kwargs)
-        if key is not None:
-            LLM_CACHE.set(key, result)
-        return result
 
     def stream(self, inp: Any, config: Any = None, **kwargs: Any):
         key = None
@@ -433,20 +563,7 @@ class _CachedBoundRunnable:
             LLM_CACHE.set(key, chunks)
 
     def bind(self, **kwargs: Any) -> Any:
-        bound = self._base.bind(**kwargs)
-        return _wrap_cached_bound(
-            bound,
-            self._settings,
-            node=self._node,
-            thinking=self._thinking,
-            reasoning_effort=self._reasoning_effort,
-            temperature=self._temperature,
-            max_tokens=self._max_tokens,
-            bind_signature=_bind_signature([], kwargs),
-        )
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._base, name)
+        return self._wrap_bound(self._base.bind(**kwargs), _bind_signature([], kwargs))
 
 
 def _wrap_cached_bound(
@@ -474,37 +591,8 @@ def _wrap_cached_bound(
     )
 
 
-class _CachedChatModel:
+class _CachedChatModel(_CachedWrapperBase):
     """Cache wrapper around a plain ChatOpenAI client (invoke/ainvoke only)."""
-
-    def __init__(
-        self,
-        base: Any,
-        settings: Settings,
-        *,
-        node: str = "",
-        thinking: bool | None = None,
-        reasoning_effort: str | None = None,
-        temperature: float | None = None,
-        max_tokens: int | None = None,
-    ) -> None:
-        self._base = base
-        self._settings = settings
-        self._node = node or ""
-        self._reasoning_effort = _resolve_reasoning_effort(
-            settings, node, thinking, reasoning_effort
-        )
-        resolved_thinking = self._reasoning_effort != "none"
-        self._thinking = resolved_thinking
-        self._temperature = (
-            settings.temperature if temperature is None else temperature
-        )
-        self._max_tokens = (
-            settings.max_tokens if max_tokens is None else max_tokens
-        )
-        self._cache_enabled = bool(settings.llm_cache_enabled)
-        if self._cache_enabled:
-            _configure_cache(settings)
 
     def _key(self, inp: Any, kwargs: dict) -> str:
         return _cache_key(
@@ -518,30 +606,6 @@ class _CachedChatModel:
             kwargs=kwargs,
         )
 
-    def invoke(self, inp: Any, config: Any = None, **kwargs: Any) -> Any:
-        key = None
-        if self._cache_enabled:
-            key = self._key(inp, kwargs)
-            hit = LLM_CACHE.get(key)
-            if hit is not None:
-                return hit
-        result = _invoke_one(self._base, inp, config, kwargs)
-        if key is not None:
-            LLM_CACHE.set(key, result)
-        return result
-
-    async def ainvoke(self, inp: Any, config: Any = None, **kwargs: Any) -> Any:
-        key = None
-        if self._cache_enabled:
-            key = self._key(inp, kwargs)
-            hit = LLM_CACHE.get(key)
-            if hit is not None:
-                return hit
-        result = await _ainvoke_one(self._base, inp, config, kwargs)
-        if key is not None:
-            LLM_CACHE.set(key, result)
-        return result
-
     def stream(self, inp: Any, config: Any = None, **kwargs: Any):
         if config is None:
             return self._base.stream(inp, **kwargs)
@@ -553,33 +617,13 @@ class _CachedChatModel:
         return self._base.astream(inp, config, **kwargs)
 
     def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
-        bound = self._base.bind_tools(tools, **kwargs)
-        return _wrap_cached_bound(
-            bound,
-            self._settings,
-            node=self._node,
-            thinking=self._thinking,
-            reasoning_effort=self._reasoning_effort,
-            temperature=self._temperature,
-            max_tokens=self._max_tokens,
-            bind_signature=_bind_signature(tools, kwargs),
+        return self._wrap_bound(
+            self._base.bind_tools(tools, **kwargs),
+            _bind_signature(tools, kwargs),
         )
 
     def bind(self, **kwargs: Any) -> Any:
-        bound = self._base.bind(**kwargs)
-        return _wrap_cached_bound(
-            bound,
-            self._settings,
-            node=self._node,
-            thinking=self._thinking,
-            reasoning_effort=self._reasoning_effort,
-            temperature=self._temperature,
-            max_tokens=self._max_tokens,
-            bind_signature=_bind_signature([], kwargs),
-        )
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._base, name)
+        return self._wrap_bound(self._base.bind(**kwargs), _bind_signature([], kwargs))
 
 
 class _FallbackRunnable:
@@ -593,78 +637,22 @@ class _FallbackRunnable:
         self._primary = primary
         self._fallback = fallback
 
-    def _invoke_one(self, runnable: Any, inp: Any, config: Any, kwargs: dict) -> Any:
-        if config is None:
-            return runnable.invoke(inp, **kwargs)
-        return runnable.invoke(inp, config, **kwargs)
-
-    async def _ainvoke_one(self, runnable: Any, inp: Any, config: Any, kwargs: dict) -> Any:
-        if config is None:
-            return await runnable.ainvoke(inp, **kwargs)
-        return await runnable.ainvoke(inp, config, **kwargs)
-
     def invoke(self, inp: Any, config: Any = None, **kwargs: Any) -> Any:
-        try:
-            return self._invoke_one(self._primary, inp, config, kwargs)
-        except Exception as exc:  # noqa: BLE001
-            if _is_connection_error(exc):
-                logger.warning(
-                    "Primary LLM endpoint failed (%s); falling back to %s",
-                    type(exc).__name__,
-                    getattr(self._fallback, "openai_api_base", "fallback"),
-                )
-                return self._invoke_one(self._fallback, inp, config, kwargs)
-            raise
+        return _fallback_invoke(self._primary, self._fallback, inp, config, kwargs)
 
     async def ainvoke(self, inp: Any, config: Any = None, **kwargs: Any) -> Any:
-        try:
-            return await self._ainvoke_one(self._primary, inp, config, kwargs)
-        except Exception as exc:  # noqa: BLE001
-            if _is_connection_error(exc):
-                logger.warning(
-                    "Primary LLM endpoint failed (%s); falling back to %s",
-                    type(exc).__name__,
-                    getattr(self._fallback, "openai_api_base", "fallback"),
-                )
-                return await self._ainvoke_one(self._fallback, inp, config, kwargs)
-            raise
+        return await _fallback_ainvoke(
+            self._primary, self._fallback, inp, config, kwargs
+        )
 
     def stream(self, inp: Any, config: Any = None, **kwargs: Any):
-        emitted = False
-        try:
-            iterator = self._primary.stream(inp, config, **kwargs) if config is not None else self._primary.stream(inp, **kwargs)
-            for chunk in iterator:
-                emitted = True
-                yield chunk
-        except Exception as exc:  # noqa: BLE001
-            if emitted or not _is_connection_error(exc):
-                raise
-            logger.warning(
-                "Primary LLM stream failed (%s); falling back to %s",
-                type(exc).__name__,
-                getattr(self._fallback, "openai_api_base", "fallback"),
-            )
-            iterator = self._fallback.stream(inp, config, **kwargs) if config is not None else self._fallback.stream(inp, **kwargs)
-            yield from iterator
+        yield from _fallback_stream(self._primary, self._fallback, inp, config, kwargs)
 
     async def astream(self, inp: Any, config: Any = None, **kwargs: Any):
-        emitted = False
-        try:
-            iterator = self._primary.astream(inp, config, **kwargs) if config is not None else self._primary.astream(inp, **kwargs)
-            async for chunk in iterator:
-                emitted = True
-                yield chunk
-        except Exception as exc:  # noqa: BLE001
-            if emitted or not _is_connection_error(exc):
-                raise
-            logger.warning(
-                "Primary LLM stream failed (%s); falling back to %s",
-                type(exc).__name__,
-                getattr(self._fallback, "openai_api_base", "fallback"),
-            )
-            iterator = self._fallback.astream(inp, config, **kwargs) if config is not None else self._fallback.astream(inp, **kwargs)
-            async for chunk in iterator:
-                yield chunk
+        async for chunk in _fallback_astream(
+            self._primary, self._fallback, inp, config, kwargs
+        ):
+            yield chunk
 
     def bind(self, **kwargs: Any) -> "_FallbackRunnable":
         primary_bound = self._primary.bind(**kwargs)
@@ -736,133 +724,71 @@ class _FallbackChatModel:
             kwargs=kwargs,
         )
 
-    def _invoke_one(self, runnable: Any, inp: Any, config: Any, kwargs: dict) -> Any:
-        if config is None:
-            return runnable.invoke(inp, **kwargs)
-        return runnable.invoke(inp, config, **kwargs)
-
-    async def _ainvoke_one(self, runnable: Any, inp: Any, config: Any, kwargs: dict) -> Any:
-        if config is None:
-            return await runnable.ainvoke(inp, **kwargs)
-        return await runnable.ainvoke(inp, config, **kwargs)
+    def _wrap_bound(self, bound: Any, bind_signature: str) -> Any:
+        return _wrap_cached_bound(
+            bound,
+            self._cache_settings,
+            node=self._node,
+            thinking=self._thinking,
+            reasoning_effort=self._reasoning_effort,
+            temperature=self._temperature,
+            max_tokens=self._max_tokens,
+            bind_signature=bind_signature,
+        )
 
     def invoke(self, inp: Any, config: Any = None, **kwargs: Any) -> Any:
-        key = None
-        if self._cache_settings is not None:
-            key = self._cache_key_for(inp, kwargs)
+        key = (
+            self._cache_key_for(inp, kwargs)
+            if self._cache_settings is not None
+            else None
+        )
+        if key is not None:
             hit = LLM_CACHE.get(key)
             if hit is not None:
                 return hit
-        result: Any
-        try:
-            result = self._invoke_one(self._primary, inp, config, kwargs)
-        except Exception as exc:  # noqa: BLE001
-            if _is_connection_error(exc):
-                logger.warning(
-                    "Primary LLM endpoint failed (%s); falling back to %s",
-                    type(exc).__name__,
-                    getattr(self._fallback, "openai_api_base", "fallback"),
-                )
-                result = self._invoke_one(self._fallback, inp, config, kwargs)
-            else:
-                raise
+        result = _fallback_invoke(self._primary, self._fallback, inp, config, kwargs)
         if key is not None:
             LLM_CACHE.set(key, result)
         return result
 
     async def ainvoke(self, inp: Any, config: Any = None, **kwargs: Any) -> Any:
-        key = None
-        if self._cache_settings is not None:
-            key = self._cache_key_for(inp, kwargs)
+        key = (
+            self._cache_key_for(inp, kwargs)
+            if self._cache_settings is not None
+            else None
+        )
+        if key is not None:
             hit = LLM_CACHE.get(key)
             if hit is not None:
                 return hit
-        result: Any
-        try:
-            result = await self._ainvoke_one(self._primary, inp, config, kwargs)
-        except Exception as exc:  # noqa: BLE001
-            if _is_connection_error(exc):
-                logger.warning(
-                    "Primary LLM endpoint failed (%s); falling back to %s",
-                    type(exc).__name__,
-                    self._fallback.openai_api_base,
-                )
-                result = await self._ainvoke_one(
-                    self._fallback, inp, config, kwargs
-                )
-            else:
-                raise
+        result = await _fallback_ainvoke(
+            self._primary, self._fallback, inp, config, kwargs
+        )
         if key is not None:
             LLM_CACHE.set(key, result)
         return result
 
     def stream(self, inp: Any, config: Any = None, **kwargs: Any):
-        emitted = False
-        try:
-            iterator = self._primary.stream(inp, config, **kwargs) if config is not None else self._primary.stream(inp, **kwargs)
-            for chunk in iterator:
-                emitted = True
-                yield chunk
-        except Exception as exc:  # noqa: BLE001
-            if emitted or not _is_connection_error(exc):
-                raise
-            logger.warning(
-                "Primary LLM stream failed (%s); falling back to %s",
-                type(exc).__name__,
-                self._fallback.openai_api_base,
-            )
-            iterator = self._fallback.stream(inp, config, **kwargs) if config is not None else self._fallback.stream(inp, **kwargs)
-            yield from iterator
+        yield from _fallback_stream(self._primary, self._fallback, inp, config, kwargs)
 
     async def astream(self, inp: Any, config: Any = None, **kwargs: Any):
-        emitted = False
-        try:
-            iterator = self._primary.astream(inp, config, **kwargs) if config is not None else self._primary.astream(inp, **kwargs)
-            async for chunk in iterator:
-                emitted = True
-                yield chunk
-        except Exception as exc:  # noqa: BLE001
-            if emitted or not _is_connection_error(exc):
-                raise
-            logger.warning(
-                "Primary LLM stream failed (%s); falling back to %s",
-                type(exc).__name__,
-                self._fallback.openai_api_base,
-            )
-            iterator = self._fallback.astream(inp, config, **kwargs) if config is not None else self._fallback.astream(inp, **kwargs)
-            async for chunk in iterator:
-                yield chunk
+        async for chunk in _fallback_astream(
+            self._primary, self._fallback, inp, config, kwargs
+        ):
+            yield chunk
 
     def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
         """Bind tools on both clients so ReAct tool-calling keeps failover."""
         primary_bound = self._primary.bind_tools(tools, **kwargs)
         fallback_bound = self._fallback.bind_tools(tools, **kwargs)
         inner = _FallbackRunnable(primary_bound, fallback_bound)
-        return _wrap_cached_bound(
-            inner,
-            self._cache_settings,
-            node=self._node,
-            thinking=self._thinking,
-            reasoning_effort=self._reasoning_effort,
-            temperature=self._temperature,
-            max_tokens=self._max_tokens,
-            bind_signature=_bind_signature(tools, kwargs),
-        )
+        return self._wrap_bound(inner, _bind_signature(tools, kwargs))
 
     def bind(self, **kwargs: Any) -> Any:
         primary_bound = self._primary.bind(**kwargs)
         fallback_bound = self._fallback.bind(**kwargs)
         inner = _FallbackRunnable(primary_bound, fallback_bound)
-        return _wrap_cached_bound(
-            inner,
-            self._cache_settings,
-            node=self._node,
-            thinking=self._thinking,
-            reasoning_effort=self._reasoning_effort,
-            temperature=self._temperature,
-            max_tokens=self._max_tokens,
-            bind_signature=_bind_signature([], kwargs),
-        )
+        return self._wrap_bound(inner, _bind_signature([], kwargs))
 
     # Forward attribute access for anything else.
     def __getattr__(self, name: str) -> Any:
