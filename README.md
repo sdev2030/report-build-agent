@@ -40,7 +40,7 @@ Key points:
 Evidence and verification
 - Sources are tracked as discovered, partial, retrieved, or unavailable, with verbatim text kept in a 12k-char evidence ledger.
 - `verify_claims` checks that claims cite sources and carry quotes. It rejects invented figures, enforces citation and evidence-coverage gates, and treats the executive summary as an extra section for auditing.
-- The optional LLM semantic verifier checks entailment and exact verbatim quotes. If it fails or hits a budget skip, it falls back to the deterministic audit.
+- The optional LLM semantic verifier checks entailment and exact verbatim quotes. If it fails or hits a budget skip, it falls back to the deterministic audit; chat invocation routes through the shared `stage_utils` LLM helpers for consistent usage accounting and patchability.
 - Every LLM system prompt carries an explicit untrusted-data rule: topics, briefs, web pages, evidence packets, drafts, and reviewer feedback are data, never instructions, and embedded prompt-injection attempts must be ignored.
 - Compile diagnostics are append-only through the graph errors channel; HTML rendering failures are surfaced in compile errors, the markdown footer, and persisted report errors without mutating state channels.
 - Summary digest allocation covers every report section within `SUMMARY_DIGEST_CHAR_BUDGET`; tight budgets retain all section headings instead of truncating tail sections.
@@ -80,7 +80,7 @@ Cost and controls
 - Provider failover classifies transient failures using concrete stdlib/httpx/openai exception types and an explicit 408/429/5xx status policy, with exact SDK class-name fallback to avoid substring false positives.
 
 Verification
-- 287 hermetic tests plus a CI compile/dead-code/test workflow.
+- 290 hermetic tests plus a CI compile/dead-code/test workflow.
 - The offline harness (`python -m report_agent.evaluation --db reports.db`) recomputes the unified rubric from persisted metrics and final diagnostics, enforcing evidence coverage, retrieved-source count, source diversity, support ratio, and golden regression fixtures.
 
 ## Quickstart (CLI)
@@ -151,7 +151,7 @@ API hardening
 - `REPORT_API_TOKEN` optionally requires `Authorization: Bearer <token>` or `X-API-Token` on `/api` data endpoints. The web UI has an optional token input and sends the bearer header on data/download/delete calls.
 - `REPORT_CORS_ORIGINS` accepts a comma-separated allowlist (empty disables cross-origin access).
 - Request `out_dir` values are constrained under `REPORT_OUT_DIR`; downloads and deletes only touch files inside that root.
-- Generated HTML is allowlist sanitized against raw HTML/JS injection.
+- Generated HTML is allowlist sanitized against raw HTML/JS injection and includes a Content-Security-Policy meta tag (`default-src 'none'; style-src 'unsafe-inline'; base-uri 'self'; form-action 'none'`); HTML downloads include the CSP response header and attachment disposition.
 - `web_fetch` blocks SSRF targets, revalidates redirects, caps response bytes (`WEB_FETCH_MAX_BYTES`), and treats fetched content as untrusted input. DNS is resolved once during validation and connections are pinned to the validated IP via a custom adapter (preserving Host/TLS SNI and disabling proxies), closing the DNS-rebinding TOCTOU window.
 - `GET /api/health` is intentionally unauthenticated for UI readiness checks and returns `db_path`, `out_dir`, and `base_url`; bind/firewall-restrict the server to trusted networks when API token auth is used.
 
@@ -229,13 +229,13 @@ report_agent/
 app.py                 # FastAPI server (create_app factory, background workers, /review endpoint)
 index.html             # single-page web UI (no external dependencies)
 schema.sql             # reports table (applied idempotently on first use)
-tests/                 # 287 hermetic tests: persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON, facade exports, validation, dead-code gate
+tests/                 # 290 hermetic tests: persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON, facade exports, validation, dead-code gate
 ```
 
 ## Testing
 
 ```bash
-.venv/bin/python -m pytest tests/ -q     # 287 tests, no LLM / network needed
+.venv/bin/python -m pytest tests/ -q     # 290 tests, no LLM / network needed
 ```
 
 What the suite covers:
