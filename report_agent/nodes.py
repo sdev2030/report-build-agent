@@ -38,7 +38,7 @@ from .citations import (
     SourceRegistry,
     canonicalize_url,
     validate_citations,
-    verify_claims,
+    verify_claims_for_settings,
 )
 from .config import Settings
 from .json_utils import extract_json
@@ -50,6 +50,7 @@ from .retrieval_helpers import _section_query_list, build_section_packets
 from .rubric import (
     compute_rubric,
     heading_metrics,
+    section_word_bounds,
     section_word_compliance,
     source_metrics,
 )
@@ -61,8 +62,8 @@ from .summary_helpers import (
 )
 from .tools import make_research_tools
 from .tools.research import _web_fetch as fetch_web_page, _web_search as search_web_query
-from .usage import add_usage as _add_usage, usage_of as _usage_of
-from .verification import verify_claims_semantically
+from .usage import add_usage as _add_usage, usage_of as _usage_of, zero_usage
+from .verification import claims_audit_with_semantics as _claims_audit_with_semantics
 from .writing_helpers import (
     _clean_section_body,
     _strip_leading_section_heading,
@@ -105,70 +106,6 @@ def _run_budget_status(
             )
     return reasons, total_tokens, elapsed
 
-
-def _claims_audit_with_semantics(
-    sections: list,
-    sources: list,
-    settings: Settings,
-    *,
-    summary: str = "",
-    semantic_skip_reason: str = "",
-) -> tuple[dict, dict, list[str]]:
-    """Run the deterministic claim audit and optional LLM entailment pass.
-
-    Returns ``(audit, semantic_usage, semantic_errors)``. The executive summary
-    is audited as an additional pseudo-section so its claims, citations and
-    evidence coverage participate in the same grounding gates. Semantic
-    verification degrades gracefully to the deterministic audit on LLM
-    failure/invalid JSON or when the run budget/deadline guard skips optional
-    LLM calls.
-    """
-    audited_sections = list(sections or [])
-    summary_text = str(summary or "").strip()
-    if summary_text:
-        audited_sections.append(
-            {"heading": "Executive Summary", "body": summary_text}
-        )
-    audit = verify_claims(
-        audited_sections,
-        sources,
-        min_coverage=settings.citation_min_coverage,
-        require_source_evidence=settings.require_source_evidence,
-        min_overlap=settings.evidence_min_overlap,
-        min_evidence_coverage=settings.evidence_min_coverage,
-    )
-    usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-    errors: list[str] = []
-    if settings.claim_audit_enabled and settings.semantic_verification_enabled:
-        if semantic_skip_reason:
-            audit["semantic_verification"] = {
-                "enabled": True,
-                "status": "budget-skipped",
-                "checked": 0,
-                "supported": 0,
-                "rejected": 0,
-                "invalid": 0,
-                "exact_quotes": 0,
-                "reason": semantic_skip_reason,
-            }
-        else:
-            result = verify_claims_semantically(
-                sources, audit, settings
-            )
-            audit = result["audit"]
-            usage = result["usage"]
-            errors = list(result["errors"])
-    else:
-        audit["semantic_verification"] = {
-            "enabled": False,
-            "status": "disabled",
-            "checked": 0,
-            "supported": 0,
-            "rejected": 0,
-            "invalid": 0,
-            "exact_quotes": 0,
-        }
-    return audit, usage, errors
 
 
 def _critic_maybe_retry(
@@ -237,8 +174,7 @@ def _critic_maybe_retry(
         retry_body = _clean_section_body(content_text(retry_resp), heading)
         if len(retry_body) >= 120:
             words = len(retry_body.split())
-            min_words = max(1, int(word_min * 0.8))
-            max_words = max(min_words, int(word_max * 1.2))
+            min_words, max_words = section_word_bounds(word_min, word_max)
             if not (min_words <= words <= max_words):
                 _note(
                     errors,
@@ -277,7 +213,7 @@ def research_node(state: ReportState, settings: Settings) -> dict:
     topic = state.get("topic", "")
     errors: list[str] = []
     registry = SourceRegistry()
-    usage: dict = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    usage: dict = zero_usage()
     run_started_at = float(state.get("run_started_at") or time.time())
 
     llm = get_llm_with_fallback(
@@ -416,7 +352,7 @@ def plan_outline_node(state: ReportState, settings: Settings) -> dict:
     _say(f"planning outline (target: {settings.target_sections} sections)")
 
     outline: dict | None = None
-    usage: dict = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    usage: dict = zero_usage()
     budget_reasons = _run_budget_status(state, settings)[0]
     if budget_reasons:
         _note(errors, f"outline LLM skipped: {'; '.join(budget_reasons)}; using fallback outline")
@@ -710,7 +646,7 @@ def write_section_node(
     spec = state.get("spec") or {}
     heading = str(spec.get("heading") or f"Section {idx + 1}").strip()
     errors: list[str] = []
-    usage: dict = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    usage: dict = zero_usage()
 
     _say(f"writing section {idx + 1}: {heading}")
     brief = state.get("brief") or ""
@@ -965,13 +901,12 @@ def _summary_validation_issues(summary: str, sources: list, settings: Settings) 
             f"summary is {words} words, outside "
             f"{settings.summary_word_min}-{settings.summary_word_max} word budget"
         )
-    audit = verify_claims(
-        [{"heading": "Executive Summary", "body": summary or ""}],
+    audit = verify_claims_for_settings(
+        [],
         sources,
-        min_coverage=settings.citation_min_coverage,
-        require_source_evidence=settings.require_source_evidence,
-        min_overlap=settings.evidence_min_overlap,
-        min_evidence_coverage=settings.evidence_min_coverage,
+        settings,
+        summary=summary or "",
+        include_summary=True,
     )
     issues.extend(
         str(issue)
@@ -1000,7 +935,7 @@ def synthesize_summary_node(state: ReportState, settings: Settings) -> dict:
     sources = state.get("sources") or []
     title = outline.get("report_title", topic)
     errors: list[str] = []
-    usage: dict = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    usage: dict = zero_usage()
     _say("synthesizing executive summary")
 
     digest = _build_summary_digest(
@@ -1242,7 +1177,7 @@ def evaluate_report_node(state: ReportState, settings: Settings) -> dict:
     when the evaluator LLM fails or returns invalid JSON.
     """
     errors: list[str] = []
-    usage: dict = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    usage: dict = zero_usage()
     sections = order_sections(state.get("sections") or [])
     outline = state.get("outline") or {}
     topic = state.get("topic", "")
@@ -1424,8 +1359,7 @@ def _validate_revised_body(
         _note(errors, f"section {idx + 1} revision rejected: body too short ({len(body)} chars)")
         return False
     words = len(body.split())
-    min_words = max(1, int(word_min * 0.8))
-    max_words = max(min_words, int(word_max * 1.2))
+    min_words, max_words = section_word_bounds(word_min, word_max)
     if not (min_words <= words <= max_words):
         _note(
             errors,
@@ -1449,7 +1383,7 @@ def _validate_revised_body(
 def revise_report_sections_node(state: ReportState, settings: Settings) -> dict:
     """Rewrite flagged sections from evaluator feedback; bounded by evaluator settings."""
     errors: list[str] = []
-    usage: dict = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    usage: dict = zero_usage()
     sections = order_sections(state.get("sections") or [])
     outline = state.get("outline") or {}
     specs = outline.get("sections") or []
@@ -1600,7 +1534,7 @@ def compile_report_node(state: ReportState, settings: Settings) -> dict:
     _say("compiling final report")
 
     existing_audit = state.get("claim_audit")
-    semantic_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    semantic_usage = zero_usage()
     semantic_errors: list[str] = []
     budget_reasons = _run_budget_status(state, settings)[0]
     semantic_skip_reason = "; ".join(budget_reasons)

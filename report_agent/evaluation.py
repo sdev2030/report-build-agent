@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .citations import content_tokens, verify_claims
+from .citations import content_tokens, verify_claims_for_settings
 from .config import Settings
 from .persistence import ReportStore
 from .rubric import (
@@ -167,17 +167,12 @@ def evaluate_report_record(
     else:
         audit_sections = list(sections)
         summary_text = _extract_executive_summary(markdown)
-        if summary_text:
-            audit_sections.append(
-                {"heading": "Executive Summary", "body": summary_text}
-            )
-        audit = verify_claims(
+        audit = verify_claims_for_settings(
             audit_sections,
             sources,
-            min_coverage=settings.citation_min_coverage,
-            require_source_evidence=settings.require_source_evidence,
-            min_overlap=settings.evidence_min_overlap,
-            min_evidence_coverage=settings.evidence_min_coverage,
+            settings,
+            summary=summary_text,
+            include_summary=False,
         )
     audit_metrics = audit.get("metrics") or {}
     citation_coverage = float(audit_metrics.get("citation_coverage", 0.0) or 0.0)

@@ -36,10 +36,16 @@ def grade(score: float) -> str:
     return "F"
 
 
-def section_word_compliance(sections: list[dict], settings: Any) -> dict:
-    word_min, word_max = settings.section_words
+def section_word_bounds(word_min: int, word_max: int) -> tuple[int, int]:
+    """Return the tolerated (min, max) section word bounds."""
     min_words = max(1, int(word_min * 0.8))
     max_words = max(min_words, int(word_max * 1.2))
+    return min_words, max_words
+
+
+def section_word_compliance(sections: list[dict], settings: Any) -> dict:
+    word_min, word_max = settings.section_words
+    min_words, max_words = section_word_bounds(word_min, word_max)
     total = 0
     compliant = 0
     words: list[int] = []

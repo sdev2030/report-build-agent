@@ -5,6 +5,7 @@ from __future__ import annotations
 from report_agent.config import Settings
 from report_agent.report import render_markdown
 from report_agent.state import _merge_usage
+from report_agent.usage import zero_usage
 
 
 class TestMergeUsageReducer:
@@ -48,6 +49,15 @@ class TestMergeUsageReducer:
         assert result["prompt_tokens"] == 100
         assert result["completion_tokens"] == 50
         assert result["total_tokens"] == 150
+
+
+def test_zero_usage_returns_fresh_accumulator():
+    first = zero_usage()
+    second = zero_usage()
+    assert first == {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    assert first is not second
+    first["prompt_tokens"] = 10
+    assert second["prompt_tokens"] == 0
 
 
 class TestRenderMarkdownTokenFooter:

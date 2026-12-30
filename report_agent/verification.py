@@ -28,11 +28,11 @@ from typing import Any
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from . import prompts
-from .citations import select_evidence_quotes
+from .citations import select_evidence_quotes, verify_claims_for_settings
 from .config import Settings
 from .json_utils import extract_json
 from .llm import content_text, get_llm_with_fallback
-from .usage import add_usage as _add_usage, usage_of as _usage_of
+from .usage import add_usage as _add_usage, usage_of as _usage_of, zero_usage
 
 _NORMALIZE_WS_RE = re.compile(r"\s+")
 
@@ -266,7 +266,7 @@ def verify_claims_semantically(
     is returned unchanged apart from a ``semantic_verification`` summary.
     """
     enriched = copy.deepcopy(audit) if isinstance(audit, dict) else {}
-    usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    usage = zero_usage()
     errors: list[str] = []
     summary = {
         "enabled": False,
@@ -423,3 +423,55 @@ def verify_claims_semantically(
     enriched["semantic_verification"] = summary
     _recompute_metrics_and_gates(enriched, settings)
     return {"audit": enriched, "usage": usage, "errors": errors}
+
+
+def claims_audit_with_semantics(
+    sections: list,
+    sources: list,
+    settings: Settings,
+    *,
+    summary: str = "",
+    semantic_skip_reason: str = "",
+) -> tuple[dict, dict, list[str]]:
+    """Run the deterministic claim audit and optional LLM entailment pass.
+
+    Returns ``(audit, semantic_usage, semantic_errors)``. The executive summary
+    is audited as an additional pseudo-section so its claims, citations and
+    evidence coverage participate in the same grounding gates. Semantic
+    verification degrades gracefully to the deterministic audit on LLM
+    failure/invalid JSON or when the run budget/deadline guard skips optional
+    LLM calls.
+    """
+    audit = verify_claims_for_settings(
+        sections, sources, settings, summary=summary, include_summary=False
+    )
+    usage = zero_usage()
+    errors: list[str] = []
+    if settings.claim_audit_enabled and settings.semantic_verification_enabled:
+        if semantic_skip_reason:
+            audit["semantic_verification"] = {
+                "enabled": True,
+                "status": "budget-skipped",
+                "checked": 0,
+                "supported": 0,
+                "rejected": 0,
+                "invalid": 0,
+                "exact_quotes": 0,
+                "reason": semantic_skip_reason,
+            }
+        else:
+            result = verify_claims_semantically(sources, audit, settings)
+            audit = result["audit"]
+            usage = result["usage"]
+            errors = list(result["errors"])
+    else:
+        audit["semantic_verification"] = {
+            "enabled": False,
+            "status": "disabled",
+            "checked": 0,
+            "supported": 0,
+            "rejected": 0,
+            "invalid": 0,
+            "exact_quotes": 0,
+        }
+    return audit, usage, errors

@@ -24,6 +24,11 @@ def add_usage(acc: dict, usage: dict) -> dict:
     return acc
 
 
+def zero_usage() -> dict:
+    """Return a fresh zeroed token-usage accumulator."""
+    return {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+
 def merge_usage(left: dict | None, right: dict | None) -> dict:
     """Reducer that sums token-usage counters across parallel tasks."""
     merged = dict(left or {})

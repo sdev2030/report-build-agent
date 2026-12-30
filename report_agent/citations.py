@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 import threading
+from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .state import Source
@@ -424,6 +425,44 @@ def find_supporting_quote(
             best_quote = sentence
             best_score = ratio
     return best_quote
+
+
+def claim_audit_kwargs(settings: Any) -> dict[str, Any]:
+    """Map Settings fields onto verify_claims keyword arguments."""
+    return {
+        "min_coverage": settings.citation_min_coverage,
+        "require_source_evidence": settings.require_source_evidence,
+        "min_overlap": settings.evidence_min_overlap,
+        "min_evidence_coverage": settings.evidence_min_coverage,
+    }
+
+
+def verify_claims_for_settings(
+    sections: list[dict],
+    sources: list[dict],
+    settings: Any,
+    *,
+    summary: str = "",
+    include_summary: bool = False,
+) -> dict:
+    """Run the claim audit with Settings thresholds and optional summary audit.
+
+    When ``include_summary`` is true, the Executive Summary pseudo-section is
+    appended even for an empty summary (preserving summary-validation metrics).
+    Otherwise a non-empty summary is appended as the audit helper expects.
+    """
+    audited_sections = list(sections or [])
+    raw_summary = summary or ""
+    summary_text = str(raw_summary).strip()
+    if include_summary:
+        audited_sections.append(
+            {"heading": "Executive Summary", "body": raw_summary}
+        )
+    elif summary_text:
+        audited_sections.append(
+            {"heading": "Executive Summary", "body": summary_text}
+        )
+    return verify_claims(audited_sections, sources, **claim_audit_kwargs(settings))
 
 
 def verify_claims(
