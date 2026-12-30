@@ -39,11 +39,35 @@ def unused_imports(path: Path) -> list[str]:
         for node in ast.walk(tree)
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
     }
+    used_names |= _dunder_all_names(tree)
     return [
         f"{path.relative_to(ROOT)}:{line}: unused import {name}"
         for name, line in sorted(imported.items(), key=lambda item: item[1])
         if name not in used_names
     ]
+
+
+def _dunder_all_names(tree: ast.Module) -> set[str]:
+    """Return names explicitly re-exported through a module __all__ assignment."""
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        else:
+            continue
+        if not any(
+            isinstance(target, ast.Name) and target.id == "__all__"
+            for target in targets
+        ):
+            continue
+        value = node.value
+        if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+            for element in value.elts:
+                if isinstance(element, ast.Constant) and isinstance(element.value, str):
+                    names.add(element.value)
+    return names
 
 
 def main() -> int:
