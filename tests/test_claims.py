@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
-from report_agent import nodes
+from report_agent import compile_persist, nodes
 from report_agent.citations import (
     SourceRegistry,
     canonicalize_url,
@@ -362,8 +362,8 @@ def test_compile_report_node_appends_claim_audit_errors():
         ],
         "errors": [],
     }
-    with patch.object(nodes, "render_markdown", return_value="# Title\n"), patch.object(
-        nodes, "write_report_files", return_value=["out/report.md"]
+    with patch.object(compile_persist, "render_markdown", return_value="# Title\n"), patch.object(
+        compile_persist, "write_report_files", return_value=["out/report.md"]
     ):
         out = nodes.compile_report_node(state, settings)
     assert out["claim_audit"]["metrics"]["prose_sentences"] == 1

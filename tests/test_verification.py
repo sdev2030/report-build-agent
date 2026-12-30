@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
-from report_agent import nodes
+from report_agent import compile_persist, nodes
 from report_agent.citations import verify_claims
 from report_agent.config import Settings
 from tests.helpers import settings_factory
@@ -237,8 +237,8 @@ def test_compile_node_runs_semantic_verifier_and_records_usage():
     }
     with patch(
         "report_agent.verification.get_llm_with_fallback", return_value=fake
-    ), patch.object(nodes, "render_markdown", return_value="# Report\n"), patch.object(
-        nodes, "write_report_files", return_value=["out/report.md"]
+    ), patch.object(compile_persist, "render_markdown", return_value="# Report\n"), patch.object(
+        compile_persist, "write_report_files", return_value=["out/report.md"]
     ):
         out = nodes.compile_report_node(state, settings)
     assert out["claim_audit"]["semantic_verification"]["status"] == "llm"

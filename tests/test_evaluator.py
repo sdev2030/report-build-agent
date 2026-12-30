@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 from langchain_core.messages import HumanMessage
 
-from report_agent import nodes
+from report_agent import compile_persist, nodes
 from report_agent.config import Settings
 from tests.helpers import settings_factory
 from report_agent.graph import build_report_graph, route_after_evaluation
@@ -384,8 +384,8 @@ def test_compile_refreshes_evaluation_with_final_diagnostics():
             "diagnostic_count": 0,
         },
     }
-    with patch.object(nodes, "render_markdown", return_value="# Report\n"), patch.object(
-        nodes, "write_report_files", return_value=["out/report.md"]
+    with patch.object(compile_persist, "render_markdown", return_value="# Report\n"), patch.object(
+        compile_persist, "write_report_files", return_value=["out/report.md"]
     ):
         out = nodes.compile_report_node(state, settings)
     evaluation = out["report_evaluation"]
@@ -423,8 +423,8 @@ def test_compile_clears_revision_flags_after_final_review_edit_refresh():
             "diagnostic_count": 0,
         },
     }
-    with patch.object(nodes, "render_markdown", return_value="# Report\n"), patch.object(
-        nodes, "write_report_files", return_value=["out/report.md"]
+    with patch.object(compile_persist, "render_markdown", return_value="# Report\n"), patch.object(
+        compile_persist, "write_report_files", return_value=["out/report.md"]
     ):
         out = nodes.compile_report_node(state, settings)
     evaluation = out["report_evaluation"]
@@ -462,8 +462,8 @@ def test_compile_does_not_mark_skip_when_no_pending_revision_after_edit_refresh(
             "diagnostic_count": 0,
         },
     }
-    with patch.object(nodes, "render_markdown", return_value="# Report\n"), patch.object(
-        nodes, "write_report_files", return_value=["out/report.md"]
+    with patch.object(compile_persist, "render_markdown", return_value="# Report\n"), patch.object(
+        compile_persist, "write_report_files", return_value=["out/report.md"]
     ):
         out = nodes.compile_report_node(state, settings)
     evaluation = out["report_evaluation"]

@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import fields
 
 from report_agent.config import Settings
-from report_agent.nodes import _settings_snapshot
+from report_agent.compile_persist import _settings_snapshot
 
 
 def test_settings_snapshot_covers_all_non_secret_fields():

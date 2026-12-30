@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 
 from report_agent.config import Settings
-from report_agent.nodes import (
+from report_agent.writing_helpers import (
     _clean_section_body,
     _strip_leading_section_heading,
 )
