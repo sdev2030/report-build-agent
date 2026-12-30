@@ -180,6 +180,17 @@ def human_review_node(state: ReportState) -> dict:
             elif action == "edit":
                 # Reviewer requested edits but supplied none; mark reviewed only.
                 metadata["edited_indices"] = []
+    else:
+        out["review_rejected"] = True
+        out["final_review_completed"] = False
+        metadata["action"] = "invalid"
+        metadata["approved"] = False
+        metadata["rejected"] = True
+        _note(
+            errors,
+            f"human review resume payload was not an object "
+            f"({type(decision).__name__}); rejecting report",
+        )
     out["review_metadata"] = metadata
     out["errors"] = errors
     _say(f"human review decision: {str(decision)[:120]}")

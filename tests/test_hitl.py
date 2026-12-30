@@ -11,6 +11,7 @@ Covers:
 
 from __future__ import annotations
 
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 from langgraph.graph import END
@@ -23,7 +24,7 @@ from tests.helpers import settings_factory as _settings
 from report_agent.graph import build_report_graph, route_after_review
 from report_agent.nodes import human_review_node
 from report_agent.report import render_markdown
-from report_agent.state import _merge_sections
+from report_agent.state import ReportState, _merge_sections
 
 
 
@@ -145,15 +146,19 @@ class TestHumanReviewNode:
         assert out["final_review_completed"] is True
         assert out["review_refresh_required"] is True
 
-    def test_non_dict_decision_is_safe(self):
-        state = {"sections": SECTIONS, "outline": {}}
+    def test_non_dict_decision_fails_closed(self):
+        state = cast(ReportState, {"sections": SECTIONS, "outline": {}})
         with patch("report_agent.summary_review.interrupt", return_value="approve"):
             out = human_review_node(state)
         assert out["review_feedback"] == ""
-        assert out["review_rejected"] is False
+        assert out["review_rejected"] is True
         assert "sections" not in out
-        assert out["final_review_completed"] is True
+        assert out["final_review_completed"] is False
         assert out["review_refresh_required"] is False
+        assert out["review_metadata"]["action"] == "invalid"
+        assert out["review_metadata"]["approved"] is False
+        assert out["review_metadata"]["rejected"] is True
+        assert any("payload was not an object" in e for e in out["errors"])
 
     def test_reject_terminates_with_flag(self):
         state = {"sections": SECTIONS, "outline": {}}
@@ -178,6 +183,20 @@ class TestHumanReviewNode:
         assert out["review_rejected"] is True
         assert out["final_review_completed"] is False
         assert any("invalid action" in e for e in out["errors"])
+
+    def test_non_dict_resume_payload_fails_closed(self):
+        state = cast(ReportState, {"sections": SECTIONS, "outline": {}})
+        for decision in (None, []):
+            with patch(
+                "report_agent.summary_review.interrupt", return_value=decision
+            ):
+                out = human_review_node(state)
+            assert out["review_rejected"] is True
+            assert out["final_review_completed"] is False
+            assert out["review_metadata"]["action"] == "invalid"
+            assert out["review_metadata"]["approved"] is False
+            assert out["review_metadata"]["rejected"] is True
+            assert any("payload was not an object" in e for e in out["errors"])
 
     def test_interrupt_payload_includes_evaluated_report_context(self):
         state = {
