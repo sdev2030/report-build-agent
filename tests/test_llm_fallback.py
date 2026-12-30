@@ -45,6 +45,64 @@ class TestIsConnectionError:
         wrapped.__cause__ = cause
         assert _is_connection_error(wrapped) is True
 
+    def test_real_httpx_transport_errors(self):
+        import httpx
+
+        for exc in (
+            httpx.ConnectError("connect failed"),
+            httpx.ReadError("read failed"),
+            httpx.ProxyError("proxy failed"),
+            httpx.WriteError("write failed"),
+            httpx.RemoteProtocolError("remote protocol failed"),
+            httpx.TimeoutException("timed out"),
+        ):
+            assert _is_connection_error(exc) is True
+
+    def test_real_openai_transient_exceptions(self):
+        import httpx
+        import openai
+
+        request = httpx.Request("GET", "http://example.test")
+        assert _is_connection_error(
+            openai.APIConnectionError(message="connection failed", request=request)
+        ) is True
+        assert _is_connection_error(openai.APITimeoutError(request=request)) is True
+        assert _is_connection_error(
+            openai.RateLimitError(
+                message="rate limited",
+                response=httpx.Response(429, request=request),
+                body=None,
+            )
+        ) is True
+        assert _is_connection_error(
+            openai.InternalServerError(
+                message="server error",
+                response=httpx.Response(500, request=request),
+                body=None,
+            )
+        ) is True
+        assert _is_connection_error(
+            openai.BadRequestError(
+                message="bad request",
+                response=httpx.Response(400, request=request),
+                body=None,
+            )
+        ) is False
+
+    def test_non_matching_name_and_status_code_policy(self):
+        class NotConnectionError(Exception):
+            pass
+
+        class HttpStatusError(Exception):
+            def __init__(self, status_code: int):
+                self.status_code = status_code
+
+        assert _is_connection_error(NotConnectionError("ordinary failure")) is False
+        assert _is_connection_error(HttpStatusError(408)) is True
+        assert _is_connection_error(HttpStatusError(429)) is True
+        assert _is_connection_error(HttpStatusError(503)) is True
+        assert _is_connection_error(HttpStatusError(400)) is False
+
 
 class TestFallbackConfig:
     def test_no_fallback_returns_plain_client(self):

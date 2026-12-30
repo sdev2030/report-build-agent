@@ -796,25 +796,72 @@ class _FallbackChatModel:
 
 
 def _is_connection_error(exc: BaseException) -> bool:
-    """Return True if the exception indicates a transient network/server failure."""
-    connection_markers = (
+    """Return True if the exception indicates a transient network/server failure.
+
+    Handles stdlib network/timeout errors, httpx transport/timeout errors, and
+    transient OpenAI SDK exceptions explicitly. Transient HTTP statuses are
+    limited to request timeout (408), rate limiting (429), and 5xx responses.
+    """
+    connection_types: tuple[type[BaseException], ...] = (ConnectionError, TimeoutError)
+    try:
+        import httpx
+
+        connection_types += (httpx.TimeoutException, httpx.TransportError)
+    except Exception:  # noqa: BLE001 - optional SDK exception classes
+        pass
+    try:
+        import openai
+
+        for attr in (
+            "APIConnectionError",
+            "APITimeoutError",
+            "RateLimitError",
+            "ServiceUnavailableError",
+            "InternalServerError",
+        ):
+            cls = getattr(openai, attr, None)
+            if isinstance(cls, type) and issubclass(cls, BaseException):
+                connection_types += (cls,)
+    except Exception:  # noqa: BLE001 - optional SDK exception classes
+        pass
+
+    # Exact SDK class names only; substring matching misclassifies unrelated
+    # exceptions such as NotConnectionError.
+    transient_names = {
         "ConnectionError",
         "ConnectError",
-        "APITimeoutError",
-        "APIConnectionError",
+        "TimeoutError",
         "ConnectTimeout",
         "ReadTimeout",
         "RemoteProtocolError",
-        "TimeoutError",
+        "APITimeoutError",
+        "APIConnectionError",
         "RateLimitError",
         "ServiceUnavailableError",
         "InternalServerError",
-    )
+    }
+
     seen: set[int] = set()
     cur: BaseException | None = exc
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
-        if any(marker in type(cur).__name__ for marker in connection_markers):
+        if isinstance(cur, connection_types):
+            return True
+        status_code = getattr(cur, "status_code", None)
+        if status_code is None:
+            response = getattr(cur, "response", None)
+            status_code = getattr(response, "status_code", None)
+        if (
+            isinstance(status_code, int)
+            and not isinstance(status_code, bool)
+            and (
+                status_code == 408
+                or status_code == 429
+                or 500 <= status_code <= 599
+            )
+        ):
+            return True
+        if type(cur).__name__ in transient_names:
             return True
         cur = cur.__cause__ or cur.__context__
     return False
