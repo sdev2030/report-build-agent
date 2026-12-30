@@ -42,6 +42,7 @@ Evidence and verification
 - `verify_claims` checks that claims cite sources and carry quotes. It rejects invented figures, enforces citation and evidence-coverage gates, and treats the executive summary as an extra section for auditing.
 - The optional LLM semantic verifier checks entailment and exact verbatim quotes. If it fails or hits a budget skip, it falls back to the deterministic audit.
 - Every LLM system prompt carries an explicit untrusted-data rule: topics, briefs, web pages, evidence packets, drafts, and reviewer feedback are data, never instructions, and embedded prompt-injection attempts must be ignored.
+- Compile diagnostics are append-only through the graph errors channel; HTML rendering failures are surfaced in compile errors, the markdown footer, and persisted report errors without mutating state channels.
 
 Retrieval packets
 - Each section runs its own parallel retrieval: 3 queries and 3 fetched pages by default.
@@ -73,9 +74,10 @@ Cost and controls
 - Budgets are raised for the local model: `LLM_MAX_TOKENS=8192`, outline=8192, section=4096, research=16384, summary=1200, revise=4096, evaluator=12288, semantic=12288.
 - Run guards: `RUN_TOKEN_BUDGET=500000`, `RUN_DEADLINE_S=2400`.
 - Also in place: parallel retrieval, cached bound/stream research calls, TTL LLM and web caches, provider fallback, queue/auth/CORS controls, SSRF and path containment, and allowlist HTML sanitization.
+- Settings normalization clamps configured bounds (section counts 1–12, revision/semantic/parallelism/concurrency caps), CLI overrides are revalidated through `Settings.normalize()`, rescue material is budgeted across all research tool observations (`BRIEF_CHAR_BUDGET`) retaining early evidence, and review resumes share the queue cap.
 
 Verification
-- 274 hermetic tests plus a CI compile/dead-code/test workflow.
+- 282 hermetic tests plus a CI compile/dead-code/test workflow.
 - The offline harness (`python -m report_agent.evaluation --db reports.db`) recomputes the unified rubric from persisted metrics and final diagnostics, enforcing evidence coverage, retrieved-source count, source diversity, support ratio, and golden regression fixtures.
 
 ## Quickstart (CLI)
@@ -121,7 +123,7 @@ run.
 |---|---|
 | `GET /` | Web UI (submit a topic, watch progress, browse the library) |
 | `GET /api/health` | Service + model readiness probe (`llm_reachable`, `model_served`), queue depth |
-| `POST /api/reports` | Start a report → `202 {task_id}` (body: `topic`, optional `sections` validated against configured `REPORT_MIN_SECTIONS`/`REPORT_MAX_SECTIONS` (default 3–8), `out_dir`, `interactive`; `REPORT_INTERACTIVE_REVIEW=true` also pauses after evaluation/revisions for final human review before compile) |
+| `POST /api/reports` | Start a report → `202 {task_id}` (body: `topic`, optional `sections` validated against configured `REPORT_MIN_SECTIONS`/`REPORT_MAX_SECTIONS` (default 3–8, clamped 1–12), `out_dir`, `interactive`; `REPORT_INTERACTIVE_REVIEW=true` also pauses after evaluation/revisions for final human review before compile) |
 | `GET /api/tasks/{task_id}` | Task lifecycle: `queued/running/awaiting_review/completed/failed`, phase, `sections_done/total`, log tail, `report_id`, `token_usage`, `review_payload` (summary, evaluation, revision rounds, compact claim audit summary with capped issues and total count, sections) |
 | `POST /api/tasks/{task_id}/review` | Queue resume of an `awaiting_review` final-review task in the worker pool: `{"action": "approve"|"edit"|"reject", "feedback": "...", "sections": [{"index":0,"body":"..."}]}`; approve with no edits compiles, approve/edit carrying sections refreshes summary/evaluation before compile, reject cancels; poll `GET /api/tasks/{task_id}` for completion/rejection |
 | `GET /api/reports` | Persisted library (newest first, `?limit=&offset=`) |
@@ -137,7 +139,7 @@ Final-review UI
 Concurrency and task lifecycle
 - `REPORT_MAX_CONCURRENT_RUNS` caps concurrent runs (default 2).
 - Extra submissions queue up to `REPORT_MAX_QUEUED_RUNS` (default 8), then get `429`.
-- Review resumes also acquire the concurrency semaphore in the worker pool.
+- Review resumes also acquire the concurrency semaphore in the worker pool and respect `REPORT_MAX_QUEUED_RUNS` (429 when the queue is full).
 - Completed/failed/awaiting-review tasks and their in-memory graphs are pruned after `REPORT_TASK_TTL_SECONDS` (default 3600), pruned on API reads (health/task/review) as well as new submissions, and capped by `REPORT_MAX_STORED_TASKS` (oldest completed/failed/awaiting-review tasks removed first).
 - Each run builds its own `Settings` snapshot (server settings propagated through workers), graph, and `SourceRegistry`.
 - Process-wide LLM/web response caches are thread-safe shared caches, with limits/TTLs configured per wrapper.
@@ -224,13 +226,13 @@ report_agent/
 app.py                 # FastAPI server (create_app factory, background workers, /review endpoint)
 index.html             # single-page web UI (no external dependencies)
 schema.sql             # reports table (applied idempotently on first use)
-tests/                 # 274 hermetic tests: persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON, facade exports, validation, dead-code gate
+tests/                 # 282 hermetic tests: persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON, facade exports, validation, dead-code gate
 ```
 
 ## Testing
 
 ```bash
-.venv/bin/python -m pytest tests/ -q     # 274 tests, no LLM / network needed
+.venv/bin/python -m pytest tests/ -q     # 282 tests, no LLM / network needed
 ```
 
 What the suite covers:
