@@ -141,6 +141,35 @@ class TestCriticMaybeRetry:
         assert result == body
         writer_llm.invoke.assert_not_called()
 
+    def test_non_finite_critic_score_returns_original(self):
+        """Non-finite critic scores are rejected before deciding whether to retry."""
+        settings = _make_settings()
+        body = "A section body with sufficient length for testing purposes. " * 10
+        spec = {"heading": "Test", "objective": "test", "key_points": ["p1"]}
+
+        for raw_score in ("NaN", "Infinity"):
+            critic_llm = MagicMock()
+            critic_llm.invoke.return_value = _fake_resp(
+                f'{{"score": {raw_score}, "issues": ["bad"], "suggestions": "fix"}}'
+            )
+            writer_llm = MagicMock()
+            with patch(
+                "report_agent.retrieval_drafting.get_llm_with_fallback",
+                return_value=critic_llm,
+            ):
+                result = _critic_maybe_retry(
+                    llm=writer_llm,
+                    base_prompt="prompt",
+                    spec=spec,
+                    body=body,
+                    word_min=350,
+                    word_max=600,
+                    settings=settings,
+                    errors=[],
+                )
+            assert result == body
+            writer_llm.invoke.assert_not_called()
+
     def test_retry_fails_falls_back_to_original(self):
         """If the retry LLM call fails, the original body is returned."""
         settings = _make_settings()

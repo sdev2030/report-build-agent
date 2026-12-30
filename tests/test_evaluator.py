@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 from langchain_core.messages import HumanMessage
 
 from report_agent import compile_persist, nodes
 from report_agent.config import Settings
+from report_agent.evaluation_revision import _parse_evaluator_response
 from tests.helpers import settings_factory
 from report_agent.graph import build_report_graph, route_after_evaluation
 from report_agent.report import render_markdown
+from report_agent.state import ReportState
 
 
 class FakeResp:
@@ -487,3 +490,51 @@ def test_render_markdown_includes_quality_evaluation_footer():
     md = render_markdown(state, Settings())
     assert "Quality evaluation: 7.50/10" in md
     assert "revision rounds: 1" in md
+
+
+def test_parse_evaluator_response_rejects_non_finite_scores_and_bool_flags():
+    settings = _settings()
+    assert _parse_evaluator_response({"score": float("nan")}, 3, settings) is None
+    assert _parse_evaluator_response({"score": float("inf")}, 3, settings) is None
+    parsed = _parse_evaluator_response(
+        {
+            "score": 8.0,
+            "issues": [],
+            "revise_sections": [True, False, 2],
+            "suggestions": "",
+        },
+        3,
+        settings,
+    )
+    assert parsed is not None
+    assert parsed["score"] == 8.0
+    assert parsed["revise_sections"] == [2]
+    assert parsed["issues"] == []
+
+
+def test_evaluator_falls_back_on_non_finite_score():
+    settings = _settings()
+    fake_llm = MagicMock()
+    fake_llm.invoke.return_value = FakeResp(
+        '{"score": NaN, "issues": [], "revise_sections": [], "suggestions": ""}',
+        {"input_tokens": 20, "output_tokens": 10, "total_tokens": 30},
+    )
+    state = cast(
+        ReportState,
+        {
+            "topic": "quantum",
+            "outline": {"report_title": "Quantum Report", "sections": []},
+            "sections": _supported_sections(),
+            "summary": "",
+            "sources": SUPPORTED_SOURCES,
+            "errors": [],
+        },
+    )
+    with patch("report_agent.evaluation_revision.get_llm_with_fallback", return_value=fake_llm):
+        out = nodes.evaluate_report_node(state, settings)
+    ev = out["report_evaluation"]
+    assert ev["status"] == "fallback"
+    assert ev["llm_score"] is None
+    assert ev["llm_advisory_score"] is None
+    assert out["usage"]["total_tokens"] == 30
+    assert any("invalid JSON" in err for err in out["errors"])

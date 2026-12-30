@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -63,6 +64,8 @@ def _critic_maybe_retry(
     try:
         score = float(critique.get("score", 10))
     except (TypeError, ValueError):
+        return body
+    if not math.isfinite(score):
         return body
     if score >= settings.critic_min_score:
         return body

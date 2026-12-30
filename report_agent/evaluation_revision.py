@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from . import prompts
@@ -147,6 +148,8 @@ def _parse_evaluator_response(
         score = float(raw.get("score"))
     except (TypeError, ValueError):
         return None
+    if not math.isfinite(score):
+        return None
     score = max(0.0, min(10.0, score))
     issues = raw.get("issues") or []
     if not isinstance(issues, list):
@@ -158,6 +161,8 @@ def _parse_evaluator_response(
         raw_flags = [raw_flags]
     flags: list[int] = []
     for item in raw_flags:
+        if isinstance(item, bool):
+            continue
         try:
             idx = int(item)
         except (TypeError, ValueError):
