@@ -97,7 +97,7 @@ def test_evaluator_skips_optional_llm_on_budget_exceeded():
         "usage": {"total_tokens": 100},
         "errors": [],
     }
-    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+    with patch("report_agent.evaluation_revision.get_llm_with_fallback", return_value=fake_llm):
         out = nodes.evaluate_report_node(state, settings)
     fake_llm.invoke.assert_not_called()
     ev = out["report_evaluation"]
@@ -127,7 +127,7 @@ def test_revision_skips_llm_when_budget_exceeded():
         "usage": {"total_tokens": 120},
         "revision_rounds": 0,
     }
-    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+    with patch("report_agent.evaluation_revision.get_llm_with_fallback", return_value=fake_llm):
         out = nodes.revise_report_sections_node(state, settings)
     fake_llm.invoke.assert_not_called()
     assert out["revision_rounds"] == 1

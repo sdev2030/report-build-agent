@@ -88,7 +88,7 @@ def test_evaluator_llm_high_score_clean_report():
         "summary": "summary",
         "sources": SUPPORTED_SOURCES,
     }
-    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+    with patch("report_agent.evaluation_revision.get_llm_with_fallback", return_value=fake_llm):
         out = nodes.evaluate_report_node(state, settings)
     ev = out["report_evaluation"]
     assert ev["enabled"] is True
@@ -116,7 +116,7 @@ def test_evaluator_deterministic_caps_high_llm_score():
         "summary": "",
         "sources": SUPPORTED_SOURCES,
     }
-    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+    with patch("report_agent.evaluation_revision.get_llm_with_fallback", return_value=fake_llm):
         out = nodes.evaluate_report_node(state, settings)
     ev = out["report_evaluation"]
     assert ev["llm_score"] == 9.0
@@ -139,7 +139,7 @@ def test_evaluator_falls_back_on_llm_failure():
         "sources": SUPPORTED_SOURCES,
         "revision_rounds": 0,
     }
-    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+    with patch("report_agent.evaluation_revision.get_llm_with_fallback", return_value=fake_llm):
         out = nodes.evaluate_report_node(state, settings)
     ev = out["report_evaluation"]
     assert ev["status"] == "fallback"
@@ -160,7 +160,7 @@ def test_evaluator_falls_back_on_invalid_json():
         "sections": _uncited_sections(),
         "sources": SUPPORTED_SOURCES,
     }
-    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+    with patch("report_agent.evaluation_revision.get_llm_with_fallback", return_value=fake_llm):
         out = nodes.evaluate_report_node(state, settings)
     ev = out["report_evaluation"]
     assert ev["status"] == "fallback"
@@ -180,7 +180,7 @@ def test_evaluator_filters_invalid_revision_indexes():
         "sections": _supported_sections(),
         "sources": SUPPORTED_SOURCES,
     }
-    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+    with patch("report_agent.evaluation_revision.get_llm_with_fallback", return_value=fake_llm):
         out = nodes.evaluate_report_node(state, settings)
     ev = out["report_evaluation"]
     assert ev["llm_score"] == 4.0
@@ -199,7 +199,7 @@ def test_evaluator_disabled_skips_llm():
         "sections": _supported_sections(),
         "sources": SUPPORTED_SOURCES,
     }
-    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+    with patch("report_agent.evaluation_revision.get_llm_with_fallback", return_value=fake_llm):
         out = nodes.evaluate_report_node(state, settings)
     ev = out["report_evaluation"]
     assert ev["enabled"] is False
@@ -247,7 +247,7 @@ def test_revise_report_sections_replaces_body_and_accounts_usage():
         return fake_llm.invoke.return_value
 
     fake_llm.invoke.side_effect = fake_invoke
-    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+    with patch("report_agent.evaluation_revision.get_llm_with_fallback", return_value=fake_llm):
         out = nodes.revise_report_sections_node(state, settings)
     assert out["revision_rounds"] == 1
     assert out["usage"]["total_tokens"] == 110
@@ -278,7 +278,7 @@ def test_revise_rejects_invalid_body_and_keeps_original():
         "report_evaluation": {"revise_sections": [0], "suggestions": "fix"},
         "revision_rounds": 0,
     }
-    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+    with patch("report_agent.evaluation_revision.get_llm_with_fallback", return_value=fake_llm):
         out = nodes.revise_report_sections_node(state, settings)
     assert out["revision_rounds"] == 1
     assert out["sections"][0]["body"] == _uncited_sections()[0]["body"]
@@ -302,7 +302,7 @@ def test_revise_rejects_orphan_citations():
         "report_evaluation": {"revise_sections": [0], "suggestions": "fix"},
         "revision_rounds": 0,
     }
-    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+    with patch("report_agent.evaluation_revision.get_llm_with_fallback", return_value=fake_llm):
         out = nodes.revise_report_sections_node(state, settings)
     assert out["sections"][0]["body"] == _uncited_sections()[0]["body"]
     assert any("[S99]" in e for e in out["errors"])
