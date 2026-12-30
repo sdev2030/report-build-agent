@@ -496,6 +496,8 @@ def test_parse_evaluator_response_rejects_non_finite_scores_and_bool_flags():
     settings = _settings()
     assert _parse_evaluator_response({"score": float("nan")}, 3, settings) is None
     assert _parse_evaluator_response({"score": float("inf")}, 3, settings) is None
+    assert _parse_evaluator_response({"score": True}, 3, settings) is None
+    assert _parse_evaluator_response({"score": False}, 3, settings) is None
     parsed = _parse_evaluator_response(
         {
             "score": 8.0,

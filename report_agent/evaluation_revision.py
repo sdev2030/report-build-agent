@@ -144,8 +144,11 @@ def _parse_evaluator_response(
 ) -> dict | None:
     if not isinstance(raw, dict):
         return None
+    raw_score: Any = raw.get("score")
+    if isinstance(raw_score, bool):
+        return None
     try:
-        score = float(raw.get("score"))
+        score = float(raw_score)
     except (TypeError, ValueError):
         return None
     if not math.isfinite(score):

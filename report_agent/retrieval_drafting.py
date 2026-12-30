@@ -61,8 +61,11 @@ def _critic_maybe_retry(
     critique = extract_json(critique_text)
     if not isinstance(critique, dict):
         return body
+    raw_score: Any = critique.get("score", 10)
+    if isinstance(raw_score, bool):
+        return body
     try:
-        score = float(critique.get("score", 10))
+        score = float(raw_score)
     except (TypeError, ValueError):
         return body
     if not math.isfinite(score):
