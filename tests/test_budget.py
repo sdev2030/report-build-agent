@@ -77,7 +77,7 @@ def test_outline_falls_back_when_budget_exceeded():
         "research_brief": "brief",
         "usage": {"total_tokens": 150},
     }
-    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+    with patch("report_agent.research_outline.get_llm_with_fallback", return_value=fake_llm):
         out = nodes.plan_outline_node(state, settings)
     fake_llm.invoke.assert_not_called()
     assert out["outline"]["sections"]

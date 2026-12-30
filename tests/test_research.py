@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 from langchain_core.messages import AIMessage, ToolMessage
 
-from report_agent import nodes, prompts
+from report_agent import nodes, prompts, research_outline
 from tests.helpers import settings_factory as _settings
 
 
@@ -50,8 +50,8 @@ def _run_research(chunks, distill_response=None):
     fake_llm = MagicMock()
     fake_llm.invoke.return_value = distill_response or _FakeResponse("")
 
-    with patch.object(nodes, "get_llm_with_fallback", return_value=fake_llm), patch.object(
-        nodes, "create_agent", lambda *a, **k: agent
+    with patch.object(research_outline, "get_llm_with_fallback", return_value=fake_llm), patch.object(
+        research_outline, "create_agent", lambda *a, **k: agent
     ):
         out = nodes.research_node({"topic": "test topic"}, _settings())
     return out, fake_llm
@@ -93,8 +93,8 @@ def test_recursion_cutoff_distills_partial_tool_notes():
 
     agent.stream = raising_stream
 
-    with patch.object(nodes, "get_llm_with_fallback", return_value=fake_llm), patch.object(
-        nodes, "create_agent", lambda *a, **k: agent
+    with patch.object(research_outline, "get_llm_with_fallback", return_value=fake_llm), patch.object(
+        research_outline, "create_agent", lambda *a, **k: agent
     ):
         out = nodes.research_node({"topic": "test topic"}, _settings())
 

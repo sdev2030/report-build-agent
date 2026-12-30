@@ -161,7 +161,7 @@ def test_plan_outline_retries_with_validation_feedback():
         )
 
     fake_llm.invoke.side_effect = fake_invoke
-    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+    with patch("report_agent.research_outline.get_llm_with_fallback", return_value=fake_llm):
         out = nodes.plan_outline_node(
             {"topic": "topic", "research_brief": "brief"}, settings
         )

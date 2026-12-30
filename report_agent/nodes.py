@@ -17,20 +17,13 @@ from __future__ import annotations
 import json
 import re
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields
 from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
-from langchain.agents import create_agent
-from langchain_core.messages import (
-    AIMessage,
-    HumanMessage,
-    SystemMessage,
-    ToolMessage,
-)
+from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.types import interrupt
 
 from . import prompts
@@ -46,6 +39,7 @@ from .llm import content_text, get_llm_with_fallback
 from .outline import fallback_outline, normalize_outline
 from .persistence import ReportStore
 from .report import order_sections, render_markdown, report_title, write_report_files
+from .research_outline import plan_outline_node, research_node
 from .retrieval_helpers import _section_query_list, build_section_packets
 from .rubric import (
     compute_rubric,
@@ -54,13 +48,13 @@ from .rubric import (
     section_word_compliance,
     source_metrics,
 )
+from .stage_utils import _note, _run_budget_status, _say
 from .state import ReportState
 from .summary_helpers import (
     _build_summary_digest,
     _deterministic_summary_fallback,
     _select_salient_sentences,
 )
-from .tools import make_research_tools
 from .tools.research import _web_fetch as fetch_web_page, _web_search as search_web_query
 from .usage import add_usage as _add_usage, usage_of as _usage_of, zero_usage
 from .verification import claims_audit_with_semantics as _claims_audit_with_semantics
@@ -71,41 +65,14 @@ from .writing_helpers import (
 )
 
 # Private helpers re-exported from nodes for existing callers/tests.
-_REEXPORTED_HELPERS = (_select_salient_sentences, _strip_leading_section_heading)
-
-
-def _say(msg: str) -> None:
-    print(f"    {msg}", flush=True)
-
-
-def _note(errors: list, msg: str) -> None:
-    """Append an error to state and surface it on the console immediately."""
-    errors.append(msg)
-    _say(f"note: {msg}")
-
-
-def _run_budget_status(
-    state: ReportState, settings: Settings
-) -> tuple[list[str], int, float]:
-    """Return (exceeded_reasons, total_tokens, elapsed_s) for run guards."""
-    reasons: list[str] = []
-    usage = state.get("usage") or {}
-    total_tokens = int(usage.get("total_tokens") or 0)
-    if settings.run_token_budget > 0 and total_tokens >= settings.run_token_budget:
-        reasons.append(
-            f"run token budget exceeded ({total_tokens:,} >= "
-            f"{settings.run_token_budget:,} tokens)"
-        )
-    elapsed = 0.0
-    started = float(state.get("run_started_at") or 0.0)
-    if started > 0:
-        elapsed = max(0.0, time.time() - started)
-        if settings.run_deadline_s > 0 and elapsed >= settings.run_deadline_s:
-            reasons.append(
-                f"run deadline exceeded ({elapsed:.0f}s >= {settings.run_deadline_s}s)"
-            )
-    return reasons, total_tokens, elapsed
-
+_REEXPORTED_HELPERS = (
+    _select_salient_sentences,
+    _strip_leading_section_heading,
+    fallback_outline,
+    normalize_outline,
+    plan_outline_node,
+    research_node,
+)
 
 
 def _critic_maybe_retry(
@@ -200,212 +167,13 @@ def _critic_maybe_retry(
 
 
 # ---------------------------------------------------------------------------
-# 1) Research (ReAct sub-agent)
+# 1) Research (ReAct sub-agent) moved to research_outline.py
 # ---------------------------------------------------------------------------
 
 
-def research_node(state: ReportState, settings: Settings) -> dict:
-    """Run the ReAct research agent; capture its final brief + registered sources.
-
-    Uses a *per-run* `SourceRegistry` (via `make_research_tools`) so concurrent
-    pipeline runs never share or clobber each other's `[S#]` source ids.
-    """
-    topic = state.get("topic", "")
-    errors: list[str] = []
-    registry = SourceRegistry()
-    usage: dict = zero_usage()
-    run_started_at = float(state.get("run_started_at") or time.time())
-
-    llm = get_llm_with_fallback(
-        settings, max_tokens=settings.research_max_tokens, node="research"
-    )
-    agent = create_agent(
-        llm,
-        make_research_tools(registry, settings),
-        system_prompt=SystemMessage(prompts.RESEARCH_SYSTEM),
-    )
-
-    _say(f"ReAct research starting: {topic!r}")
-    started = time.time()
-    last_brief: str | None = None
-    tool_notes: list[str] = []  # (tool, short text) for the partial-brief rescue
-    budget_stopped = False
-    try:
-        for update in agent.stream(
-            {"messages": [HumanMessage(prompts.research_task(topic))]},
-            config={"recursion_limit": settings.max_research_steps},
-            stream_mode="updates",
-        ):
-            for _node_name, node_update in update.items():
-                for m in node_update.get("messages") or []:
-                    if isinstance(m, AIMessage):
-                        _add_usage(usage, _usage_of(m))
-                        if m.tool_calls:
-                            for tc in m.tool_calls:
-                                _say(f"  -> tool {tc.get('name', '?')}: {str(tc.get('args', ''))[:110]}")
-                        elif m.content:
-                            # Final assistant message with no tool calls = the brief.
-                            brief_text = content_text(m).strip()
-                            if brief_text:
-                                last_brief = brief_text
-                    elif isinstance(m, ToolMessage):
-                        note = str(m.content)[:800]
-                        tool_notes.append(f"[{getattr(m, 'name', 'tool')}]: {note}")
-                        _say(f"  <- {getattr(m, 'name', 'tool')}: {note[:90]}")
-            if (
-                settings.run_token_budget > 0
-                and usage.get("total_tokens", 0) >= settings.run_token_budget
-            ):
-                budget_stopped = True
-                _note(
-                    errors,
-                    f"research stopped: run token budget exceeded "
-                    f"({usage.get('total_tokens', 0):,} >= "
-                    f"{settings.run_token_budget:,} tokens)",
-                )
-                break
-            if (
-                settings.run_deadline_s > 0
-                and time.time() - run_started_at >= settings.run_deadline_s
-            ):
-                budget_stopped = True
-                _note(
-                    errors,
-                    f"research stopped: run deadline exceeded "
-                    f"({settings.run_deadline_s}s)",
-                )
-                break
-    except Exception as exc:  # noqa: BLE001 - degrade, don't crash the pipeline
-        _note(errors, f"research agent stopped early: {type(exc).__name__}: {str(exc)[:200]}")
-        _say(f"  !! research agent error: {exc}")
-
-    brief = (last_brief or "").strip()
-    if not brief and tool_notes:
-        # Agent was cut off before writing the final brief: distill the
-        # collected tool results into a proper structured brief (one extra
-        # LLM call, no tools). Falls back to the raw material if that fails.
-        material = "\n\n".join(tool_notes[-8:])
-        _say("distilling partial research material into a structured brief")
-        distilled = ""
-        if not budget_stopped:
-            try:
-                llm2 = get_llm_with_fallback(
-                    settings, max_tokens=settings.research_max_tokens, node="research"
-                )
-                resp = llm2.invoke(
-                    [
-                        SystemMessage(prompts.DISTILL_SYSTEM),
-                        HumanMessage(
-                            f"Topic: {topic}\n\n"
-                            "Raw material collected by the research agent so far:\n"
-                            "---\n"
-                            f"{material}\n"
-                            "---\n\nWrite the final research brief now."
-                        ),
-                    ]
-                )
-                distilled = content_text(resp).strip()
-                _add_usage(usage, _usage_of(resp))
-            except Exception:  # noqa: BLE001
-                pass
-        if distilled:
-            brief = distilled
-            _note(errors, "research brief was cut off; distilled from partial tool results")
-        else:
-            brief = (
-                "## Research material (agent stopped before writing the final brief)\n\n"
-                f"{material}\n\n"
-                "Reconstruct the key facts, current state, and notable data from the "
-                "material above; treat it as unverified raw input and flag gaps."
-            )
-            _note(errors, "research brief was cut off; assembled raw from partial tool results")
-    if not brief:
-        brief = (
-            "No usable research brief was produced (tooling or model issue). "
-            "The report must rely on the model's internal knowledge."
-        )
-        _note(errors, "research brief missing; falling back to internal knowledge")
-
-    sources = registry.items()
-    _say(f"brief: {len(brief)} chars, {len(sources)} sources, {time.time() - started:.0f}s")
-    return {
-        "research_brief": brief,
-        "sources": sources,
-        "usage": usage,
-        "errors": errors,
-        "run_started_at": run_started_at,
-    }
-
-
 # ---------------------------------------------------------------------------
-# 2) Outline planning
+# 2) Outline planning moved to research_outline.py
 # ---------------------------------------------------------------------------
-
-
-
-
-
-def plan_outline_node(state: ReportState, settings: Settings) -> dict:
-    topic = state.get("topic", "")
-    brief = (state.get("research_brief") or "")[: settings.brief_char_budget]
-    errors: list[str] = []
-    _say(f"planning outline (target: {settings.target_sections} sections)")
-
-    outline: dict | None = None
-    usage: dict = zero_usage()
-    budget_reasons = _run_budget_status(state, settings)[0]
-    if budget_reasons:
-        _note(errors, f"outline LLM skipped: {'; '.join(budget_reasons)}; using fallback outline")
-        outline = fallback_outline(topic, settings.target_sections)
-        _say(f"outline: {outline['report_title']!r} ({len(outline['sections'])} sections)")
-        return {"outline": outline, "sections": [], "usage": usage, "errors": errors}
-    prompt_base = prompts.outline_prompt(
-        topic,
-        brief,
-        settings.target_sections,
-        settings.min_sections,
-        settings.max_sections,
-    )
-    last_error = ""
-    for attempt in (1, 2):
-        prompt = prompt_base
-        if last_error:
-            prompt += (
-                "\n\nYour previous response could not be validated: "
-                f"{last_error}\nReturn ONLY valid JSON matching the required shape."
-            )
-        try:
-            llm = get_llm_with_fallback(
-                settings,
-                max_tokens=settings.outline_max_tokens,
-                node="plan_outline",
-            )
-            resp = llm.invoke([SystemMessage(prompts.OUTLINE_SYSTEM), HumanMessage(prompt)])
-            _add_usage(usage, _usage_of(resp))
-            raw_text = content_text(resp)
-            parsed = extract_json(raw_text)
-            outline = normalize_outline(parsed, topic, settings)
-            if outline is not None:
-                break
-            last_error = (
-                "JSON parse failed or outline schema validation failed "
-                "(need report_title plus non-empty sections with valid heading/objective/key_points)."
-            )
-            _note(
-                errors,
-                f"outline JSON could not be parsed on attempt {attempt} "
-                f"(raw head: {raw_text[:120]!r})",
-            )
-        except Exception as exc:  # noqa: BLE001
-            last_error = f"{type(exc).__name__}: {str(exc)[:200]}"
-            _note(errors, f"outline generation failed on attempt {attempt}: {last_error}")
-
-    if outline is None:
-        _note(errors, "using deterministic fallback outline")
-        outline = fallback_outline(topic, settings.target_sections)
-
-    _say(f"outline: {outline['report_title']!r} ({len(outline['sections'])} sections)")
-    return {"outline": outline, "sections": [], "usage": usage, "errors": errors}
 
 
 # ---------------------------------------------------------------------------
