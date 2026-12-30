@@ -101,7 +101,16 @@ def compile_report_node(state: ReportState, settings: Settings) -> dict:
         render_state["report_evaluation"] = updated_evaluation
 
     md = render_markdown(render_state, settings)
-    paths = write_report_files(md, render_state, settings)
+    compile_errors_before_write = len(compile_errors)
+    paths = write_report_files(
+        md, render_state, settings, diagnostics=compile_errors
+    )
+    if len(compile_errors) > compile_errors_before_write:
+        render_state["errors"] = list(state.get("errors") or []) + compile_errors
+        md = render_markdown(render_state, settings)
+        md_path = next((p for p in paths if str(p).endswith(".md")), "")
+        if md_path:
+            Path(md_path).write_text(md, encoding="utf-8")
     for p in paths:
         _say(f"  wrote {p}")
     out = {

@@ -5,8 +5,12 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 import re
+from typing import cast
+from unittest.mock import patch
 
+from report_agent.compile_persist import compile_report_node
 from report_agent.config import Settings
+from report_agent.state import ReportState
 from report_agent.writing_helpers import (
     _clean_section_body,
     _strip_leading_section_heading,
@@ -119,3 +123,69 @@ def test_write_report_files_avoids_same_second_collisions(tmp_path, monkeypatch)
     assert Path(p2[0]).read_text(encoding="utf-8") == "md-two"
     assert Path(p1[1]).is_file() and Path(p2[1]).is_file()
     assert p1[1] != p2[1]
+
+
+def test_write_report_files_reports_html_failure_without_mutating_state(tmp_path):
+    settings = Settings(db_path="", out_dir=str(tmp_path), also_html=True)
+    state = cast(
+        ReportState,
+        {
+            "topic": "probe",
+            "outline": {"report_title": "Probe"},
+            "sections": [
+                {
+                    "heading": "1. A",
+                    "body": "Body text with enough words to render.",
+                    "index": 0,
+                }
+            ],
+            "summary": "Summary text.",
+            "sources": [],
+            "errors": ["prior"],
+            "usage": {},
+        },
+    )
+    diagnostics: list[str] = []
+    with patch.object(
+        report_module, "markdown_to_html", side_effect=RuntimeError("html boom")
+    ):
+        paths = write_report_files("# md", state, settings, diagnostics=diagnostics)
+    assert len(paths) == 1
+    assert diagnostics == ["html rendering skipped: html boom"]
+    assert state.get("errors") == ["prior"]
+
+
+def test_compile_report_node_preserves_html_failure_diagnostic(tmp_path):
+    settings = Settings(
+        db_path="",
+        out_dir=str(tmp_path),
+        claim_audit_enabled=False,
+        semantic_verification_enabled=False,
+        also_html=True,
+    )
+    state = cast(
+        ReportState,
+        {
+            "topic": "probe",
+            "outline": {"report_title": "Probe"},
+            "sections": [
+                {
+                    "heading": "1. A",
+                    "body": "Body text with enough words to render.",
+                    "index": 0,
+                }
+            ],
+            "summary": "Summary text.",
+            "sources": [],
+            "errors": ["prior"],
+            "usage": {},
+        },
+    )
+    with patch.object(
+        report_module, "markdown_to_html", side_effect=RuntimeError("html boom")
+    ):
+        out = compile_report_node(state, settings)
+    assert out["errors"] == ["html rendering skipped: html boom"]
+    assert state.get("errors") == ["prior"]
+    assert "html rendering skipped: html boom" in out["report_markdown"]
+    assert len(out["output_paths"]) == 1

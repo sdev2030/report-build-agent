@@ -342,8 +342,18 @@ def _escape_html(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def write_report_files(md: str, state: ReportState, settings: Settings) -> list[str]:
-    """Write the report to `<out_dir>/<timestamp>-<slug>.{md,html}`."""
+def write_report_files(
+    md: str,
+    state: ReportState,
+    settings: Settings,
+    *,
+    diagnostics: list[str] | None = None,
+) -> list[str]:
+    """Write the report to `<out_dir>/<timestamp>-<slug>.{md,html}`.
+
+    Optional ``diagnostics`` receives recoverable warnings such as HTML rendering
+    failures without mutating the state errors channel.
+    """
     out_dir = Path(settings.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -381,6 +391,7 @@ def write_report_files(md: str, state: ReportState, settings: Settings) -> list[
             )
             paths.append(str(html_path))
         except Exception as exc:  # noqa: BLE001 - html is a bonus, not fatal
-            state.setdefault("errors", []).append(f"html rendering skipped: {exc}")
+            if diagnostics is not None:
+                diagnostics.append(f"html rendering skipped: {exc}")
 
     return paths
