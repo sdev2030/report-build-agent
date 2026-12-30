@@ -102,6 +102,42 @@ def test_semantic_verifier_promotes_paraphrase_with_exact_quote():
     assert out["errors"] == []
 
 
+def test_semantic_verifier_routes_through_shared_invocation_helpers():
+    settings = _settings(evidence_min_overlap=0.9)
+    sections = [
+        {
+            "heading": "1. Quantum",
+            "body": "Quantum processors hit milestone figures in 2025 [S1].",
+        }
+    ]
+    audit = verify_claims(
+        sections,
+        SUPPORTED_SOURCES,
+        min_overlap=settings.evidence_min_overlap,
+        min_evidence_coverage=settings.evidence_min_coverage,
+    )
+    fake = _fake_verifier(
+        '{"verifications": [{"claim_index": 0, "supported": true, '
+        '"quote": "Quantum processors reached 100 qubits in 2025.", '
+        '"reason": "same milestone and year"}]}'
+    )
+    with patch(
+        "report_agent.verification.get_llm_with_fallback", return_value=fake
+    ) as factory:
+        out = verify_claims_semantically(SUPPORTED_SOURCES, audit, settings)
+    factory.assert_called_once()
+    assert factory.call_args.args[0] == settings
+    assert factory.call_args.kwargs == {
+        "temperature": 0.0,
+        "max_tokens": settings.semantic_max_tokens,
+        "node": "semantic_verify",
+    }
+    fake.invoke.assert_called_once()
+    assert out["usage"]["total_tokens"] == 52
+    assert out["audit"]["semantic_verification"]["status"] == "llm"
+    assert out["errors"] == []
+
+
 def test_semantic_verifier_rejects_deterministic_false_positive():
     settings = _settings()
     sections = [

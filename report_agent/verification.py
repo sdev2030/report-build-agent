@@ -25,14 +25,13 @@ import json
 import re
 from typing import Any
 
-from langchain_core.messages import HumanMessage, SystemMessage
-
 from . import prompts
 from .citations import select_evidence_quotes, verify_claims_for_settings
 from .config import Settings
 from .json_utils import extract_json
-from .llm import content_text, get_llm_with_fallback
-from .usage import add_usage as _add_usage, usage_of as _usage_of, zero_usage
+from .llm import get_llm_with_fallback
+from .stage_utils import invoke_chat, make_node_llm
+from .usage import zero_usage
 
 _NORMALIZE_WS_RE = re.compile(r"\s+")
 
@@ -311,20 +310,21 @@ def verify_claims_semantically(
         )
         prompt = prompts.semantic_verification_prompt(payload_json)
         try:
-            llm = get_llm_with_fallback(
+            llm = make_node_llm(
+                get_llm_with_fallback,
                 settings,
                 temperature=0.0,
                 max_tokens=settings.semantic_max_tokens,
                 node="semantic_verify",
             )
-            resp = llm.invoke(
-                [
-                    SystemMessage(prompts.SEMANTIC_VERIFIER_SYSTEM),
-                    HumanMessage(prompt),
-                ]
+            parsed = extract_json(
+                invoke_chat(
+                    llm,
+                    prompts.SEMANTIC_VERIFIER_SYSTEM,
+                    prompt,
+                    usage=usage,
+                )
             )
-            _add_usage(usage, _usage_of(resp))
-            parsed = extract_json(content_text(resp))
         except Exception as exc:  # noqa: BLE001 - verifier degrades gracefully
             batch_failures += 1
             errors.append(
