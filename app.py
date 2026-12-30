@@ -419,6 +419,7 @@ def _worker(
                     run_settings.min_sections,
                     min(run_settings.max_sections, sections),
                 )
+            run_settings.normalize()
             interactive = bool(interactive or run_settings.interactive_review)
 
             graph = build_report_graph(run_settings, interactive=interactive)
@@ -527,6 +528,7 @@ def _resume_worker(app: FastAPI, task_id: str, decision: dict) -> None:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
+    settings.normalize()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):

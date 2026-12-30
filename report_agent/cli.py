@@ -206,18 +206,10 @@ def _interactive_review(
         print("Invalid choice. Enter a, e, or q.")
 
 
-def main(argv: list[str] | None = None) -> int:
-    try:
-        sys.stdout.reconfigure(line_buffering=True)
-    except Exception:  # noqa: BLE001 - non-tty/odd stream
-        pass
-    args = build_parser().parse_args(argv)
-
-    settings = Settings()
+def _apply_cli_overrides(settings: Settings, args: argparse.Namespace) -> Settings:
+    """Apply parsed CLI options and re-run configuration validation/clamping."""
     if args.sections is not None:
-        settings.target_sections = max(
-            settings.min_sections, min(settings.max_sections, args.sections)
-        )
+        settings.target_sections = args.sections
     if args.out:
         settings.out_dir = args.out
     if args.base_url:
@@ -228,6 +220,19 @@ def main(argv: list[str] | None = None) -> int:
         settings.max_research_steps = args.max_steps
     if args.no_html:
         settings.also_html = False
+    settings.normalize()
+    return settings
+
+
+def main(argv: list[str] | None = None) -> int:
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:  # noqa: BLE001 - non-tty/odd stream
+        pass
+    args = build_parser().parse_args(argv)
+
+    settings = Settings()
+    _apply_cli_overrides(settings, args)
 
     interactive = args.interactive or settings.interactive_review
     graph = build_report_graph(settings, interactive=interactive)

@@ -341,6 +341,10 @@ class Settings:
 
     def __post_init__(self) -> None:
         """Validate/clamp configuration invariants so no invalid knob crashes a run."""
+        self.normalize()
+
+    def normalize(self) -> None:
+        """Validate/clamp configuration invariants (idempotent after post-init mutations)."""
         self.base_url = (self.base_url or DEFAULT_BASE_URL).strip() or DEFAULT_BASE_URL
         self.model = (self.model or DEFAULT_MODEL).strip() or DEFAULT_MODEL
         self.api_key = (self.api_key or "tensorfold").strip() or "tensorfold"
@@ -387,20 +391,20 @@ class Settings:
         self.evidence_min_overlap = _clamp_float(self.evidence_min_overlap, 0.0, 1.0)
         self.evidence_min_coverage = _clamp_float(self.evidence_min_coverage, 0.0, 1.0)
         self.semantic_max_tokens = _clamp_int(self.semantic_max_tokens, 1)
-        self.semantic_max_claims = _clamp_int(self.semantic_max_claims, 1)
+        self.semantic_max_claims = _clamp_int(self.semantic_max_claims, 1, 100)
         self.semantic_evidence_char_budget = _clamp_int(
             self.semantic_evidence_char_budget, 400
         )
 
-        self.max_research_steps = _clamp_int(self.max_research_steps, 1)
+        self.max_research_steps = _clamp_int(self.max_research_steps, 1, 256)
         self.web_search_results = _clamp_int(self.web_search_results, 1)
         self.web_search_timeout_s = _clamp_int(self.web_search_timeout_s, 1)
         self.web_fetch_max_chars = _clamp_int(self.web_fetch_max_chars, 1)
         self.web_fetch_max_bytes = _clamp_int(self.web_fetch_max_bytes, 1)
         self.web_fetch_timeout_s = _clamp_int(self.web_fetch_timeout_s, 1)
 
-        min_sections = _clamp_int(self.min_sections, 1)
-        max_sections = _clamp_int(self.max_sections, min_sections)
+        min_sections = _clamp_int(self.min_sections, 1, 12)
+        max_sections = _clamp_int(self.max_sections, min_sections, 12)
         self.min_sections = min_sections
         self.max_sections = max_sections
         self.target_sections = _clamp_int(self.target_sections, min_sections, max_sections)
@@ -420,7 +424,7 @@ class Settings:
             self.section_words = (word_min, word_max)
         else:
             self.section_words = (350, 600)
-        self.section_max_parallel = _clamp_int(self.section_max_parallel, 0)
+        self.section_max_parallel = _clamp_int(self.section_max_parallel, 0, max_sections)
         self.section_retrieval_queries = _clamp_int(self.section_retrieval_queries, 1)
         self.section_retrieval_fetch_top = _clamp_int(self.section_retrieval_fetch_top, 0)
         self.section_packet_char_budget = _clamp_int(self.section_packet_char_budget, 300)
@@ -429,7 +433,7 @@ class Settings:
             self.section_packet_quotes_per_source, 1
         )
         self.section_retrieval_max_parallel = _clamp_int(
-            self.section_retrieval_max_parallel, 1
+            self.section_retrieval_max_parallel, 1, max_sections
         )
 
         self.critic_min_score = _clamp_float(self.critic_min_score, 0.0, 10.0)
@@ -440,18 +444,18 @@ class Settings:
             self.evaluator_overview_char_budget, 400
         )
         self.evaluator_max_revision_rounds = _clamp_int(
-            self.evaluator_max_revision_rounds, 0
+            self.evaluator_max_revision_rounds, 0, 8
         )
         self.evaluator_max_sections_to_revise = _clamp_int(
-            self.evaluator_max_sections_to_revise, 1
+            self.evaluator_max_sections_to_revise, 1, max_sections
         )
 
         self.out_dir = (self.out_dir or "reports").strip() or "reports"
         self.db_path = (self.db_path or "").strip()
-        self.max_concurrent_runs = _clamp_int(self.max_concurrent_runs, 1)
-        self.max_queued_runs = _clamp_int(self.max_queued_runs, 0)
+        self.max_concurrent_runs = _clamp_int(self.max_concurrent_runs, 1, 64)
+        self.max_queued_runs = _clamp_int(self.max_queued_runs, 0, 256)
         self.api_token = (self.api_token or "").strip()
         self.cors_origins = (self.cors_origins or "").strip()
         self.health_probe_timeout_s = _clamp_int(self.health_probe_timeout_s, 1)
         self.task_ttl_seconds = _clamp_int(self.task_ttl_seconds, 0)
-        self.max_stored_tasks = _clamp_int(self.max_stored_tasks, 0)
+        self.max_stored_tasks = _clamp_int(self.max_stored_tasks, 0, 1000)

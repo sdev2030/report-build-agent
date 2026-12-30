@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 from langchain_core.messages import HumanMessage
 
 from report_agent import nodes
+from report_agent.cli import _apply_cli_overrides, build_parser
 from report_agent.config import Settings
 from report_agent.nodes import fallback_outline, normalize_outline
 
@@ -140,6 +141,73 @@ def test_fallback_outline_honors_requested_section_count():
         assert len({s["heading"] for s in out["sections"]}) == n
     assert len(fallback_outline("topic", 1)["sections"]) == 3
     assert len(fallback_outline("topic", 20)["sections"]) == 12
+
+
+def test_settings_clamps_upper_bounds_and_matches_fallback_section_cap():
+    settings = Settings(
+        min_sections=20,
+        max_sections=100,
+        target_sections=50,
+        max_research_steps=100000,
+        evaluator_max_revision_rounds=99,
+        evaluator_max_sections_to_revise=99,
+        semantic_max_claims=1000,
+        section_max_parallel=99,
+        section_retrieval_max_parallel=99,
+        max_concurrent_runs=999,
+        max_queued_runs=9999,
+        max_stored_tasks=999999,
+    )
+    assert settings.min_sections == 12
+    assert settings.max_sections == 12
+    assert settings.target_sections == 12
+    assert len(fallback_outline("topic", settings.target_sections)["sections"]) == 12
+    assert settings.max_research_steps == 256
+    assert settings.evaluator_max_revision_rounds == 8
+    assert settings.evaluator_max_sections_to_revise == 12
+    assert settings.semantic_max_claims == 100
+    assert settings.section_max_parallel == 12
+    assert settings.section_retrieval_max_parallel == 12
+    assert settings.max_concurrent_runs == 64
+    assert settings.max_queued_runs == 256
+    assert settings.max_stored_tasks == 1000
+
+
+def test_settings_normalize_revalidates_post_init_mutations():
+    settings = Settings()
+    settings.base_url = "  http://example.test/v1  "
+    settings.model = "  CustomModel  "
+    settings.max_research_steps = -5
+    settings.out_dir = "  custom-out  "
+    settings.normalize()
+    assert settings.base_url == "http://example.test/v1"
+    assert settings.model == "CustomModel"
+    assert settings.max_research_steps == 1
+    assert settings.out_dir == "custom-out"
+
+
+def test_apply_cli_overrides_revalidates_and_clamps():
+    args = build_parser().parse_args(
+        [
+            "topic",
+            "--sections",
+            "50",
+            "--max-steps",
+            "-1",
+            "--base-url",
+            "  http://1.2.3.4/v1  ",
+            "--model",
+            "  CustomModel  ",
+            "--out",
+            "  custom-out  ",
+        ]
+    )
+    settings = _apply_cli_overrides(Settings(), args)
+    assert settings.target_sections == settings.max_sections == 8
+    assert settings.max_research_steps == 1
+    assert settings.base_url == "http://1.2.3.4/v1"
+    assert settings.model == "CustomModel"
+    assert settings.out_dir == "custom-out"
 
 
 def test_plan_outline_retries_with_validation_feedback():
