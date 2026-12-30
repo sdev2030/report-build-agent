@@ -43,6 +43,7 @@ from pydantic import BaseModel, Field, field_validator
 from report_agent import Settings, __version__, build_report_graph
 from report_agent.persistence import ReportStore
 from report_agent.phases import PHASE_STEP as PHASES
+from report_agent.report import REPORT_HTML_CSP
 from report_agent.usage import add_usage, zero_usage
 
 _INDEX_HTML = Path(__file__).resolve().parent / "index.html"
@@ -763,10 +764,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             path, body, media = row.get("html_path", ""), row.get("html", ""), "text/html"
             filename = row.get("filename_html") or f"report-{report_id}.html"
         p = _contained_file_path(app.state.settings.out_dir, path)
+        headers = (
+            {"Content-Security-Policy": REPORT_HTML_CSP}
+            if format == "html"
+            else {}
+        )
         if p is not None and p.is_file():
-            return FileResponse(p, media_type=media, filename=filename)
+            return FileResponse(
+                p,
+                media_type=media,
+                filename=filename,
+                headers=headers or None,
+            )
         if body:
-            return PlainTextResponse(body, media_type=media, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+            return PlainTextResponse(
+                body,
+                media_type=media,
+                headers={
+                    **headers,
+                    "Content-Disposition": f'attachment; filename="{filename}"',
+                },
+            )
         raise HTTPException(status_code=404, detail=f"No {format} content stored for this report")
 
     @app.delete("/api/reports/{report_id}")

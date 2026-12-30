@@ -15,6 +15,7 @@ from app import create_app
 from report_agent import Settings
 from report_agent.persistence import ReportStore
 from report_agent.phases import PHASES_BASE, PHASES_INTERACTIVE
+from report_agent.report import REPORT_HTML_CSP
 
 # ---------------------------------------------------------------------------
 # Fake pipeline worker: completes a task by inserting a DB row directly,
@@ -477,7 +478,33 @@ def test_download_md_from_file_and_db(client, tmp_path):
     # html has no file on disk but the DB has the content -> 200 from DB
     r3 = client.get(f"/api/reports/{report_id}/download", params={"format": "html"})
     assert r3.status_code == 200
+    assert r3.headers.get("content-security-policy") == REPORT_HTML_CSP
     assert "<html><body>fake" in r3.text
+
+
+def test_download_html_file_sets_content_security_policy(client, app_env, tmp_path):
+    store = ReportStore(app_env.db_path)
+    html_file = tmp_path / "out" / "csp-report.html"
+    html_file.parent.mkdir(parents=True, exist_ok=True)
+    html_file.write_text("<html><body>safe html</body></html>", encoding="utf-8")
+    rid = store.save_report(
+        {
+            "topic": "csp topic",
+            "title": "CSP Report",
+            "html": "<html><body>safe html</body></html>",
+            "html_path": str(html_file),
+            "filename_html": "csp-report.html",
+            "status": "completed",
+            "created_at": "2026-01-01T00:00:00",
+        }
+    )
+    store.close()
+
+    r = client.get(f"/api/reports/{rid}/download", params={"format": "html"})
+    assert r.status_code == 200
+    assert r.headers.get("content-security-policy") == REPORT_HTML_CSP
+    assert "attachment" in r.headers.get("content-disposition", "")
+    assert "csp-report.html" in r.headers.get("content-disposition", "")
 
 
 def test_download_missing_content_404(client, app_env):

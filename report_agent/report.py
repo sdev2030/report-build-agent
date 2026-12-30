@@ -176,6 +176,13 @@ def render_markdown(state: ReportState, settings: Settings) -> str:
 # HTML
 # ---------------------------------------------------------------------------
 
+REPORT_HTML_CSP = (
+    "default-src 'none'; "
+    "style-src 'unsafe-inline'; "
+    "base-uri 'self'; "
+    "form-action 'none';"
+)
+
 _HTML_CSS = """\
 :root { color-scheme: light; }
 body { font-family: Georgia, 'Times New Roman', serif; max-width: 46rem;
@@ -321,6 +328,7 @@ def markdown_to_html(md: str, title: str = "Report") -> str:
         "<!doctype html>\n<html lang=\"en\">\n<head>\n"
         '<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f'<meta http-equiv="Content-Security-Policy" content="{REPORT_HTML_CSP}">\n'
         f"<title>{html_title}</title>\n"
         f"<style>{_HTML_CSS}</style>\n</head>\n<body>\n{body}\n</body>\n</html>\n"
     )

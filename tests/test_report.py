@@ -17,6 +17,7 @@ from report_agent.writing_helpers import (
     _strip_leading_section_heading,
 )
 from report_agent.report import (
+    REPORT_HTML_CSP,
     _sanitize_html_fragment,
     markdown_to_html,
     render_markdown,
@@ -68,6 +69,15 @@ def test_markdown_to_html_preserves_safe_report_markup():
 def test_markdown_to_html_title_is_escaped():
     html = markdown_to_html("# Body", title="<script>Report & Co</script>")
     assert "<title>&lt;script&gt;Report &amp; Co&lt;/script&gt;</title>" in html
+
+
+def test_markdown_to_html_includes_content_security_policy_meta():
+    html = markdown_to_html("# Report")
+    meta = f'<meta http-equiv="Content-Security-Policy" content="{REPORT_HTML_CSP}">'
+    assert meta in html
+    assert html.index(meta) < html.index("<style>")
+    assert "default-src 'none'" in REPORT_HTML_CSP
+    assert "style-src 'unsafe-inline'" in REPORT_HTML_CSP
 
 
 def test_strip_leading_section_heading():
