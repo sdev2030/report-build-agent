@@ -136,6 +136,22 @@ def _split_output_paths(paths: list[str]) -> tuple[str, str]:
     return md_path, html_path
 
 
+def _report_status(errors: list[str], evaluation: dict) -> str:
+    """Return ``degraded`` when diagnostics, fallback evaluation, or revision
+    warnings were recorded; otherwise ``completed``."""
+    degraded = bool(errors)
+    if isinstance(evaluation, dict) and evaluation:
+        if str(evaluation.get("status") or "").strip().lower() == "fallback":
+            degraded = True
+        if (
+            evaluation.get("needs_revision")
+            or evaluation.get("revise_sections")
+            or evaluation.get("post_review_revision_skipped")
+        ):
+            degraded = True
+    return "degraded" if degraded else "completed"
+
+
 _SETTINGS_SNAPSHOT_SECRET_FIELDS = frozenset(
     {"api_key", "fallback_api_key", "api_token"}
 )
@@ -192,7 +208,7 @@ def persist_report_node(state: ReportState, settings: Settings) -> dict:
         "section_count": len(sections),
         "source_count": len(state.get("sources") or []),
         "word_count": len(md.split()),
-        "status": "completed",
+        "status": _report_status(state.get("errors") or [], evaluation),
         "md_path": md_path,
         "html_path": html_path,
         "filename_md": Path(md_path).name if md_path else "",

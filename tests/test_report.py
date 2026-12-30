@@ -8,8 +8,9 @@ import re
 from typing import cast
 from unittest.mock import patch
 
-from report_agent.compile_persist import compile_report_node
+from report_agent.compile_persist import compile_report_node, persist_report_node
 from report_agent.config import Settings
+from report_agent.persistence import ReportStore
 from report_agent.state import ReportState
 from report_agent.writing_helpers import (
     _clean_section_body,
@@ -189,3 +190,75 @@ def test_compile_report_node_preserves_html_failure_diagnostic(tmp_path):
     assert state.get("errors") == ["prior"]
     assert "html rendering skipped: html boom" in out["report_markdown"]
     assert len(out["output_paths"]) == 1
+
+
+def test_persist_report_status_reflects_degraded_signals(tmp_path):
+    settings = Settings(
+        db_path=str(tmp_path / "status.db"),
+        out_dir=str(tmp_path / "status-out"),
+        claim_audit_enabled=False,
+        semantic_verification_enabled=False,
+        also_html=False,
+    )
+    base = cast(
+        ReportState,
+        {
+            "topic": "probe",
+            "outline": {"report_title": "Probe"},
+            "sections": [
+                {
+                    "heading": "1. A",
+                    "body": "Body text with enough words to render.",
+                    "index": 0,
+                }
+            ],
+            "summary": "Summary text.",
+            "sources": [],
+            "errors": [],
+            "usage": {},
+            "report_markdown": "# Probe",
+            "output_paths": [str(tmp_path / "status-out" / "probe.md")],
+            "claim_audit": {},
+            "report_evaluation": {"status": "llm", "score": 8.0},
+            "retrieval_trace": {},
+            "review_metadata": {},
+            "revision_rounds": 0,
+        },
+    )
+
+    def persist(state: ReportState) -> dict:
+        store = ReportStore(settings.db_path)
+        try:
+            rid = persist_report_node(state, settings)["report_id"]
+            row = store.get_report(rid)
+            assert row is not None
+            return row
+        finally:
+            store.close()
+
+    clean = persist(base)
+    assert clean["status"] == "completed"
+
+    degraded_errors = cast(
+        ReportState, {**base, "errors": ["research brief missing"]}
+    )
+    assert persist(degraded_errors)["status"] == "degraded"
+
+    degraded_fallback = cast(
+        ReportState,
+        {**base, "report_evaluation": {"status": "fallback", "score": 7.0}},
+    )
+    assert persist(degraded_fallback)["status"] == "degraded"
+
+    degraded_skipped_revision = cast(
+        ReportState,
+        {
+            **base,
+            "report_evaluation": {
+                "status": "llm",
+                "score": 8.0,
+                "post_review_revision_skipped": True,
+            },
+        },
+    )
+    assert persist(degraded_skipped_revision)["status"] == "degraded"

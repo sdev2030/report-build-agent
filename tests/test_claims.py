@@ -443,6 +443,7 @@ def test_compile_diagnostics_reach_graph_checkpoint_and_persistence(tmp_path):
         store.close()
     assert row is not None
     assert row["errors"] == checkpoint_errors
+    assert row["status"] == "degraded"
 
 
 def test_web_fetch_records_evidence_in_registry(monkeypatch):
