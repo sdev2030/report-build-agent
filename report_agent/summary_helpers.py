@@ -74,8 +74,8 @@ def _build_summary_digest(sections: list, outline: Any, budget: int) -> str:
         i: spec for i, spec in enumerate(outline.get("sections") or []) if isinstance(spec, dict)
     }
     separators = 2 * (len(sections) - 1)
-    available = max(len(sections) * 80, budget - separators)
-    per_section = max(80, available // len(sections))
+    available = max(len(sections), budget - separators)
+    per_section = max(1, available // len(sections))
     parts: list[str] = []
     for pos, sec in enumerate(sections):
         idx = sec.get("index")
@@ -90,14 +90,18 @@ def _build_summary_digest(sections: list, outline: Any, budget: int) -> str:
             header += f"\nObjective: {objective}"
         if key_points:
             header += "\nKey points: " + "; ".join(key_points[:5])
-        header_budget = max(60, per_section // 3)
+        header_budget = max(1, min(len(header), int(per_section * 0.6)))
         header = header[:header_budget].rstrip()
-        body_budget = max(40, per_section - len(header) - 1)
+        body_budget = max(0, per_section - len(header) - 1)
         keywords = " ".join([heading, objective, " ".join(key_points)])
-        body_text = _select_salient_sentences(
-            sec.get("body") or "", keywords, body_budget
+        body_text = (
+            _select_salient_sentences(
+                sec.get("body") or "", keywords, body_budget
+            )
+            if body_budget > 0
+            else ""
         )
-        parts.append(header + "\n" + body_text)
+        parts.append(header + (f"\n{body_text}" if body_text else ""))
     digest = "\n\n".join(parts)
     return digest[:budget]
 

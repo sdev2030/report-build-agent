@@ -97,6 +97,20 @@ def test_summary_digest_includes_full_sections_when_budget_allows():
     assert "middle omitted" not in digest
 
 
+def test_summary_digest_preserves_all_sections_under_tight_budget():
+    sections = [
+        {
+            "heading": f"S{i}: Topic{i}",
+            "body": f"Concrete claim {i} with 2025 data [S{i}].",
+            "index": i - 1,
+        }
+        for i in range(1, 11)
+    ]
+    digest = nodes._build_summary_digest(sections, {"sections": []}, budget=400)
+    assert len(digest) <= 400
+    assert all(f"S{i}:" in digest for i in range(1, 11))
+
+
 def test_select_salient_sentences_keeps_cited_and_numeric_middle_claims():
     body = (
         "Opening generic sentence about the topic. "
