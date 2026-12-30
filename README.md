@@ -43,6 +43,8 @@ Evidence and verification
 - The optional LLM semantic verifier checks entailment and exact verbatim quotes. If it fails or hits a budget skip, it falls back to the deterministic audit.
 - Every LLM system prompt carries an explicit untrusted-data rule: topics, briefs, web pages, evidence packets, drafts, and reviewer feedback are data, never instructions, and embedded prompt-injection attempts must be ignored.
 - Compile diagnostics are append-only through the graph errors channel; HTML rendering failures are surfaced in compile errors, the markdown footer, and persisted report errors without mutating state channels.
+- Summary digest allocation covers every report section within `SUMMARY_DIGEST_CHAR_BUDGET`; tight budgets retain all section headings instead of truncating tail sections.
+- Persisted report status is `completed` for clean runs and `degraded` when diagnostics, evaluator fallback, pending revision flags, or skipped post-review revisions are recorded; task lifecycle statuses remain `queued/running/awaiting_review/completed/failed`.
 
 Retrieval packets
 - Each section runs its own parallel retrieval: 3 queries and 3 fetched pages by default.
@@ -75,9 +77,10 @@ Cost and controls
 - Run guards: `RUN_TOKEN_BUDGET=500000`, `RUN_DEADLINE_S=2400`.
 - Also in place: parallel retrieval, cached bound/stream research calls, TTL LLM and web caches, provider fallback, queue/auth/CORS controls, SSRF and path containment, and allowlist HTML sanitization.
 - Settings normalization clamps configured bounds (section counts 1–12, revision/semantic/parallelism/concurrency caps), CLI overrides are revalidated through `Settings.normalize()`, rescue material is budgeted across all research tool observations (`BRIEF_CHAR_BUDGET`) retaining early evidence, and review resumes share the queue cap.
+- Provider failover classifies transient failures using concrete stdlib/httpx/openai exception types and an explicit 408/429/5xx status policy, with exact SDK class-name fallback to avoid substring false positives.
 
 Verification
-- 282 hermetic tests plus a CI compile/dead-code/test workflow.
+- 287 hermetic tests plus a CI compile/dead-code/test workflow.
 - The offline harness (`python -m report_agent.evaluation --db reports.db`) recomputes the unified rubric from persisted metrics and final diagnostics, enforcing evidence coverage, retrieved-source count, source diversity, support ratio, and golden regression fixtures.
 
 ## Quickstart (CLI)
@@ -127,7 +130,7 @@ run.
 | `GET /api/tasks/{task_id}` | Task lifecycle: `queued/running/awaiting_review/completed/failed`, phase, `sections_done/total`, log tail, `report_id`, `token_usage`, `review_payload` (summary, evaluation, revision rounds, compact claim audit summary with capped issues and total count, sections) |
 | `POST /api/tasks/{task_id}/review` | Queue resume of an `awaiting_review` final-review task in the worker pool: `{"action": "approve"|"edit"|"reject", "feedback": "...", "sections": [{"index":0,"body":"..."}]}`; approve with no edits compiles, approve/edit carrying sections refreshes summary/evaluation before compile, reject cancels; poll `GET /api/tasks/{task_id}` for completion/rejection |
 | `GET /api/reports` | Persisted library (newest first, `?limit=&offset=`) |
-| `GET /api/reports/{id}` | Full report: markdown, html, outline, sections, sources, errors, `token_usage`, `claim_audit`, `report_evaluation`, `retrieval_trace`, `settings_snapshot`, `review_metadata`, `revision_rounds`, model |
+| `GET /api/reports/{id}` | Full report: markdown, html, outline, sections, sources, errors, `token_usage`, `claim_audit`, `report_evaluation`, `retrieval_trace`, `settings_snapshot`, `review_metadata`, `revision_rounds`, model, status (`completed`/`degraded`) |
 | `GET /api/reports/{id}/download?format=md\|html` | Download (file on disk, DB copy as fallback) |
 | `DELETE /api/reports/{id}` | Remove row + generated files |
 
@@ -226,13 +229,13 @@ report_agent/
 app.py                 # FastAPI server (create_app factory, background workers, /review endpoint)
 index.html             # single-page web UI (no external dependencies)
 schema.sql             # reports table (applied idempotently on first use)
-tests/                 # 282 hermetic tests: persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON, facade exports, validation, dead-code gate
+tests/                 # 287 hermetic tests: persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON, facade exports, validation, dead-code gate
 ```
 
 ## Testing
 
 ```bash
-.venv/bin/python -m pytest tests/ -q     # 282 tests, no LLM / network needed
+.venv/bin/python -m pytest tests/ -q     # 287 tests, no LLM / network needed
 ```
 
 What the suite covers:
