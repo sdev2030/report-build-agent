@@ -26,6 +26,7 @@ from .verification import claims_audit_with_semantics
 def compile_report_node(state: ReportState, settings: Settings) -> dict:
     _say("compiling final report")
 
+    compile_errors: list[str] = []
     existing_audit = state.get("claim_audit")
     semantic_usage = zero_usage()
     semantic_errors: list[str] = []
@@ -49,11 +50,11 @@ def compile_report_node(state: ReportState, settings: Settings) -> dict:
         ran_helper = True
     if ran_helper and budget_reasons and settings.semantic_verification_enabled:
         _note(
-            state["errors"],
+            compile_errors,
             f"compile optional verification skipped: {semantic_skip_reason}",
         )
     for err in semantic_errors:
-        _note(state["errors"], err)
+        _note(compile_errors, err)
     if settings.claim_audit_enabled and audit.get("issues"):
         audit_issues = [
             str(issue).strip()
@@ -65,13 +66,14 @@ def compile_report_node(state: ReportState, settings: Settings) -> dict:
                 f"claim audit: {len(audit_issues)} issue(s): "
                 + "; ".join(issue[:200] for issue in audit_issues[:20])
             )
-            _note(state["errors"], summary[:1600])
+            _note(compile_errors, summary[:1600])
 
     evaluation = state.get("report_evaluation")
     updated_evaluation: dict | None = None
     render_state = cast(ReportState, dict(state))
+    render_state["errors"] = list(state.get("errors") or []) + compile_errors
     if isinstance(evaluation, dict):
-        final_errors = state.get("errors") or []
+        final_errors = render_state["errors"]
         refreshed = _deterministic_evaluation(
             audit,
             ordered_sections(state),
@@ -107,6 +109,7 @@ def compile_report_node(state: ReportState, settings: Settings) -> dict:
         "output_paths": paths,
         "claim_audit": audit if settings.claim_audit_enabled else {},
         "usage": semantic_usage,
+        "errors": compile_errors,
     }
     if updated_evaluation is not None:
         out["report_evaluation"] = updated_evaluation

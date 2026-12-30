@@ -389,7 +389,7 @@ def test_compile_refreshes_evaluation_with_final_diagnostics():
     ):
         out = nodes.compile_report_node(state, settings)
     evaluation = out["report_evaluation"]
-    assert evaluation["diagnostic_count"] == len(state["errors"])
+    assert evaluation["diagnostic_count"] == len(state["errors"]) + len(out["errors"])
     assert evaluation["score"] == evaluation["rubric"]["score"]
     assert evaluation["score"] != 8.5
     assert evaluation["llm_score"] == 7.0

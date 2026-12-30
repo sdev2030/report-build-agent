@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+from functools import partial
+from typing import cast
 from unittest.mock import patch
+
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
 
 from report_agent import compile_persist, nodes
 from report_agent.citations import (
@@ -13,6 +19,8 @@ from report_agent.citations import (
     verify_claims,
 )
 from report_agent.config import Settings
+from report_agent.persistence import ReportStore
+from report_agent.state import ReportState
 from report_agent.tools import research as tools
 
 
@@ -367,7 +375,74 @@ def test_compile_report_node_appends_claim_audit_errors():
     ):
         out = nodes.compile_report_node(state, settings)
     assert out["claim_audit"]["metrics"]["prose_sentences"] == 1
-    assert any("without retrieved evidence" in e for e in state["errors"])
+    assert any("without retrieved evidence" in e for e in out["errors"])
+    assert state["errors"] == []
+
+
+def test_compile_diagnostics_reach_graph_checkpoint_and_persistence(tmp_path):
+    settings = Settings()
+    settings.db_path = str(tmp_path / "reports.db")
+    settings.claim_audit_enabled = True
+    settings.semantic_verification_enabled = False
+    graph = StateGraph(ReportState)
+    graph.add_node(
+        "compile_report", partial(nodes.compile_report_node, settings=settings)
+    )
+    graph.add_node(
+        "persist_report", partial(nodes.persist_report_node, settings=settings)
+    )
+    graph.add_edge(START, "compile_report")
+    graph.add_edge("compile_report", "persist_report")
+    graph.add_edge("persist_report", END)
+    compiled = graph.compile(checkpointer=MemorySaver())
+    cfg: RunnableConfig = {"configurable": {"thread_id": "compile-diagnostics-test"}}
+    initial = cast(
+        ReportState,
+        {
+            "topic": "probe topic",
+            "outline": {"report_title": "Probe Report"},
+            "errors": ["prior-diagnostic"],
+            "sections": [
+                {
+                    "heading": "S1",
+                    "body": "An uncited sentence about widgets.",
+                    "index": 0,
+                }
+            ],
+            "summary": "",
+            "sources": [],
+            "output_paths": [],
+            "report_evaluation": {
+                "score": 7.0,
+                "needs_revision": True,
+                "revise_sections": [0],
+                "revision_rounds": 0,
+            },
+        },
+    )
+    with patch.object(
+        compile_persist, "render_markdown", return_value="# Probe report\n"
+    ), patch.object(
+        compile_persist, "write_report_files", return_value=["out/probe.md"]
+    ):
+        out = compiled.invoke(initial, cfg)
+
+    checkpoint_errors = compiled.get_state(cfg).values.get("errors") or []
+    assert checkpoint_errors == out["errors"]
+    assert len(checkpoint_errors) == 2
+    assert any("claim audit:" in err for err in checkpoint_errors)
+    checkpoint_evaluation = (
+        compiled.get_state(cfg).values.get("report_evaluation") or {}
+    )
+    assert checkpoint_evaluation["diagnostic_count"] == len(checkpoint_errors)
+
+    store = ReportStore(settings.db_path)
+    try:
+        row = store.get_report(out["report_id"])
+    finally:
+        store.close()
+    assert row is not None
+    assert row["errors"] == checkpoint_errors
 
 
 def test_web_fetch_records_evidence_in_registry(monkeypatch):
