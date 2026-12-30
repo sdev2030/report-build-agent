@@ -261,6 +261,10 @@ def _log(task: dict, line: str) -> None:
     task["log"].append(f"[{datetime.now().strftime('%H:%M:%S')}] {line}")
 
 
+def _queued_task_count(tasks: dict[str, dict]) -> int:
+    return sum(1 for t in tasks.values() if t.get("status") == "queued")
+
+
 def _task_response(task: dict) -> dict:
     return TaskState(**{**task, "log": list(task["log"])}).model_dump()
 
@@ -626,9 +630,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(status_code=400, detail=str(exc))
         with app.state.tasks_lock:
             _prune_tasks_locked(app.state)
-            queued_count = sum(
-                1 for t in app.state.tasks.values() if t["status"] == "queued"
-            )
+            queued_count = _queued_task_count(app.state.tasks)
             if queued_count >= app.state.settings.max_queued_runs:
                 raise HTTPException(
                     status_code=429,
@@ -728,6 +730,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
             if entry is None:
                 raise HTTPException(status_code=409, detail="Graph state not available")
+            queued_count = _queued_task_count(app.state.tasks)
+            if queued_count >= app.state.settings.max_queued_runs:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many queued reviews; try again shortly",
+                    headers={"Retry-After": "10"},
+                )
             # Atomically claim the task so duplicate review POSTs get 409.
             task["status"] = "queued"
             task["phase"] = "review"

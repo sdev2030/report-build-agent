@@ -341,6 +341,28 @@ def test_queue_limit_returns_429(tmp_path, monkeypatch):
         assert "Retry-After" in r.headers
 
 
+def test_review_queue_limit_returns_429(tmp_path, monkeypatch):
+    settings = Settings(
+        db_path=str(tmp_path / "review.db"),
+        out_dir=str(tmp_path / "review-out"),
+        max_queued_runs=0,
+    )
+    monkeypatch.setattr(app_module, "_probe_model_status", _stub_probe)
+    app = create_app(settings)
+    _install_awaiting_task(app, "review-overflow")
+    fake_graph = _FakeReviewGraph({"report_id": 7})
+    app.state.graphs["review-overflow"] = (
+        fake_graph,
+        {"configurable": {"thread_id": "review-overflow"}},
+    )
+    with TestClient(app) as c:
+        r = c.post("/api/tasks/review-overflow/review", json={"action": "approve"})
+        assert r.status_code == 429
+        assert "Retry-After" in r.headers
+        assert app.state.tasks["review-overflow"]["status"] == "awaiting_review"
+        assert fake_graph.resumes == []
+
+
 def test_multiple_posts_get_distinct_task_ids(client):
     ids = {client.post("/api/reports", json={"topic": f"topic {i}"}).json()["task_id"] for i in range(3)}
     assert len(ids) == 3
