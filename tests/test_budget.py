@@ -152,7 +152,7 @@ def test_write_section_skips_llm_when_payload_budget_exceeded():
         "sources": SUPPORTED_SOURCES,
         "budget_reasons": ["run token budget exceeded (150 >= 100 tokens)"],
     }
-    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+    with patch("report_agent.retrieval_drafting.get_llm_with_fallback", return_value=fake_llm):
         out = nodes.write_section_node(state, settings)
     fake_llm.invoke.assert_not_called()
     assert out["usage"]["total_tokens"] == 0

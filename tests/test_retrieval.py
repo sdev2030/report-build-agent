@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 from langchain_core.messages import HumanMessage
 
-from report_agent import nodes
+from report_agent import nodes, retrieval_drafting
 from tests.helpers import settings_factory as _settings
 from report_agent.graph import build_report_graph, route_after_outline
 from report_agent.nodes import fallback_outline, normalize_outline
@@ -240,10 +240,10 @@ def test_build_section_packets_respects_budget_and_snippet_fallback():
 def test_retrieve_evidence_disabled_builds_packets_without_web_calls(monkeypatch):
     calls = {"search": [], "fetch": []}
     monkeypatch.setattr(
-        nodes, "search_web_query", lambda q, s, r: calls["search"].append(q)
+        retrieval_drafting, "search_web_query", lambda q, s, r: calls["search"].append(q)
     )
     monkeypatch.setattr(
-        nodes, "fetch_web_page", lambda u, s, r: calls["fetch"].append(u)
+        retrieval_drafting, "fetch_web_page", lambda u, s, r: calls["fetch"].append(u)
     )
     settings = _settings(section_retrieval_enabled=False, section_packet_char_budget=1200)
     sources = [
@@ -292,8 +292,8 @@ def test_retrieve_evidence_searches_queries_and_fetches_top_new_source(monkeypat
         )
         return "page text"
 
-    monkeypatch.setattr(nodes, "search_web_query", fake_search)
-    monkeypatch.setattr(nodes, "fetch_web_page", fake_fetch)
+    monkeypatch.setattr(retrieval_drafting, "search_web_query", fake_search)
+    monkeypatch.setattr(retrieval_drafting, "fetch_web_page", fake_fetch)
 
     settings = _settings(
         section_retrieval_enabled=True,
@@ -353,8 +353,8 @@ def test_retrieve_evidence_runs_sections_in_parallel_with_trace(monkeypatch):
         registry.record_fetch(url, evidence, read_state="retrieved")
         return evidence
 
-    monkeypatch.setattr(nodes, "search_web_query", fake_search)
-    monkeypatch.setattr(nodes, "fetch_web_page", fake_fetch)
+    monkeypatch.setattr(retrieval_drafting, "search_web_query", fake_search)
+    monkeypatch.setattr(retrieval_drafting, "fetch_web_page", fake_fetch)
     settings = _settings(
         section_retrieval_enabled=True,
         section_retrieval_queries=1,
@@ -394,8 +394,8 @@ def test_retrieve_evidence_survives_search_failure(monkeypatch):
     def raising_search(query, settings, registry):
         raise RuntimeError("search backend down")
 
-    monkeypatch.setattr(nodes, "search_web_query", raising_search)
-    monkeypatch.setattr(nodes, "fetch_web_page", lambda u, s, r: "")
+    monkeypatch.setattr(retrieval_drafting, "search_web_query", raising_search)
+    monkeypatch.setattr(retrieval_drafting, "fetch_web_page", lambda u, s, r: "")
     settings = _settings(section_retrieval_enabled=True, section_packet_char_budget=1000)
     out = nodes.retrieve_evidence_node(
         {
@@ -497,8 +497,8 @@ def test_retrieve_evidence_fetches_existing_discovered_url_from_search_results(m
         )
         return "page text"
 
-    monkeypatch.setattr(nodes, "search_web_query", fake_search)
-    monkeypatch.setattr(nodes, "fetch_web_page", fake_fetch)
+    monkeypatch.setattr(retrieval_drafting, "search_web_query", fake_search)
+    monkeypatch.setattr(retrieval_drafting, "fetch_web_page", fake_fetch)
     settings = _settings(
         section_retrieval_enabled=True,
         section_retrieval_queries=2,
@@ -564,7 +564,7 @@ def test_write_section_prompt_uses_section_packet():
         "word_max": 600,
         "sources": [{"id": 1, "title": "Quantum hardware report", "url": "https://example.com/quantum"}],
     }
-    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+    with patch("report_agent.retrieval_drafting.get_llm_with_fallback", return_value=fake_llm):
         out = nodes.write_section_node(state, settings)
     prompt = next(m.content for m in captured[0] if isinstance(m, HumanMessage))
     assert "Section evidence packet" in prompt

@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from report_agent.config import Settings
-from report_agent.nodes import _critic_maybe_retry
+from report_agent.retrieval_drafting import _critic_maybe_retry
 
 
 def _make_settings(**overrides) -> Settings:
@@ -49,7 +49,7 @@ class TestCriticMaybeRetry:
         )
         writer_llm = MagicMock()
 
-        with patch("report_agent.nodes.get_llm_with_fallback", return_value=critic_llm):
+        with patch("report_agent.retrieval_drafting.get_llm_with_fallback", return_value=critic_llm):
             result = _critic_maybe_retry(
                 llm=writer_llm,
                 base_prompt="prompt",
@@ -79,7 +79,7 @@ class TestCriticMaybeRetry:
         writer_llm.invoke.return_value = _fake_resp(improved_body)
 
         errors: list[str] = []
-        with patch("report_agent.nodes.get_llm_with_fallback", return_value=critic_llm):
+        with patch("report_agent.retrieval_drafting.get_llm_with_fallback", return_value=critic_llm):
             result = _critic_maybe_retry(
                 llm=writer_llm,
                 base_prompt="prompt",
@@ -105,7 +105,7 @@ class TestCriticMaybeRetry:
         writer_llm = MagicMock()
 
         with pytest.raises(ConnectionError):
-            with patch("report_agent.nodes.get_llm_with_fallback", return_value=critic_llm):
+            with patch("report_agent.retrieval_drafting.get_llm_with_fallback", return_value=critic_llm):
                 _critic_maybe_retry(
                     llm=writer_llm,
                     base_prompt="prompt",
@@ -127,7 +127,7 @@ class TestCriticMaybeRetry:
         critic_llm.invoke.return_value = _fake_resp("I cannot score this properly")
         writer_llm = MagicMock()
 
-        with patch("report_agent.nodes.get_llm_with_fallback", return_value=critic_llm):
+        with patch("report_agent.retrieval_drafting.get_llm_with_fallback", return_value=critic_llm):
             result = _critic_maybe_retry(
                 llm=writer_llm,
                 base_prompt="prompt",
@@ -155,7 +155,7 @@ class TestCriticMaybeRetry:
         writer_llm.invoke.side_effect = RuntimeError("LLM timeout")
 
         errors: list[str] = []
-        with patch("report_agent.nodes.get_llm_with_fallback", return_value=critic_llm):
+        with patch("report_agent.retrieval_drafting.get_llm_with_fallback", return_value=critic_llm):
             result = _critic_maybe_retry(
                 llm=writer_llm,
                 base_prompt="prompt",
@@ -181,7 +181,7 @@ class TestCriticMaybeRetry:
         writer_llm = MagicMock()
         writer_llm.invoke.return_value = _fake_resp("too short")
 
-        with patch("report_agent.nodes.get_llm_with_fallback", return_value=critic_llm):
+        with patch("report_agent.retrieval_drafting.get_llm_with_fallback", return_value=critic_llm):
             result = _critic_maybe_retry(
                 llm=writer_llm,
                 base_prompt="prompt",
@@ -209,7 +209,7 @@ class TestCriticMaybeRetry:
             usage={"input_tokens": 200, "output_tokens": 300, "total_tokens": 500},
         )
         usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-        with patch("report_agent.nodes.get_llm_with_fallback", return_value=critic_llm):
+        with patch("report_agent.retrieval_drafting.get_llm_with_fallback", return_value=critic_llm):
             result = _critic_maybe_retry(
                 llm=writer_llm,
                 base_prompt="prompt",
@@ -239,7 +239,7 @@ class TestCriticMaybeRetry:
         writer_llm = MagicMock()
         writer_llm.invoke.return_value = _fake_resp(" ".join(["short"] * 60))
         errors = []
-        with patch("report_agent.nodes.get_llm_with_fallback", return_value=critic_llm):
+        with patch("report_agent.retrieval_drafting.get_llm_with_fallback", return_value=critic_llm):
             result = _critic_maybe_retry(
                 llm=writer_llm,
                 base_prompt="prompt",
@@ -265,7 +265,7 @@ class TestCriticMaybeRetry:
         writer_llm.invoke.return_value = _fake_resp(" ".join(["word"] * 400) + " [S99]")
         sources = [{"id": 1, "title": "S1", "url": "https://x1.com"}]
         errors = []
-        with patch("report_agent.nodes.get_llm_with_fallback", return_value=critic_llm):
+        with patch("report_agent.retrieval_drafting.get_llm_with_fallback", return_value=critic_llm):
             result = _critic_maybe_retry(
                 llm=writer_llm,
                 base_prompt="prompt",

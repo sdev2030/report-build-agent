@@ -265,7 +265,7 @@ def test_write_section_strips_duplicate_generated_heading_and_counts_usage():
         "word_max": 600,
         "sources": [],
     }
-    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+    with patch("report_agent.retrieval_drafting.get_llm_with_fallback", return_value=fake_llm):
         out = nodes.write_section_node(state, settings)
 
     body = out["sections"][0]["body"]
