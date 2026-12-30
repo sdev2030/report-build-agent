@@ -45,7 +45,7 @@ def test_summary_skips_llm_when_token_budget_exceeded():
         "sections": _sections(),
         "usage": {"prompt_tokens": 60, "completion_tokens": 40, "total_tokens": 100},
     }
-    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+    with patch("report_agent.summary_review.get_llm_with_fallback", return_value=fake_llm):
         out = nodes.synthesize_summary_node(state, settings)
     fake_llm.invoke.assert_not_called()
     assert out["summary"].strip()
@@ -63,7 +63,7 @@ def test_summary_skips_llm_when_deadline_exceeded():
         "usage": {"total_tokens": 10},
         "run_started_at": time.time() - 100,
     }
-    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+    with patch("report_agent.summary_review.get_llm_with_fallback", return_value=fake_llm):
         out = nodes.synthesize_summary_node(state, settings)
     fake_llm.invoke.assert_not_called()
     assert any("summary LLM skipped" in e and "deadline" in e for e in out["errors"])

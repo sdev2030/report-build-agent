@@ -71,7 +71,7 @@ def test_summary_digest_uses_structured_sections_and_objective_key_points():
     fake_llm = MagicMock()
     fake_llm.invoke.side_effect = fake_invoke
 
-    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+    with patch("report_agent.summary_review.get_llm_with_fallback", return_value=fake_llm):
         out = nodes.synthesize_summary_node(
             {"topic": "T", "outline": outline, "sections": sections}, settings
         )
@@ -138,7 +138,7 @@ def test_summary_retry_fixes_word_budget_and_grounding_issues():
         FakeResp("Executive summary is short and uncited.", {"total_tokens": 10}),
         FakeResp(valid_summary, {"total_tokens": 20}),
     ]
-    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+    with patch("report_agent.summary_review.get_llm_with_fallback", return_value=fake_llm):
         out = nodes.synthesize_summary_node(
             {
                 "topic": "quantum",
@@ -210,7 +210,7 @@ def test_summary_fallback_uses_salient_structured_excerpt_without_marker():
     ]
     fake_llm = MagicMock()
     fake_llm.invoke.side_effect = RuntimeError("down")
-    with patch("report_agent.nodes.get_llm_with_fallback", return_value=fake_llm):
+    with patch("report_agent.summary_review.get_llm_with_fallback", return_value=fake_llm):
         out = nodes.synthesize_summary_node(
             {"topic": "T", "outline": {}, "sections": sections}, settings
         )
