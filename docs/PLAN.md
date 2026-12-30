@@ -1,246 +1,272 @@
-# Implementation Plan: Move Human Review to Final Review Gate
+# Implementation Plan: Split report_agent/nodes.py into Maintainable Concern-Grouped Modules
 
-> Historical implementation plan (pre-refactor baseline). Statements labeled "current" below describe the pre-implementation state; current shipped behavior is documented in README.md and AGENTS.md.
+> Historical implementation plan (completed refactor baseline). Pre-implementation measurements below (nodes.py 1,781 lines, 263-test suite) describe the baseline captured during planning; current shipped layout and test count (267 hermetic tests) are documented in README.md, plan.md, and AGENTS.md. Phases 1-7 landed as local commits, Phase 8 synchronized documentation, and Phase 9 verification passed.
+
+Selected decisions: all open decisions have been resolved to the recommended option A, recorded in section 13. Sections 3, 6, 9, and 12 reflect these selections: thin nodes.py facade retained, LLM invocation helpers in stage_utils.py, claim-audit helper in citations.py with semantic orchestration in verification.py, test patch targets migrated to owning concern modules, __all__-aware dead-code gate, and one local commit per milestone phase.
 
 ## 1. Goal and scope
 
-Move the optional interactive `human_review` node so it runs after the bounded evaluator/revision loop and immediately before `compile_report`. The reviewer will see the evaluated report state (summary, evaluation score/issues/flags, revision rounds, claim audit summary, and sections) and make the final approve/edit/reject decision before files and the database row are produced.
-
-Current verified interactive order in `report_agent/graph.py` is `write_section -> human_review -> synthesize_summary -> evaluate_report -> bounded revise loop -> compile_report -> persist_report`. The target interactive order is `write_section -> synthesize_summary -> evaluate_report -> bounded revise loop -> human_review -> compile_report -> persist_report`. Non-interactive runs keep the existing order without `human_review`.
+Split report_agent/nodes.py into focused concern-grouped modules, remove duplicated helper logic across the source tree, and keep the pipeline topology, persisted artifacts, public node names, and runtime behavior unchanged.
 
 Scope:
 
-1. Move `human_review` in the interactive graph and route the evaluator/revision loop into it.
-2. Expand the interrupt payload so reviewers see summary, evaluation, revision rounds, compact claim audit details, and sections.
-3. Keep approve/edit/reject behavior. On approve with no edits, go straight to compile. On reviewer edits, apply edits, regenerate the summary, rerun evaluation/claim audit, skip any further automatic revision, then compile and persist.
-4. Synchronize CLI, API, UI phase names/displays, review dialog labels, config comments, report footer, README, `plan.md`, and `AGENTS.md`.
-5. Update and add hermetic tests for topology, routing, resume behavior, payloads, CLI/API/UI-facing state, and non-interactive regression.
+1. Extract node implementations into concern-grouped modules while keeping nodes.py as a thin compatibility facade that re-exports existing node/helper names used by graph.py and tests.
+2. Consolidate verified duplicated logic: zero-usage dict initialization, section word-budget tolerance bounds, claim-audit keyword mapping plus executive-summary pseudo-section handling, repeated LLM invocation pairs, and repeated state accessors.
+3. Preserve existing reusable helper modules: outline.py, retrieval_helpers.py, summary_helpers.py, writing_helpers.py, usage.py, headings.py, text_filter.py, phases.py, rubric.py, llm.py, citations.py, verification.py, report.py, persistence.py, prompts.py, state.py, and config.py.
+4. Migrate test monkeypatch targets from report_agent.nodes to the owning concern module while keeping facade compatibility assertions.
+5. Preserve interactive and non-interactive graph topology, route helpers, human-review approve/edit/reject behavior, retrieval trace format, evaluation rubric, summary fallback, and persistence schema.
+6. Keep the AST dead-code/unused-import gate meaningful for the facade by teaching scripts/check_dead_code.py to recognize explicit `__all__` re-exports.
+
+Assessment of concern-grouped option (Decision 2 resolved to option B):
+
+1. The refactor now uses five concern-grouped modules plus stage_utils.py instead of nine per-stage modules plus stage_utils.py: research_outline.py, retrieval_drafting.py, summary_review.py, evaluation_revision.py, and compile_persist.py.
+2. Runtime graph topology, route targets, fallback paths, persisted artifacts, facade exports, and observable behavior do not change; only source ownership and test patch targets change.
+3. Test patch migration is consolidated: tests that patched report_agent.nodes.get_llm_with_fallback now target one of research_outline.py, retrieval_drafting.py, summary_review.py, or evaluation_revision.py according to the owning concern; render/write patches target compile_persist.py; interrupt patches target summary_review.py; web search/fetch patches target retrieval_drafting.py.
+4. Shared helper consolidation remains unchanged in scope and contract: zero_usage(), section word-boundary helper, verify_claims_for_settings(), state accessors, and stage_utils LLM invocation helpers still remove the verified duplication inventory.
+5. Tradeoff accepted: grouped modules are larger (roughly 300-500 lines per concern module) than per-stage modules, but file count and patch-surface complexity are lower; if a concern module grows beyond roughly 600 lines during implementation, split it within the same concern boundary in a follow-up commit rather than reintroducing duplicate helpers.
 
 Out of scope:
 
-1. No SQLite schema change. `review_metadata`, `report_evaluation`, `claim_audit`, and related fields already persist as JSON/text.
-2. No new LLM prompts, model settings, environment variables, dependencies, or answer-rubric math.
-3. No changes to research, outline, retrieval packets, citation verification, semantic verification, summary word budgets, HTML sanitization, auth, CORS, SSRF checks, queueing, or task TTL behavior.
-4. No draft-review gate remains after this change; direction 1 replaces it with the final review gate.
-5. No scheduler, cron, systemd, or timer changes.
+1. No graph topology change, node addition, node removal, or route-target change.
+2. No prompt wording change, no untrusted-data rule change, no model/settings default change, no rubric-weight change.
+3. No SQLite schema/migration, file naming, markdown/HTML rendering, API endpoint shape, UI change, CLI exit-code change, or scheduler change.
+4. No dependency additions or version changes; no new environment variables; no secret-handling change.
+5. No runtime optimization or behavior rewrite; refactor commits must preserve current observable outputs and diagnostics.
 
 ## 2. Assumptions and starting inputs
 
-Workspace root: `/home/sub2030/local_projects/report-build-agent`.
+Workspace root: /home/sub2030/local_projects/report-build-agent.
 
-Files inspected before planning: `README.md`, `plan.md`, `AGENTS.md`, `SYSTEM.md`, `report_agent/graph.py`, `report_agent/nodes.py`, `report_agent/state.py`, `report_agent/config.py`, `report_agent/cli.py`, `report_agent/report.py`, `app.py`, `index.html`, `.env.example`, `tests/test_hitl.py`, `tests/test_evaluator.py`, `tests/test_api.py`, `tests/test_retrieval.py`, `tests/test_summary.py`, `tests/test_budget.py`. No `docs/` directory existed; `docs/PLAN.md` is created for this plan only.
+Requested target file: report_agent/nodes.py. Files inspected before planning: report_agent/nodes.py, report_agent/graph.py, report_agent/state.py, report_agent/config.py, report_agent/usage.py, report_agent/phases.py, report_agent/rubric.py, report_agent/citations.py, report_agent/verification.py, report_agent/evaluation.py, report_agent/llm.py, report_agent/report.py, report_agent/persistence.py, report_agent/outline.py, report_agent/retrieval_helpers.py, report_agent/summary_helpers.py, report_agent/writing_helpers.py, report_agent/prompts.py, tests/test_hitl.py, tests/test_evaluator.py, tests/test_retrieval.py, tests/test_summary.py, tests/test_budget.py, tests/test_critic.py, tests/test_config.py, tests/test_research.py, tests/test_claims.py, tests/test_report.py, tests/test_snapshot.py, tests/test_verification.py, scripts/check_dead_code.py, .github/workflows/ci.yml, docs/PLAN.md, README.md, plan.md, and AGENTS.md.
 
-Verified facts the plan depends on:
+Prerequisite assessment before writing this plan:
 
-1. `build_report_graph(settings, interactive=True)` currently adds `human_review` between `write_section` and `synthesize_summary`. `route_after_review` returns `END` on rejection and `synthesize_summary` otherwise.
-2. `route_after_evaluation` currently returns `revise_sections` when `report_evaluation` requires revision, flags exist, and `revision_rounds < EVALUATOR_MAX_REVISION_ROUNDS`; otherwise it returns `compile_report`.
-3. `human_review_node` currently builds an interrupt payload containing only `type`, `message`, `outline`, and `sections`. It records `review_metadata` fields `action`, `feedback`, `edited_indices`, `approved`, `rejected`, and `timestamp`. Edits replace section bodies by index and mark edited sections `human_edited` and `human_reviewed`; a reviewer edit path marks all returned sections `human_reviewed`.
-4. `evaluate_report_node` protects only sections with `human_edited` from automatic revision flags unless `REPORT_REVISE_HUMAN_EDITS=true`. Default settings are `REPORT_ENABLE_EVALUATOR=true`, `EVALUATOR_MIN_SCORE=7.0`, `EVALUATOR_MAX_REVISION_ROUNDS=2`, `EVALUATOR_MAX_SECTIONS_TO_REVISE=3`, and `REPORT_REVISE_HUMAN_EDITS=false`.
-5. `compile_report_node` reuses an existing `claim_audit` when it contains metrics and a semantic-verification entry; otherwise it recomputes the audit. It then refreshes the deterministic evaluation score/rubric from the audit and final diagnostics. This is why reviewer edits must rerun evaluation/audit before compile rather than relying on compile alone.
-6. `app.py` defines `PHASES` including `retrieval`, `evaluate`, and `revise`; `index.html` `PHASES_BASE` and `PHASES_INTER` omit `retrieval`, `evaluate`, and `revise`, so UI step rendering is currently out of sync.
-7. CLI interactive labels currently put `human_review` before `synthesize_summary`. The CLI resume helper streams `Command(resume=...)` with `stream_mode="updates"`; API resume uses the same streaming pattern in `_resume_worker`.
-8. Current suite has 263 hermetic tests. No live LLM or network calls are required for these test changes.
+1. Before refactor, nodes.py was 1,781 lines and contained 24 top-level function definitions; it was the largest Python source file in the workspace (comparison: llm.py 836 lines, app.py 800 lines).
+2. At planning baseline the suite was 263 hermetic tests and passed; after the refactor the current suite is 267 hermetic tests and passes; the tree is clean; the AST dead-code check passes. There is no functional failure requiring an immediate split.
+3. Splitting is therefore not required to preserve runtime correctness, but it is justified and recommended for the maintainability goal because nodes.py still mixes research, outline, retrieval, writing, review, summary, evaluation, revision, compilation, and persistence logic plus shared helpers.
+4. No blocking prerequisite exists for generating this refactor plan; helper extraction for outline/retrieval/summary/writing text already exists in separate modules, and graph topology is verified below.
+
+Verified facts:
+
+1. Current node ownership in nodes.py is: `_say`, `_note`, `_run_budget_status`, `_claims_audit_with_semantics`, `_critic_maybe_retry`, `research_node`, `plan_outline_node`, `retrieve_evidence_node`, `write_section_node`, `_review_claim_audit_summary`, `human_review_node`, `_summary_validation_issues`, `_summary_retry_prompt`, `synthesize_summary_node`, `_deterministic_evaluation`, `_format_audit_summary`, `_parse_evaluator_response`, `evaluate_report_node`, `_validate_revised_body`, `revise_report_sections_node`, `compile_report_node`, `_split_output_paths`, `_settings_snapshot`, and `persist_report_node`.
+2. Verified graph edges for build_report_graph(Settings(), interactive=False): START -> research -> plan_outline -> retrieve_evidence -> conditional write_section/synthesize_summary; write_section -> synthesize_summary -> evaluate_report -> conditional revise_sections/compile_report; revise_sections -> synthesize_summary; compile_report -> persist_report -> END.
+3. Verified graph edges for build_report_graph(Settings(), interactive=True): same non-interactive edges plus evaluate_report -> human_review, human_review -> conditional synthesize_summary/compile_report/END, and evaluation targets revise_sections/human_review/compile_report.
+4. Verified route branches: route_after_outline returns write_section fan-out Send tasks or synthesize_summary for empty sections; route_after_evaluation returns compile_report when final_review_completed is true, human_review interactive or compile_report when evaluator is disabled, revise_sections when needs_revision and targets exist and rounds remain below the cap, otherwise human_review interactive or compile_report; route_after_review returns END for review_rejected, synthesize_summary for review_refresh_required, otherwise compile_report.
+5. Verified fallback paths: fallback_outline covers outline LLM failure/budget skip; deterministic summary fallback covers summary LLM failure/budget skip; disabled/budget-skipped semantic verification degrades to deterministic audit; evaluator disabled/fallback/caps produce deterministic evaluation; revision skips LLM when budget/deadline reasons exist; compile recomputes audit/evaluation diagnostics and clears stale post-review revision flags; persist_report returns empty state when REPORT_DB_PATH is empty and records non-fatal errors on failure.
+6. Verified duplication inventory: the zero-usage literal appears at nodes.py lines 140, 280, 419, 713, 1003, 1245, 1452, and 1603 and verification.py line 269; section tolerance formulas appear at nodes.py lines 240-241, 1427-1428, and rubric.py lines 41-42; claim-audit keyword mapping plus Executive Summary pseudo-section construction appears in nodes.py lines 128-139 and 968-975 and evaluation.py lines 168-181; order_sections(state.get("sections") or []) appears at six nodes.py sites; revision-round extraction appears four times; brief truncation appears three times; repeated SystemMessage/HumanMessage invocation plus usage extraction blocks occur across research distillation, outline, writing/critic, summary/retry, evaluator, and revision nodes.
+7. Verified test coupling: tests contain 103 references matching report_agent.nodes or nodes.* across 12 test files (test_hitl.py 23, test_evaluator.py 21, test_retrieval.py 15, test_budget.py 12, test_summary.py 12, test_critic.py 11, test_config.py 3, test_research.py 2, test_claims.py 1, test_report.py 1, test_snapshot.py 1, test_verification.py 1). graph.py imports node functions and _run_budget_status from report_agent.nodes.
+8. Verified helper modules already exist and are reused by nodes.py: outline.py provides fallback_outline/normalize_outline and outline models; retrieval_helpers.py provides section queries/ranking/build_section_packets; summary_helpers.py provides summary digest/salient selection/fallback; writing_helpers.py provides fence/heading cleanup and fallback_section_body; usage.py provides usage_of/add_usage/merge_usage; headings.py provides heading normalization; text_filter.py provides boilerplate filtering; phases.py provides phase metadata; rubric.py provides compute_rubric/metrics/word compliance.
 
 ## 3. Directory layout with paths and purpose
 
-1. `report_agent/graph.py`: move `human_review` edge placement; change conditional routing targets and route signatures; add `final_review_completed` handling so post-review edit refresh skips further auto-revision.
-2. `report_agent/nodes.py`: expand `human_review_node` interrupt payload, set final-review state flags, extend review metadata, and preserve edit-by-index validation; document final-review semantics in docstrings.
-3. `report_agent/state.py`: add typed state fields `final_review_completed` and `review_refresh_required` to `ReportState`.
-4. `report_agent/cli.py`: update interactive phase order/labels; change `_interactive_review` to accept the full interrupt payload and print summary/evaluation/rounds alongside sections; update prompt wording and resume calls.
-5. `app.py`: update interactive request description and phase mapping comments; ensure task `review_payload` reflects the expanded interrupt payload; no endpoint shape change is expected beyond payload enrichment.
-6. `index.html`: update checkbox/button labels; update `PHASES_BASE`/`PHASES_INTER` arrays; extend review dialog markup/CSS/JS to show summary, evaluation score/issues/flags, revision rounds, compact claim audit details, and editable section textareas.
-7. `report_agent/config.py`: update the comment near `interactive_review` to describe final review after evaluation/revisions; no new settings.
-8. `report_agent/report.py`: include final-review metadata (stage, score at review, revision rounds at review) in the quality/review footer while preserving existing provenance substrings.
-9. `README.md`: update the SOTA design diagram, Key points wording, CLI `--interactive` description, Web app API descriptions, How it works table row for `human_review`, and test count after implementation.
-10. `plan.md`: update the ASCII architecture diagram and §9.5 HITL goal/notes to describe final review after the evaluator/revision loop; remove stale v0.3.0 wording that places review before summary.
-11. `AGENTS.md`: update the learned pipeline order and notes about review payload/after-review edit refresh.
-12. `tests/test_hitl.py`: update graph structure/routing/node tests and add hermetic resume simulations for approve/edit/reject at the final gate.
-13. `tests/test_evaluator.py`: update `route_after_evaluation` tests for the interactive flag and `final_review_completed` behavior.
-14. `tests/test_api.py`: add coverage for awaiting-review payload enrichment and resume flows after the final gate.
-15. `docs/PLAN.md`: this implementation plan.
-
-No change to `schema.sql`; `review_metadata` already exists as JSON text in the reports table.
+1. report_agent/stage_utils.py (new): shared concern-module infrastructure only: progress printing, error appending, run budget/deadline status, ordered-section accessor, revision-round accessor, brief excerpt accessor, and LLM invocation helpers that accept the concern module's factory function so monkeypatching remains effective.
+2. report_agent/research_outline.py (new): research_node with partial-research distillation helper plus plan_outline_node; imports prompts, make_research_tools, SourceRegistry, llm factory/content_text, outline.py fallback_outline/normalize_outline, extract_json, usage helpers, and stage_utils.
+3. report_agent/retrieval_drafting.py (new): retrieve_evidence_node with per-section process helper, write_section_node, and _critic_maybe_retry; imports retrieval_helpers, citations registry/canonicalization/validate_citations, web search/fetch module-level names, writing_helpers, prompts, llm factory/content_text, rubric word-bounds helper, usage helpers, and stage_utils.
+4. report_agent/summary_review.py (new): _review_claim_audit_summary, human_review_node, _summary_validation_issues, _summary_retry_prompt, and synthesize_summary_node; imports summary_helpers, prompts, llm factory/content_text, shared claim-audit helper, interrupt from langgraph.types, order_sections, datetime, usage helpers, and stage_utils.
+5. report_agent/evaluation_revision.py (new): _deterministic_evaluation, _format_audit_summary, _parse_evaluator_response, evaluate_report_node, _validate_revised_body, and revise_report_sections_node; imports rubric, citations, prompts, llm factory/content_text, shared claim-audit helper, usage helpers, and stage_utils.
+6. report_agent/compile_persist.py (new): compile_report_node, persist_report_node, _split_output_paths, and _settings_snapshot; imports report render/write helpers, shared claim-audit helper, deterministic evaluation helper from evaluation_revision.py, rubric, persistence ReportStore, report_title, JSON/path/datetime helpers, and stage_utils.
+7. report_agent/nodes.py (rewritten thin facade): imports and re-exports node functions and compatibility helpers needed by graph.py, cli/API paths, and tests; declares explicit `__all__`; contains no concern-module implementation bodies.
+8. report_agent/usage.py: add zero_usage() alongside existing usage_of/add_usage/merge_usage.
+9. report_agent/rubric.py: add shared section word-boundary helper and reuse it inside section_word_compliance.
+10. report_agent/citations.py: add verify_claims_for_settings(...) and the shared claim-audit keyword mapping, including optional Executive Summary pseudo-section handling and preserved empty-summary behavior.
+11. report_agent/verification.py: reuse usage.zero_usage() and host semantic claim-audit orchestration without duplicating claim-audit keyword mapping.
+12. report_agent/evaluation.py: use the shared claim-audit helper for persisted-report audit recomputation, preserving existing persisted-audit reuse and harness rubric behavior.
+13. report_agent/graph.py: unchanged topology; imports remain from nodes.py facade.
+14. scripts/check_dead_code.py: teach the AST gate to treat names listed in a module's `__all__` as intentional re-exports, so the nodes.py facade is checked without false unused-import failures.
+15. tests/test_nodes_facade.py (new): regression tests asserting nodes.py still exports every compatibility name required by graph.py and existing test imports and that no concern-module logic is reintroduced into nodes.py.
+16. Existing test files listed in section 11 receive patch-target updates only where they currently patch report_agent.nodes directly.
+17. README.md, plan.md, and AGENTS.md: proposed module-map, test-count, and learned-context updates listed in milestones; not edited during this plan-only turn.
 
 ## 4. Configuration
 
-No new environment variables are introduced. Existing knobs control the new final gate:
+No new environment variables, config fields, or startup validators are introduced. Existing Settings fields and validation rules in report_agent/config.py remain authoritative and unchanged. Relevant existing knobs reused by the refactor:
 
-1. `REPORT_INTERACTIVE_REVIEW=true` enables interactive mode; CLI `--interactive` and API `interactive=true` also enable it (default `false`).
-2. `REPORT_ENABLE_EVALUATOR=true` enables the evaluator; if disabled, evaluation still produces deterministic metrics but route logic sends interactive runs to `human_review` instead of `compile_report`.
-3. `EVALUATOR_MIN_SCORE=7.0` sets the revision threshold used by the evaluator loop.
-4. `EVALUATOR_MAX_REVISION_ROUNDS=2` bounds the pre-review revision loop.
-5. `EVALUATOR_MAX_SECTIONS_TO_REVISE=3` caps flagged sections per revision round.
-6. `REPORT_REVISE_HUMAN_EDITS=false` protects reviewer-edited sections from automatic revision; after the final review, all reviewer edits remain protected and no further automatic revision loop is entered.
+1. REPORT_ENABLE_CLAIM_AUDIT=true; CITATION_MIN_COVERAGE=0.6; REQUIRE_SOURCE_EVIDENCE=true; EVIDENCE_MIN_OVERLAP=0.35; EVIDENCE_MIN_COVERAGE=0.4.
+2. REPORT_ENABLE_SEMANTIC_VERIFICATION=true; SEMANTIC_VERIFICATION_MAX_TOKENS=12288; SEMANTIC_VERIFICATION_MAX_CLAIMS=25; SEMANTIC_VERIFICATION_EVIDENCE_CHAR_BUDGET=12000.
+3. RUN_TOKEN_BUDGET=500000; RUN_DEADLINE_S=2400; RESEARCH_MAX_STEPS=48; BRIEF_CHAR_BUDGET=4500.
+4. REPORT_TARGET_SECTIONS=5; REPORT_MIN_SECTIONS=3; REPORT_MAX_SECTIONS=8; SUMMARY_WORD_MIN=150; SUMMARY_WORD_MAX=250; SECTION_WORD_MIN=350; SECTION_WORD_MAX=600.
+5. SECTION_RETRIEVAL_ENABLED=true; SECTION_RETRIEVAL_QUERIES=3; SECTION_RETRIEVAL_FETCH_TOP=3; SECTION_RETRIEVAL_MAX_PARALLEL=4; SECTION_PACKET_CHAR_BUDGET=9000; SECTION_PACKET_SOURCE_LIMIT=8; SECTION_PACKET_QUOTES_PER_SOURCE=3.
+6. REPORT_ENABLE_CRITIC=false; CRITIC_MIN_SCORE=5.0; REPORT_ENABLE_EVALUATOR=true; EVALUATOR_MIN_SCORE=7.0; EVALUATOR_MAX_REVISION_ROUNDS=2; EVALUATOR_MAX_SECTIONS_TO_REVISE=3; REPORT_REVISE_HUMAN_EDITS=false; REPORT_INTERACTIVE_REVIEW=false.
 
-Concrete example `.env` snippet for final-review operation:
+Concrete example configuration snippet preserving defaults relevant to refactor validation:
 
 ```dotenv
-REPORT_INTERACTIVE_REVIEW=true
+REPORT_ENABLE_CLAIM_AUDIT=true
+CITATION_MIN_COVERAGE=0.6
+REQUIRE_SOURCE_EVIDENCE=true
+EVIDENCE_MIN_OVERLAP=0.35
+EVIDENCE_MIN_COVERAGE=0.4
+REPORT_ENABLE_SEMANTIC_VERIFICATION=true
+RUN_TOKEN_BUDGET=500000
+RUN_DEADLINE_S=2400
+SECTION_WORD_MIN=350
+SECTION_WORD_MAX=600
+SECTION_RETRIEVAL_ENABLED=true
+SECTION_RETRIEVAL_QUERIES=3
+SECTION_RETRIEVAL_FETCH_TOP=3
+SECTION_RETRIEVAL_MAX_PARALLEL=4
+SECTION_PACKET_CHAR_BUDGET=9000
 REPORT_ENABLE_EVALUATOR=true
 EVALUATOR_MIN_SCORE=7.0
 EVALUATOR_MAX_REVISION_ROUNDS=2
 EVALUATOR_MAX_SECTIONS_TO_REVISE=3
 REPORT_REVISE_HUMAN_EDITS=false
+REPORT_INTERACTIVE_REVIEW=false
 ```
 
-Startup validation rules already enforced by `Settings.__post_init__`: `evaluator_max_revision_rounds` is clamped to at least 0; `evaluator_min_score` is clamped to 0-10; `evaluator_max_sections_to_revise` is clamped to at least 1; `interactive_review` is parsed as a Boolean env flag. API validation remains `ReviewDecision.action` in `approve/edit/reject`; `SectionEdit.index >= 0` and `SectionEdit.body` min length 1. Reviewer edit payloads with invalid indices are ignored and recorded as errors by `human_review_node`, not fatal.
+Startup validation rules remain Settings.__post_init__ behavior: coverage thresholds clamp to 0-1; overlap thresholds clamp to 0-1; token budgets clamp to at least 0; deadline clamps to at least 0; max research steps clamps to at least 1; brief/summary-digest budgets clamp to minimum floors; summary word min/max clamp and max >= min; section_words normalize/clamp to a valid pair or fallback (350, 600); retrieval/packet limits clamp to their documented minima; critic/evaluator scores clamp to 0-10; revision rounds clamp to at least 0; sections-to-revise clamps to at least 1; interactive/review flags parse as Boolean env flags. Refactor must not add import-time configuration reads beyond existing Settings construction.
 
 ## 5. End-to-end run stages
 
-Non-interactive stages remain unchanged:
+Current runtime stages remain unchanged; verified graph edges are listed in section 2.
 
-1. `research`: ReAct web research and source ledger collection.
-2. `plan_outline`: validated outline with per-section retrieval queries.
-3. `retrieve_evidence`: parallel per-section retrieval and evidence packets.
-4. `write_section` fan-out x N: grounded section drafting in parallel.
-5. `synthesize_summary`: executive summary from section digest.
-6. `evaluate_report`: deterministic claim/evidence audit plus advisory LLM evaluator flags and unified rubric score.
-7. Bounded revision loop: when `needs_revision`, flags exist, and `revision_rounds < EVALUATOR_MAX_REVISION_ROUNDS`, run `revise_sections -> synthesize_summary -> evaluate_report`; otherwise go to compile.
-8. `compile_report`: deterministic audit refresh, md/html rendering, quality footer.
-9. `persist_report`: best-effort SQLite persistence.
+1. START -> research: ReAct research agent collects sources and brief; failures degrade to distilled/raw brief fallback; budget/deadline checks stop or skip optional distillation.
+2. research -> plan_outline: validated outline with section queries; budget/deadline skip or LLM failure falls back to fallback_outline.
+3. plan_outline -> retrieve_evidence: parallel section queries and fetches enrich the source ledger, then build budgeted packets and retrieval_trace; failures are recorded, never fatal; empty outline sections route to synthesize_summary.
+4. retrieve_evidence -> conditional route_after_outline -> write_section fan-out (one Send task per section) or synthesize_summary when sections are empty; parallel semaphore cap remains optional.
+5. write_section -> synthesize_summary: each section draft is cleaned, optionally critic-retried, and fallback_section_body is used when too short; sections merge by index.
+6. synthesize_summary -> evaluate_report: summary digest generated from full sections; summary LLM failure/budget skip uses deterministic fallback; validation retry preserves word-budget/grounding gates.
+7. evaluate_report conditional route_after_evaluation: final_review_completed forces compile_report; disabled evaluator routes to human_review interactive or compile_report otherwise; needs_revision with targets and rounds below cap routes to revise_sections; otherwise human_review interactive or compile_report.
+8. revise_sections -> synthesize_summary loop: flagged sections revised under evaluator_max_sections_to_revise and revision-round cap; human-edited sections protected unless REPORT_REVISE_HUMAN_EDITS=true; budget/deadline skip keeps drafted sections.
+9. Interactive human_review conditional route_after_review: reject -> END without files/DB; review_refresh_required -> synthesize_summary (edits refresh summary/evaluation, then final_review_completed forces compile); approve/no edits -> compile_report.
+10. compile_report -> persist_report -> END: compile refreshes audit/evaluation diagnostics, renders markdown/html with existing footer metadata, clears stale revision flags after final review; persist stores best-effort SQLite row or returns empty when persistence disabled.
 
-Interactive final-review stages:
+Refactor execution order (planning stages, not runtime graph changes):
 
-1. Stages 1-4 same as non-interactive.
-2. `synthesize_summary`.
-3. `evaluate_report`.
-4. Bounded revision loop: `revise_sections -> synthesize_summary -> evaluate_report`, up to `EVALUATOR_MAX_REVISION_ROUNDS`.
-5. `human_review`: interrupt payload includes sections, outline, summary, evaluation score/issues/flags/rounds, revision rounds, and compact claim audit summary. Reviewer chooses approve, edit, or reject.
-6. Approve with no applied edits: route to `compile_report -> persist_report -> END` using the already evaluated state.
-7. Edit (or approve carrying section edits from the UI): apply edits by index, mark edited sections `human_edited`/`human_reviewed`, set `final_review_completed=true` and `review_refresh_required=true`, route to `synthesize_summary`, then `evaluate_report` to regenerate summary and refresh claim audit/rubric, skip further automatic revision because final review is complete, then `compile_report -> persist_report -> END`.
-8. Reject: route to `END` without compiling, writing files, or persisting a report row.
-9. Interactive runs with evaluator disabled still reach `human_review` before compile. Empty or missing outline sections continue to short-circuit from retrieval to `synthesize_summary`; the final-review path still applies when interactive.
-10. Reviewer edits with invalid or unknown indices are ignored and recorded; if no edits apply, treat as approve/no-refresh and compile the evaluated state.
+1. Consolidate shared helpers and update existing call sites without changing outputs.
+2. Extract research and outline planning into research_outline.py; make nodes.py facade re-export research_node and plan_outline_node.
+3. Extract retrieval, section writing, and critic retry into retrieval_drafting.py; migrate corresponding test patch targets.
+4. Extract summary synthesis and final review into summary_review.py; migrate corresponding test patch targets.
+5. Extract evaluation/revision into evaluation_revision.py; migrate evaluator/revision test patch targets.
+6. Extract compile/persistence into compile_persist.py; migrate compile/render/persist test patch targets.
+7. Reduce nodes.py to pure facade imports/`__all__`, update the dead-code gate for re-exports, and add facade tests.
+8. Update root documentation module maps and test counts in a separate docs milestone.
+9. Run full verification gates listed in section 11.
 
-Important routing rule: `route_after_evaluation` receives `interactive` and checks `final_review_completed` first. Before review it returns `revise_sections` when revision is needed, otherwise `human_review` when interactive or `compile_report` otherwise. After reviewer edits, `final_review_completed=true` forces `compile_report` after the refreshed evaluation, preventing an automatic revision pass after the reviewer's decision.
+Important invariant: splitting modules must not change the compiled graph edge set, route-helper return targets, fallback ordering, diagnostics text semantics expected by tests, or persisted record fields.
 
 ## 6. Artifact and data design
 
-State additions in `report_agent/state.py`:
+Module ownership map:
 
-1. `final_review_completed: bool`: absent/false before review; set true when reviewer approves or edits; persisted through compile/persist.
-2. `review_refresh_required: bool`: absent/false by default; true only when reviewer edits actually applied. `route_after_review` uses it to send edits to summary refresh; no refresh path applies for approve-only decisions.
+1. research_outline.py owns research_node, the partial-research distillation helper, and plan_outline_node.
+2. retrieval_drafting.py owns retrieve_evidence_node, its section-processing helper, write_section_node, and _critic_maybe_retry.
+3. summary_review.py owns _review_claim_audit_summary, human_review_node, _summary_validation_issues, _summary_retry_prompt, and synthesize_summary_node.
+4. evaluation_revision.py owns evaluate_report_node, revise_report_sections_node, _deterministic_evaluation, _format_audit_summary, _parse_evaluator_response, and _validate_revised_body.
+5. compile_persist.py owns compile_report_node, persist_report_node, _split_output_paths, and _settings_snapshot; it imports _deterministic_evaluation from evaluation_revision.py one-way.
+6. stage_utils.py owns _say, _note, _run_budget_status, ordered_sections(state), revision_rounds(state), brief_excerpt(state, settings), node LLM factory/invocation helpers, and shared diagnostic helpers.
+7. Semantic claim-audit orchestration helper (currently `_claims_audit_with_semantics`) lives in verification.py and is imported one-way by evaluation_revision.py and compile_persist.py without duplicating claim-audit keyword mapping.
 
-Review payload shape returned by `human_review_node` interrupt:
+nodes.py facade exports at minimum: research_node, plan_outline_node, retrieve_evidence_node, write_section_node, human_review_node, synthesize_summary_node, evaluate_report_node, revise_report_sections_node, compile_report_node, persist_report_node, _run_budget_status, _critic_maybe_retry, _settings_snapshot, _split_output_paths, fallback_outline, normalize_outline, build_section_packets, _select_salient_sentences, _strip_leading_section_heading, _clean_section_body. Existing tests also import human_review_node, _critic_maybe_retry, _clean_section_body, _strip_leading_section_heading, _settings_snapshot, fallback_outline, normalize_outline, and _select_salient_sentences from nodes.py; graph.py imports all node functions plus _run_budget_status. Facade must preserve these names exactly.
 
-```json
-{
-  "type": "final_report_review",
-  "stage": "final",
-  "message": "Final review: evaluated report ready. Review the summary, quality evaluation, and sections, then approve, edit, or reject.",
-  "outline": {"report_title": "Example", "sections": []},
-  "sections": [{"heading": "1. Background", "body": "...", "index": 0}],
-  "summary": "Executive summary text.",
-  "report_evaluation": {
-    "score": 7.1,
-    "min_score": 7.0,
-    "llm_score": 8.0,
-    "status": "llm",
-    "issues": [],
-    "revise_sections": [],
-    "needs_revision": false,
-    "revision_rounds": 0,
-    "metrics": {},
-    "rubric": {}
-  },
-  "revision_rounds": 0,
-  "claim_audit_summary": {
-    "metrics": {},
-    "issues": [],
-    "issue_count": 0,
-    "semantic_status": "llm"
-  }
-}
-```
+Shared helper contracts:
 
-`claim_audit_summary` is intentionally compact (metrics, capped issue strings, total `issue_count`, semantic verification status); full claim lists remain in persisted `claim_audit` and are not shipped in the review payload.
+1. usage.zero_usage() returns fresh {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}; replace all eight nodes.py literals and verification.py literal without altering accumulator behavior.
+2. rubric section word-boundary helper computes (max(1, int(word_min * 0.8)), max(min_word_bound, int(word_max * 1.2))) once; section_word_compliance, _critic_maybe_retry, and _validate_revised_body reuse it.
+3. Claim-audit helper contract: verify_claims_for_settings(sections, sources, settings, *, summary="", include_summary=False) in citations.py centralizes min_coverage, require_source_evidence, min_overlap, min_evidence_coverage mapping and Executive Summary pseudo-section insertion; semantic orchestration stays in verification.py. The audit helper appends a nonempty summary as current behavior does; summary validation can include even an empty pseudo-section to preserve current metrics semantics; evaluation.py uses the same helper and keeps persisted-audit reuse precedence.
+4. stage_utils ordered_sections(state) returns order_sections(state.get("sections") or []); revision_rounds(state) returns int(state.get("revision_rounds") or 0); brief_excerpt(state, settings) returns (state.get("research_brief") or "")[:settings.brief_char_budget]; use these instead of repeated inline expressions.
+5. stage_utils LLM helpers accept the owning concern module's factory function and support optional usage accumulator, returning content_text(resp) after adding usage; concern modules import get_llm_with_fallback and pass their module attribute so tests patching concern_module.get_llm_with_fallback intercept calls. Critic retry uses the already-constructed llm with the same invocation helper.
 
-`review_metadata` remains persisted in existing `review_metadata` JSON and gains optional final-review fields: `stage` set to `"final"`, `evaluation_score_at_review`, and `revision_rounds_at_review`. Existing fields (`action`, `feedback`, `edited_indices`, `approved`, `rejected`, `timestamp`) remain unchanged. Report footer rendering keeps existing provenance text and appends final-review details when present.
-
-Persisted report schema and file formats do not change: markdown/html files, filenames, SQLite columns, `claim_audit`, `report_evaluation`, `revision_rounds`, `retrieval_trace`, `settings_snapshot`, `review_metadata`, and token usage retain their current representations. The evaluation harness recomputation remains unchanged.
+Persisted artifacts do not change: SQLite reports table columns and JSON/text fields claim_audit, report_evaluation, revision_rounds, retrieval_trace, settings_snapshot, review_metadata, token usage, model, markdown/html files, collision-safe filenames, and review payload compact audit shape remain identical. No migrations and no report regeneration are required.
 
 ## 7. Reuse notes for existing modules and prompts
 
-1. Reuse existing nodes unchanged in behavior: `synthesize_summary_node`, `evaluate_report_node`, `revise_report_sections_node`, `compile_report_node`, `persist_report_node`.
-2. Reuse existing prompt templates in `report_agent/prompts.py`; no evaluator/revision/summary prompt changes are needed because reviewer edits flow through the existing summary/evaluator nodes.
-3. Reuse existing routing helpers `route_after_outline`, `route_after_review`, and `route_after_evaluation`; extend signatures/conditions without creating duplicate routing logic.
-4. Reuse existing `Command(resume=...)` streaming patterns in `report_agent/cli.py` (`_resume_and_announce`, `_interactive_review`) and `app.py` (`_worker`, `_resume_worker`).
-5. Reuse existing `MemorySaver` checkpointer and graph storage in `app.state.graphs`; review interruption/resume lifetime behavior is unchanged.
-6. Reuse existing review dialog markup/CSS in `index.html`; extend fields rather than building a second dialog.
-7. Reuse existing `Settings` flags and validation; no new configuration parser.
-8. Reuse existing `_claims_audit_with_semantics` via `evaluate_report_node` on post-review edit refresh; compile follows the refreshed audit and refreshes deterministic score/rubric with final diagnostics. Run budget/deadline guards continue to degrade optional semantic verification and revision LLM calls gracefully.
-9. Reuse existing report rendering/footer logic and existing evaluator/rubric/harness modules without changing quality weights.
+1. Reuse outline.py unchanged for fallback_outline/normalize_outline and OutlineSpec/OutlineSectionSpec validation; research_outline.py imports them rather than reimplementing outline parsing.
+2. Reuse retrieval_helpers.py unchanged for section query expansion, keyword building, source authority/freshness ranking, deduplication, and build_section_packets; retrieval_drafting.py keeps only retrieval orchestration and trace assembly.
+3. Reuse summary_helpers.py unchanged for _build_summary_digest, _select_salient_sentences, and _deterministic_summary_fallback; summary_review.py and evaluation_revision.py import them.
+4. Reuse writing_helpers.py unchanged for _clean_section_body, _strip_leading_section_heading, and fallback_section_body; retrieval_drafting.py and evaluation_revision.py import them.
+5. Reuse usage.py usage_of/add_usage/merge_usage and add zero_usage() there instead of duplicating dictionaries.
+6. Reuse headings.py normalization/anchor helpers and text_filter.py web boilerplate regex; no duplication into concern modules.
+7. Reuse rubric.py compute_rubric, heading_metrics, section_word_compliance, and source_metrics; add the shared word-boundary helper there and reuse it from retrieval_drafting.py and evaluation_revision.py.
+8. Reuse citations.verify_claims and verification.verify_claims_semantically; centralize Settings keyword mapping and Executive Summary audit pseudo-section handling in citations.py and verification.py, and preserve semantic degradation and budget-skip behavior.
+9. Reuse llm.get_llm_with_fallback and llm.content_text; do not duplicate cache/fallback wrapper logic in concern modules.
+10. Reuse prompts.py prompts unchanged; every *_SYSTEM prompt retains the untrusted-data rule. tests/test_prompts.py must continue passing.
+11. Reuse report.py render_markdown/write_report_files/order_sections/report_title and persistence.py ReportStore; compile_persist.py keeps existing footer and persistence semantics.
+12. Reuse phases.py canonical phase metadata; do not duplicate phase labels inside concern modules or graph helpers.
+13. Reuse graph.py route helpers and graph wiring unchanged; graph tests may patch graph_mod node attributes as before.
+14. Preserve default test hermeticity patterns: conftest clears LLM/web caches and disables semantic verification; concern modules must remain importable without changing Settings defaults.
 
 ## 8. Scheduling design
 
-Not applicable to this change. There are no recurring jobs, cron entries, systemd timers, install scripts, locks, or new interval sources. Interactive review remains a synchronous LangGraph interrupt/resume operation in CLI and API worker threads. Existing concurrency semaphore, task TTL, queue limits, and API task lifecycle behavior remain unchanged.
+Not applicable to this refactor. No recurring jobs, cron entries, systemd timers, install scripts, interval sources, locks, or timeout behavior are introduced. Existing API worker queue/concurrency semaphore, task TTL pruning, and review-resume lifetime behavior remain unchanged. Existing GitHub Actions workflow .github/workflows/ci.yml remains push/pull-request triggered; no scheduled workflow is added. Refactor commits are ordinary local git commits executed manually during implementation.
 
 ## 9. Failure handling and exit codes
 
-1. Reviewer reject: route to `END`; CLI returns exit code 2 with "Report cancelled during human review."; API `_resume_worker` marks the task `failed` with error "Rejected by reviewer"; no report file and no database row are written.
-2. Invalid review action: `human_review_node` fails closed, sets `review_rejected=true`, records an error, and routes to `END`; CLI/API behavior matches reject handling.
-3. Invalid reviewer edits (bad index, unknown index, malformed entry, whitespace-only body): ignored and recorded in `errors`; if no valid edits apply, route compiles the evaluated state without refresh. Empty or whitespace-only section body is rejected by API validation (`422`) before reaching the node.
-4. Reviewer edits accepted: summary regeneration and evaluator rerun use existing fallback paths. LLM failure/invalid JSON degrades evaluation to deterministic scoring; run budget/deadline guards skip optional LLM verification and revisions with recorded errors. Compile still refreshes deterministic rubric score/rubric from final diagnostics.
-5. Reviewer edits after evaluation change sections; summary regeneration and evaluator/audit refresh run before compile. No automatic revision pass runs after the final review (`final_review_completed` guard). Compile clears stale `needs_revision`/`revise_sections` metadata after final review and sets `post_review_revision_skipped` when pending revisions were intentionally skipped.
-6. Compile/write/persist failures retain existing best-effort behavior: persistence errors are recorded and non-fatal; report compilation errors remain recorded and surfaced through existing task error/status handling.
-7. API duplicate review requests still return `409` because status is atomically switched from `awaiting_review` to `queued`; unknown task returns `404`; unavailable graph state returns `409`; request validation errors return `422`.
-8. Review state remains in-memory checkpointer; server restart still loses awaiting-review graph state (existing limitation, unchanged).
-9. Non-interactive exit codes and behavior remain unchanged.
+1. Import failure or circular import blocks startup and CI immediately; concern modules must import only existing helper modules and stage_utils, compile_persist may import deterministic evaluation from evaluation_revision one-way, evaluation_revision and compile_persist import semantic audit orchestration from verification.py one-way, and no concern module may import nodes.py; nodes.py imports concern modules one-way.
+2. Existing runtime degradation remains preserved: each node catches LLM/network failures and records diagnostics in state["errors"]; research brief rescue, outline fallback, deterministic summary fallback, deterministic evaluation fallback, semantic verifier degradation, revision skip under budget/deadline, and best-effort persistence all remain behaviorally unchanged.
+3. Facade re-export: graph.py and external callers importing node names from report_agent.nodes continue resolving through nodes.py facade; missing facade export is a hard import failure caught by tests/test_nodes_facade.py and CI.
+4. Test patch mismatch: if a test patches report_agent.nodes.get_llm_with_fallback while a concern module calls its own imported factory, the fake is bypassed; migrating patch targets in the same milestone as extraction and running the affected tests prevents silent mock bypass.
+5. CI exit codes: pytest returns non-zero on failure; compileall returns non-zero on syntax failure; scripts/check_dead_code.py returns non-zero on unused imports; harness smoke returns 0 only when all benchmark topics pass. Refactor must keep all gates green.
+6. CLI/API behavior unchanged: interactive rejection exits 2 and writes no files/DB; API duplicate review returns 409; unknown task 404; validation errors 422; persistence failure records non-fatal error; duplicate review requests cannot double-compile.
+7. Rollback: implement each milestone as a separate local commit; revert the affected milestone commit if verification fails. No data migration rollback is needed because no persisted schema or artifact changes occur.
 
 ## 10. Privacy and safety constraints
 
-1. Review payload must not include secrets, API tokens, fallback keys, or `settings_snapshot`. Only report-state data needed for review (sections, outline, summary, evaluation summary, revision rounds, compact claim audit summary) is exposed.
-2. Reviewer feedback remains optional plain text, displayed/logged as existing truncated text; no full bodies are added to server logs beyond existing node progress logs.
-3. Reviewer-edited section bodies are treated as untrusted input: applied only with valid integer indices and non-empty API bodies, validated by existing claim/citation verification, rendered through existing markdown/HTML escaping, and sanitized by existing allowlist HTML sanitization.
-4. Auth (`REPORT_API_TOKEN`), CORS allowlist (`REPORT_CORS_ORIGINS`), output path containment (`REPORT_OUT_DIR`), download/delete containment, SSRF checks in `web_fetch`, response byte caps, and fetched-content untrusted handling remain unchanged.
-5. Reports and review metadata stay local under configured output root and SQLite path. No upload, email, external submission, or new network endpoint is introduced.
-6. No new dependencies or broadened logging of prompts/settings/secrets. All existing local model/web caching and budget controls remain intact.
+1. No secrets, credentials, API keys, fallback keys, or settings_snapshot exposure changes; settings snapshot omission of credential fields remains unchanged.
+2. Preserve untrusted-data prompt rule in all *_SYSTEM prompts and preserve fetched-content handling as untrusted input; refactor does not alter prompt templates.
+3. Preserve DNS-pinned web fetch, redirect revalidation, byte caps, SSRF checks, and local-only report/database storage; do not touch tools/research.py behavior during module splitting.
+4. Review payload remains compact and sanitized: capped claim-audit issue list with issue_count and semantic status; no settings snapshot or secrets included.
+5. No upload, email, external submission, new network endpoint, or new dependency; no production secrets in tests or logs.
+6. Keep reports/ and report database files out of refactor commits; only source, tests, scripts, and plan/docs files are edited. No broadened logging of prompt bodies or settings values.
+7. Preserve HTML sanitization, output path containment, API token/CORS behavior, and rubric/grounding gates; refactor must not weaken quality or security checks.
 
 ## 11. Testing and acceptance criteria
 
-Tests to update:
+Test migrations:
 
-1. `tests/test_hitl.py` graph structure: interactive graph has `write_section -> synthesize_summary`, evaluator conditional targets include `revise_sections`, `human_review`, `compile_report`, and `human_review` conditional targets include `END`, `compile_report`, and `synthesize_summary`; non-interactive graph has no `human_review` and retains compile target.
-2. `tests/test_hitl.py` `human_review_node`: interrupt payload includes summary, evaluation, revision rounds, and compact claim audit summary; approve sets `final_review_completed` and does not set refresh; edit sets refresh flag and marks edited sections; reject sets rejection; invalid actions fail closed; invalid edits are ignored/recorded; metadata includes final stage and review snapshot fields.
-3. `tests/test_hitl.py` route tests: reject -> `END`; approve/no edits -> `compile_report`; refresh edit -> `synthesize_summary`; `route_after_evaluation` interactive/no-revision -> `human_review`, non-interactive -> `compile_report`, disabled evaluator interactive -> `human_review`, and `final_review_completed` -> `compile_report` even if evaluator reports revision flags.
-4. `tests/test_hitl.py` hermetic resume simulations with stubbed LLM nodes and real interrupt/resume wiring: approve path shows bounded evaluation/revision loop before human review followed by compile/persist; edit path shows human_review edit -> synthesize_summary -> evaluate_report -> compile_report -> persist_report with no further revise and revision rounds bounded; reject path stops at END without compile/persist.
-5. `tests/test_hitl.py` CLI tests: `_interactive_review` receives payload dict containing summary/evaluation and renders them; approve/edit resume streaming announces expected post-review nodes; cancel/reject still returns false.
-6. `tests/test_evaluator.py`: route tests updated for `interactive` parameter and `final_review_completed`; graph node presence assertions remain valid.
-7. `tests/test_api.py`: fake graph yielding `__interrupt__` with final-review payload sets `status=awaiting_review` and stores summary/evaluation/revision rounds/claim audit summary in `review_payload`; approve resume completes; reject marks task failed; payload is exposed on `GET /api/tasks/{id}`. Existing duplicate-review, validation, auth, queue, and worker settings tests must keep passing.
-8. Renderer tests: footer includes final review stage, score at review, revision rounds, edited indices, approved/rejected status, and feedback while retaining existing provenance substrings expected by current tests.
-9. Non-interactive regression: existing evaluator/revision/summary/retrieval tests assert old node order and edge targets; no interactive behavior leaks into non-interactive graph.
+1. tests/test_hitl.py: patch nodes.interrupt -> summary_review.interrupt; patch nodes.get_llm_with_fallback -> evaluation_revision.get_llm_with_fallback for evaluator/revision tests; keep human_review_node import via nodes facade and add direct summary_review coverage; keep graph structure/route/resume assertions unchanged.
+2. tests/test_evaluator.py: patch nodes.get_llm_with_fallback -> evaluation_revision.get_llm_with_fallback; patch nodes.render_markdown/write_report_files -> compile_persist.render_markdown/write_report_files; preserve route tests and rubric assertions.
+3. tests/test_summary.py: patch nodes.get_llm_with_fallback -> summary_review.get_llm_with_fallback; keep digest/fallback helper imports valid via facade or summary_helpers; preserve summary validation/retry assertions.
+4. tests/test_budget.py: patch nodes.get_llm_with_fallback -> owning concern module per tested node (research_outline for outline/research, summary_review for summary, evaluation_revision for evaluator/revision, retrieval_drafting for write_section); assert all budget/deadline fallback messages and skipped stages unchanged.
+5. tests/test_critic.py: patch nodes.get_llm_with_fallback -> retrieval_drafting.get_llm_with_fallback; keep _critic_maybe_retry import via facade or retrieval_drafting; preserve retry score/word-budget/citation assertions.
+6. tests/test_research.py: patch nodes.get_llm_with_fallback -> research_outline.get_llm_with_fallback; keep research agent/distillation/fallback assertions unchanged.
+7. tests/test_retrieval.py: monkeypatch nodes.search_web_query/fetch_web_page -> retrieval_drafting.search_web_query/fetch_web_page; keep fallback_outline/normalize_outline imports via outline module or facade; keep build_section_packets import via retrieval_helpers or facade; preserve parallel trace/failure assertions.
+8. tests/test_config.py: patch nodes.get_llm_with_fallback -> research_outline.get_llm_with_fallback; keep fallback_outline/normalize_outline imports valid.
+9. tests/test_claims.py and tests/test_verification.py: patch nodes.render_markdown/write_report_files -> compile_persist.render_markdown/write_report_files; preserve compile/evaluation behavior assertions.
+10. tests/test_report.py: import _clean_section_body/_strip_leading_section_heading via writing_helpers or nodes facade; preserve rendering/sanitization tests.
+11. tests/test_snapshot.py: import _settings_snapshot via compile_persist or nodes facade; preserve non-secret settings snapshot assertions.
+12. tests/test_nodes_facade.py (new): verify every facade export name exists, graph.py imports succeed, and deprecated internal helpers required by existing tests remain callable; verify no concern-module function body logic is reintroduced into nodes.py.
 
 Acceptance criteria:
 
-1. Interactive approve produces summary + evaluator + bounded revision loop outputs before pausing at `human_review`; resume approve compiles and persists.
-2. Interactive edit applies reviewer edits, regenerates summary, reruns evaluation/claim audit/rubric, skips any post-review automatic revision pass, clears stale revision flags when pending revisions were skipped, and compiles/persists with `human_edited` provenance preserved. Approve/edit submissions carrying section edits refresh summary/evaluation; whitespace-only edits are rejected/ignored.
-3. Interactive reject writes no report files and no DB row; CLI exit code 2 and API task failure behavior match current reject semantics.
-4. `review_payload` contains summary, evaluation score/issues/flags/rounds, revision rounds, compact claim audit summary (metrics, capped issue list, total `issue_count`, semantic status), outline, and sections, with no secrets.
-5. API/UI phase labels and UI review dialog display summary/evaluation/revision rounds and sections; UI phase arrays include retrieval/evaluate/review with optional revision mapped to the evaluation phase rather than marked completed when skipped; backend `PHASES` remains consistent.
-6. Non-interactive pipeline topology and behavior remain unchanged.
-7. `README.md`, `plan.md`, `AGENTS.md`, `report_agent/config.py` comments, and report footer describe the final-review gate consistently; no stale "before summary" wording remains.
-8. `.venv/bin/python -m pytest tests/ -q` passes all tests (263 expected); `.venv/bin/python -m py_compile` changed Python files passes. Harness smoke check `.venv/bin/python -m report_agent.evaluation --db reports.db --compact` remains green if saved-report fixtures are present, with no rubric-weight changes.
+1. nodes.py facade contains only imports, explicit `__all__`, and minimal compatibility documentation; no duplicated concern-module helper bodies.
+2. Shared duplication inventory is eliminated: zero_usage helper used instead of literal dicts; section word bounds helper used instead of repeated formulas; verify_claims_for_settings in citations.py used for concern-module and evaluation audit calls; ordered_sections/revision_rounds/brief_excerpt accessors used instead of repeated inline expressions; LLM invocation pairs routed through stage_utils helpers while preserving usage accounting and patchability.
+3. Graph topology is unchanged: compiled interactive/non-interactive edges and conditional targets exactly match the verified edge lists in section 2; route helper behavior is unchanged for disabled evaluator, budget/deadline fallback, revision cap, final-review edit refresh, approve, and reject paths.
+4. All original 263 hermetic tests pass after patch-target migrations; four new helper/facade tests bring the current suite to 267 tests, which also pass; scripts/check_dead_code.py exits 0 without false unused-import failures from facade re-exports; compileall exits 0; harness smoke `.venv/bin/python -m report_agent.evaluation --db reports.db --compact` exits 0 with benchmark topics passing when saved-report fixtures are present.
+5. No runtime behavior regressions: report output fields, review payload shape, evaluation rubric trace, retrieval_trace shape, summary fallbacks, persistence record fields, CLI exit behavior, and API status codes remain unchanged.
+6. No root documentation edits during planning; after implementation, README.md/plan.md/AGENTS.md module maps and test counts are updated in a dedicated docs milestone and checked for stale counts.
 
 ## 12. Phased implementation milestones
 
-Phase 1: Core graph/state/node changes. Update `report_agent/state.py`, `report_agent/graph.py`, and `report_agent/nodes.py`; adjust route helpers and extend tests in `tests/test_hitl.py` and `tests/test_evaluator.py`.
+Milestones align with the concern-grouped layout: Phase 2 delivers stage_utils.py plus research_outline.py; Phases 3-6 each deliver one concern module; Phase 7 hardens the facade and dead-code gate; Phase 8 synchronizes root documentation; Phase 9 runs final verification.
 
-Phase 2: CLI and API payload/phase synchronization. Update `report_agent/cli.py`, `app.py`, and `tests/test_hitl.py`/`tests/test_api.py` for final-review payload display, resume ordering, and phase labels.
+Phase 1: Shared helper consolidation. Update report_agent/usage.py (zero_usage), report_agent/rubric.py (word-boundary helper and reuse), report_agent/citations.py (verify_claims_for_settings/claim-audit mapping), report_agent/verification.py (usage helper reuse and semantic claim-audit orchestration), report_agent/evaluation.py (shared audit helper), and existing nodes.py call sites for these helpers; update related tests. Run affected tests and dead-code check.
 
-Phase 3: UI synchronization. Update `index.html` review dialog markup/CSS/JS, labels, and `PHASES_BASE`/`PHASES_INTER`; verify dialog rendering and phase paint behavior.
+Phase 2: Concern infrastructure and research/outline extraction. Add report_agent/stage_utils.py; create report_agent/research_outline.py containing research_node, partial-research distillation helper, and plan_outline_node; rewrite nodes.py to import/re-export these names plus current compatibility names; update tests/test_research.py, tests/test_config.py, and affected test_budget patch targets. Verify graph edges and research/outline tests.
 
-Phase 4: Documentation and footer alignment. Update `report_agent/report.py`, `report_agent/config.py` comment, `README.md`, `plan.md`, and `AGENTS.md`; confirm diagrams and CLI/API descriptions match final-review order.
+Phase 3: Retrieval and drafting extraction. Create report_agent/retrieval_drafting.py containing retrieve_evidence_node/process helper, write_section_node, and _critic_maybe_retry; update nodes.py facade exports; update tests/test_retrieval.py, tests/test_critic.py, and affected test_budget patch targets. Verify retrieval traces, packets, critic behavior, and writing fallbacks.
 
-Phase 5: Verification. Run full hermetic test suite, `py_compile` on changed Python files, harness smoke check if applicable, and inspect compiled graph edges/topology for interactive and non-interactive graphs.
+Phase 4: Summary and review extraction. Create report_agent/summary_review.py containing summary node/validation/retry helpers and review node/audit summary helper; update facade exports; update tests/test_summary.py summary patch targets, tests/test_hitl.py interrupt patch targets, and affected budget summary patch targets. Verify summary gates/retries and approve/edit/reject resume flows.
 
-## 13. Open decisions before implementation
+Phase 5: Evaluation/revision extraction. Create report_agent/evaluation_revision.py containing deterministic evaluation, evaluator parsing, evaluate_report_node, revision validation, and revise_report_sections_node; update facade exports; update tests/test_evaluator.py get_llm patch targets, tests/test_hitl.py evaluator/revision get_llm patch targets, and affected budget evaluator/revision patch targets. Verify evaluator loop, revision protection, deterministic fallback/parsing, and revision-round behavior.
 
-All open decisions have been resolved; no unresolved decisions remain.
+Phase 6: Compile/persistence extraction. Create report_agent/compile_persist.py containing compile_report_node, persist_report_node, output-path splitting, and settings snapshot; compile_persist imports deterministic evaluation from evaluation_revision.py one-way; update facade exports; update tests/test_evaluator.py render/write patch targets, tests/test_claims.py and tests/test_verification.py render/write patch targets, tests/test_report.py helper imports, tests/test_snapshot.py snapshot imports, and keep tests/test_hitl.py compile/resume graph-stub assertions passing. Verify compile diagnostics refresh, review flags, rendering/sanitization, and persistence behavior.
 
-Resolved choices:
+Phase 7: Facade hardening and dead-code gate. Reduce report_agent/nodes.py to imports plus explicit __all__; update scripts/check_dead_code.py to honor __all__ re-exports; add tests/test_nodes_facade.py; remove stale compatibility tuple if no longer needed. Run full suite, compileall, dead-code check, and harness smoke.
 
-1. Final-review edit refresh: option A (full refresh). Reviewer edits regenerate the summary and rerun evaluator/claim audit/rubric before compile, then skip further automatic revision after review.
-2. Review dialog scope: option A. Display summary, evaluation score/issues/flags/revision rounds, compact claim audit metrics/issues/semantic status, and editable sections. Full claim lists are not included in the review payload.
-3. Review metadata additions: option A. Persisted `review_metadata` adds `stage: "final"`, `evaluation_score_at_review`, and `revision_rounds_at_review`.
-4. Reviewer edit capability at final gate: option A. Approve/edit/reject remain available, including editable section textareas in the UI.
-5. Reject timing/cost: option A accepted. Rejection occurs after evaluation/revisions, so evaluation/revision tokens are consumed before cancellation.
+Phase 8: Documentation synchronization. Update module maps and learned notes in README.md, plan.md, and AGENTS.md (facade/concern-module names, test counts, helper usage, patch-target conventions) in a separate docs commit; do not edit these during planning. Check for stale test counts and contradictory module descriptions across README.md, plan.md, AGENTS.md, and docs/PLAN.md.
+
+Phase 9: Final verification. Run `.venv/bin/python -m pytest tests/ -q`, `.venv/bin/python -m compileall -q report_agent app.py tests scripts`, `.venv/bin/python scripts/check_dead_code.py`, harness smoke with reports.db fixtures, and inspect compiled interactive/non-interactive graph edges using build_report_graph as in section 2. Confirm git status clean after commits.
+
+Implementation status: Phases 1-9 completed; concern modules extracted, nodes.py reduced to a pure compatibility facade with `__all__`, helper duplication eliminated, patch targets migrated, dead-code gate updated, documentation synchronized, and 267 hermetic tests passing with compileall, dead-code gate, harness smoke, and unchanged graph topology verified.
+
+## 13. Resolved decisions
+
+All open decisions have been resolved to the recommended option A; no unresolved decisions remain.
+
+1. Facade retention: option A selected — keep report_agent/nodes.py as thin compatibility facade with explicit __all__; graph.py imports remain from nodes.py facade.
+2. Shared LLM invocation helper placement: option A selected — put factory/invoke helpers in stage_utils.py and pass each concern module's get_llm_with_fallback attribute.
+3. Claim-audit helper placement: option A selected — add verify_claims_for_settings in citations.py and host semantic audit orchestration in verification.py.
+4. Test patch migration: option A selected — migrate patch targets to owning concern modules and add facade compatibility tests.
+5. Dead-code gate facade handling: option A selected — update scripts/check_dead_code.py to treat names listed in __all__ as intentional re-exports.
+6. Commit granularity: option A selected — one local commit per milestone phase listed in section 12.

@@ -75,7 +75,7 @@ Cost and controls
 - Also in place: parallel retrieval, cached bound/stream research calls, TTL LLM and web caches, provider fallback, queue/auth/CORS controls, SSRF and path containment, and allowlist HTML sanitization.
 
 Verification
-- 263 hermetic tests plus a CI compile/dead-code/test workflow.
+- 267 hermetic tests plus a CI compile/dead-code/test workflow.
 - The offline harness (`python -m report_agent.evaluation --db reports.db`) recomputes the unified rubric from persisted metrics and final diagnostics, enforcing evidence coverage, retrieved-source count, source diversity, support ratio, and golden regression fixtures.
 
 ## Quickstart (CLI)
@@ -206,8 +206,15 @@ report_agent/
 ├── headings.py        # shared heading normalization/anchor helpers
 ├── text_filter.py     # shared web boilerplate filtering
 ├── phases.py          # canonical phase ordering, API phase labels, CLI progress labels
+├── rubric.py          # unified quality rubric and word-boundary helper
+├── stage_utils.py     # shared concern-module helpers (progress, budget status, ordered sections, LLM invoke)
+├── research_outline.py # research_node + partial-research distillation + plan_outline_node
+├── retrieval_drafting.py # retrieve_evidence_node, write_section_node, critic retry
+├── summary_review.py  # synthesize_summary_node, summary validation/retry, human_review_node
+├── evaluation_revision.py # evaluate_report_node, revise_report_sections_node, rubric/eval helpers
+├── compile_persist.py # compile_report_node, persist_report_node, settings snapshot, output paths
 ├── tools/research.py  # cached web_search/web_fetch + DNS-pinned SSRF checks + evidence recording
-├── nodes.py           # research/outline/retrieval/write/critic/review/evaluate/revise/summary/compile/persist
+├── nodes.py           # thin compatibility facade re-exporting concern-module nodes/helpers with explicit __all__
 ├── graph.py           # build_report_graph(): retrieval, Send fan-out, bounded evaluator loop, optional final human review, persistence
 ├── report.py          # markdown/html rendering, ordering, file writing, usage/evaluation footer
 ├── evaluation.py      # offline quality harness: rubric metrics + benchmark topics (CLI)
@@ -217,13 +224,13 @@ report_agent/
 app.py                 # FastAPI server (create_app factory, background workers, /review endpoint)
 index.html             # single-page web UI (no external dependencies)
 schema.sql             # reports table (applied idempotently on first use)
-tests/                 # 263 hermetic tests: persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON
+tests/                 # 267 hermetic tests: persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON, facade exports
 ```
 
 ## Testing
 
 ```bash
-.venv/bin/python -m pytest tests/ -q     # 263 tests, no LLM / network needed
+.venv/bin/python -m pytest tests/ -q     # 267 tests, no LLM / network needed
 ```
 
 What the suite covers:
@@ -232,7 +239,7 @@ What the suite covers:
 - API: task lifecycle with a fake worker, validation, worker Settings propagation, configurable section bounds, lazy DB init, 429 queue limit, library CRUD, download fallbacks, token usage in responses.
 - Pipeline features: claim-level evidence/quoted-support verification (summary audit and retry included), section query decomposition and retrieval packets, report evaluator with bounded revision loop, final human-review gate payload/resume refresh, structured summary digests, per-node thinking/token budgets, collision-safe filenames, LLM/web caching, offline evaluation harness, and benchmark rubric.
 - Hermetic: no LLM or network calls are made, and semantic verification is disabled by default in tests.
-- CI: `.github/workflows/ci.yml` runs the suite plus compileall and the AST dead-code/unused-import check (`scripts/check_dead_code.py`).
+- CI: `.github/workflows/ci.yml` runs the suite plus compileall and the `__all__`-aware AST dead-code/unused-import check (`scripts/check_dead_code.py`).
 
 ## Quality evaluation harness
 

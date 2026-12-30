@@ -5,7 +5,7 @@
 > verifier, human-in-the-loop review (CLI `--interactive` + API review endpoint),
 > section retrieval packets, report evaluator + bounded revision loop, unified rubric,
 > structured persistence, multi-provider fallback, and token/cost accounting.
-> 263-test hermetic suite + offline benchmark harness. See §8 (backlog) for remaining ideas.
+> 267-test hermetic suite + offline benchmark harness. See §8 (backlog) for remaining ideas.
 
 ## 1. Goal
 
@@ -164,10 +164,17 @@ report_agent/
 ├── headings.py          # shared heading normalization/anchor helpers
 ├── text_filter.py       # shared web boilerplate filtering
 ├── phases.py            # canonical phase ordering/labels
+├── rubric.py            # unified quality rubric + section word-boundary helper
+├── stage_utils.py       # shared concern-module helpers (progress, budget, ordered sections, LLM invoke)
+├── research_outline.py  # research_node + distillation + plan_outline_node
+├── retrieval_drafting.py # retrieve_evidence_node, write_section_node, critic retry
+├── summary_review.py    # synthesize_summary_node, summary validation/retry, human_review_node
+├── evaluation_revision.py # evaluate_report_node, revise_report_sections_node, rubric/eval helpers
+├── compile_persist.py   # compile_report_node, persist_report_node, snapshot/output paths
 ├── tools/
 │   ├── __init__.py
 │   └── research.py      # web_search, web_fetch ReAct tools + html→text
-├── nodes.py             # pipeline nodes incl. human_review, critic retry, usage tracking
+├── nodes.py             # thin compatibility facade re-exporting concern-module nodes/helpers (__all__)
 ├── graph.py             # build_report_graph(settings, interactive=False): Send fan-out + bounded evaluator loop + optional final human_review
 ├── persistence.py       # ReportStore — SQLite WAL, thread-safe (schema from schema.sql)
 ├── report.py            # markdown/html rendering + file persistence
@@ -177,7 +184,7 @@ report_agent/
 app.py                   # FastAPI server: task API, background worker threads, static UI
 index.html               # web UI (vanilla JS + hand-written CSS; no CDN deps, works offline)
 schema.sql               # `reports` table DDL (single source of truth; embedded fallback in persistence.py)
-tests/                   # pytest suite (263 tests): persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON
+tests/                   # pytest suite (267 tests): persistence, API, citations, claims/evidence, critic, evaluator, retrieval, caching, evaluation harness, fallback, usage, HITL, security, renderer, config/outline, JSON, facade exports
 Dockerfile, docker-compose.yml   # non-root uid 1000 containerized API server (ports + host-gateway extra_hosts)
 ```
 
@@ -279,7 +286,7 @@ enough to land without a redesign of the pipeline.
 
 ## 9. Pipeline Quality — Implementation Plan (v0.3.0) ✅ Shipped
 
-> **Status: all five items implemented; 263-test suite green.**
+> **Status: all five items implemented; 267-test suite green.**
 > As-built notes where the design evolved during implementation:
 > - §9.5 HITL: instead of `interrupt_before=["synthesize_summary"]`, we added
 >   a dedicated `human_review` node that calls `interrupt()` itself, wired in
@@ -435,7 +442,7 @@ then compiles and persists. Reject terminates without writing files or a row.
 | `tests/test_usage.py` | `_merge_usage` reducer; `render_markdown` includes token footer. |
 | `tests/test_hitl.py` | Graph structure/interrupt node payload, final-review routing, approve/edit/reject semantics and provenance, edit refresh/resume paths, reducer merging, CLI resume streaming, reject path marks task failed. |
 
-All existing tests must still pass after each item is landed (current: 263 tests
+All existing tests must still pass after each item is landed (current: 267 tests
 hermetic + green). SOTA additions: claim-level evidence gate, section retrieval packets,
 report evaluator/revision loop, structured summary digest, per-node thinking/token budgets
 + LLM/web caches, and offline evaluation harness/benchmarks.
