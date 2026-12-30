@@ -104,6 +104,37 @@ def test_recursion_cutoff_distills_partial_tool_notes():
     fake_llm.invoke.assert_called_once()
 
 
+def test_rescue_material_budgeted_across_all_tool_notes():
+    chunks: list[dict] = [{"model": {"messages": [_tool_call_message()]}}]
+    chunks.extend(
+        {"tools": {"messages": [_tool_message(f"NOTE{i}: " + "x" * 950)]}}
+        for i in range(12)
+    )
+    fake_llm = MagicMock()
+    fake_llm.invoke.return_value = _FakeResponse(
+        "DISTILLED BRIEF", {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
+    )
+    agent = _StreamAgent(chunks)
+
+    def raising_stream(*args, **kwargs):
+        for chunk in chunks:
+            yield chunk
+        raise RuntimeError("recursion limit reached")
+
+    agent.stream = raising_stream
+    settings = _settings()
+    with patch.object(research_outline, "get_llm_with_fallback", return_value=fake_llm), patch.object(
+        research_outline, "create_agent", lambda *a, **k: agent
+    ):
+        out = nodes.research_node({"topic": "test topic"}, settings)
+
+    prompt = fake_llm.invoke.call_args[0][0][1].content
+    material = prompt.split("---\n")[1].strip()
+    assert len(material) <= settings.brief_char_budget
+    assert all(f"NOTE{i}" in material for i in range(12))
+    assert out["research_brief"] == "DISTILLED BRIEF"
+
+
 def test_no_brief_and_no_tool_notes_uses_fallback_message():
     chunks = [
         {"model": {"messages": [_tool_call_message()]}},

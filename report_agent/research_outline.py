@@ -32,6 +32,57 @@ from .tools import make_research_tools
 from .usage import add_usage as _add_usage, usage_of as _usage_of, zero_usage
 
 
+def _budget_research_material(tool_notes: list[str], char_budget: int) -> str:
+    """Select evidence across all tool observations within a char budget.
+
+    Unlike a fixed last-N slice, notes are retained in chronological order and
+    long observations keep both their opening and closing portions so early
+    evidence survives rescue distillation.
+    """
+    budget = max(100, int(char_budget))
+    if not tool_notes:
+        return ""
+    full = "\n\n".join(tool_notes)
+    if len(full) <= budget:
+        return full
+
+    notes = list(tool_notes)
+    # When even one character per observation plus separators exceeds budget,
+    # keep evenly spaced representative observations from the whole timeline.
+    if budget < 3 * len(notes) - 2:
+        max_notes = max(1, (budget + 2) // 3)
+        if len(notes) > max_notes:
+            if max_notes == 1:
+                notes = [notes[0]]
+            else:
+                indices = sorted(
+                    {
+                        round(i * (len(notes) - 1) / (max_notes - 1))
+                        for i in range(max_notes)
+                    }
+                )
+                notes = [notes[i] for i in indices]
+
+    separator_cost = 2 * (len(notes) - 1)
+    available = max(len(notes), budget - separator_cost)
+    per_note = max(1, available // len(notes))
+    parts: list[str] = []
+    for note in notes:
+        if len(note) <= per_note:
+            parts.append(note)
+        elif per_note >= 4:
+            head_len = max(1, int(per_note * 0.6))
+            tail_len = max(0, per_note - head_len - 3)
+            if tail_len:
+                parts.append(note[:head_len] + "..." + note[-tail_len:])
+            else:
+                parts.append(note[:per_note])
+        else:
+            parts.append(note[:per_note])
+    material = "\n\n".join(parts)
+    return material[:budget]
+
+
 def _distill_research_brief(
     factory: Any,
     settings: Settings,
@@ -117,7 +168,7 @@ def research_node(state: ReportState, settings: Settings) -> dict:
                             if brief_text:
                                 last_brief = brief_text
                     elif isinstance(m, ToolMessage):
-                        note = str(m.content)[:800]
+                        note = str(m.content)
                         tool_notes.append(f"[{getattr(m, 'name', 'tool')}]: {note}")
                         _say(f"  <- {getattr(m, 'name', 'tool')}: {note[:90]}")
             if (
@@ -155,7 +206,7 @@ def research_node(state: ReportState, settings: Settings) -> dict:
         # Agent was cut off before writing the final brief: distill the
         # collected tool results into a proper structured brief (one extra
         # LLM call, no tools). Falls back to the raw material if that fails.
-        material = "\n\n".join(tool_notes[-8:])
+        material = _budget_research_material(tool_notes, settings.brief_char_budget)
         _say("distilling partial research material into a structured brief")
         distilled = _distill_research_brief(
             get_llm_with_fallback,
