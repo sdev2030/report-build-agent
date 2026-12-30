@@ -19,6 +19,9 @@ REQUIRED_EXPORTS = {
     "compile_report_node",
     "persist_report_node",
     "_run_budget_status",
+    "brief_excerpt",
+    "ordered_sections",
+    "revision_rounds",
     "_critic_maybe_retry",
     "_settings_snapshot",
     "_split_output_paths",
@@ -42,6 +45,8 @@ GRAPH_IMPORTS = {
     "compile_report_node",
     "persist_report_node",
     "_run_budget_status",
+    "brief_excerpt",
+    "revision_rounds",
 }
 
 

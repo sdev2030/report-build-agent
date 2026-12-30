@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 
 from .config import Settings
 from .headings import dedupe_anchors, heading_anchor
+from .stage_utils import ordered_sections
 from .state import ReportState
 
 
@@ -59,7 +60,7 @@ def _md_link(text: str, url: str) -> str:
 
 def render_markdown(state: ReportState, settings: Settings) -> str:
     topic = state.get("topic", "")
-    sections = order_sections(state.get("sections") or [])
+    sections = ordered_sections(state)
     summary = (state.get("summary") or "").strip()
     sources = state.get("sources") or []
     errors = state.get("errors") or []

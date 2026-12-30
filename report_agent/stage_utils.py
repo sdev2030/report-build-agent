@@ -9,7 +9,6 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from .config import Settings
 from .llm import content_text
-from .report import order_sections
 from .state import ReportState
 from .usage import add_usage as _add_usage, usage_of as _usage_of
 
@@ -49,6 +48,8 @@ def _run_budget_status(
 
 def ordered_sections(state: ReportState) -> list:
     """Return sections ordered by outline index."""
+    from .report import order_sections
+
     return order_sections(state.get("sections") or [])
 
 

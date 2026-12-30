@@ -25,7 +25,14 @@ from .retrieval_drafting import (
     write_section_node,
 )
 from .retrieval_helpers import build_section_packets
-from .stage_utils import _note, _run_budget_status, _say
+from .stage_utils import (
+    _note,
+    _run_budget_status,
+    _say,
+    brief_excerpt,
+    ordered_sections,
+    revision_rounds,
+)
 from .summary_helpers import (
     _build_summary_digest,
     _deterministic_summary_fallback,
@@ -56,6 +63,9 @@ __all__ = [
     "_note",
     "_run_budget_status",
     "_say",
+    "brief_excerpt",
+    "ordered_sections",
+    "revision_rounds",
     "_build_summary_digest",
     "_deterministic_summary_fallback",
     "_select_salient_sentences",

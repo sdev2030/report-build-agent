@@ -43,7 +43,7 @@ from pydantic import BaseModel, Field, field_validator
 from report_agent import Settings, __version__, build_report_graph
 from report_agent.persistence import ReportStore
 from report_agent.phases import PHASE_STEP as PHASES
-from report_agent.usage import add_usage
+from report_agent.usage import add_usage, zero_usage
 
 _INDEX_HTML = Path(__file__).resolve().parent / "index.html"
 
@@ -173,13 +173,7 @@ class TaskState(BaseModel):
     report_id: int | None = None
     error: str | None = None
     review_payload: dict | None = None
-    token_usage: dict = Field(
-        default_factory=lambda: {
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0,
-        }
-    )
+    token_usage: dict = Field(default_factory=zero_usage)
 
 
 class SectionEdit(BaseModel):
@@ -259,11 +253,7 @@ def _new_task(task_id: str, topic: str) -> dict:
         "report_id": None,
         "error": None,
         "review_payload": None,
-        "token_usage": {
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0,
-        },
+        "token_usage": zero_usage(),
     }
 
 

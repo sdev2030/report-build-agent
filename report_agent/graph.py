@@ -38,6 +38,7 @@ from langgraph.types import Send
 from .config import Settings
 from .nodes import (
     _run_budget_status,
+    brief_excerpt,
     compile_report_node,
     evaluate_report_node,
     human_review_node,
@@ -46,6 +47,7 @@ from .nodes import (
     research_node,
     retrieve_evidence_node,
     revise_report_sections_node,
+    revision_rounds,
     synthesize_summary_node,
     write_section_node,
 )
@@ -76,7 +78,7 @@ def route_after_outline(state: ReportState, settings: Settings):
     budget_reasons = _run_budget_status(state, settings)[0]
     topic = state.get("topic", "")
     title = outline.get("report_title") or topic
-    brief = (state.get("research_brief") or "")[: settings.brief_char_budget]
+    brief = brief_excerpt(state, settings)
     packets = state.get("section_packets") or {}
     word_min, word_max = settings.section_words
     headings = [str(s.get("heading") or "") for s in sections]
@@ -133,7 +135,7 @@ def route_after_evaluation(
         return "human_review" if interactive else "compile_report"
     score = float(evaluation.get("score", 10.0) or 0.0)
     targets = evaluation.get("revise_sections") or []
-    rounds = int(state.get("revision_rounds") or 0)
+    rounds = revision_rounds(state)
     needs_revision = evaluation.get("needs_revision")
     if needs_revision is None:
         needs_revision = score < settings.evaluator_min_score
